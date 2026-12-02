@@ -85,6 +85,7 @@ struct CudaKernels {
     embed_lookup: CUfunction,
     argmax_f32: CUfunction,
     kv_shift_rope: CUfunction,
+    set_u32: CUfunction,
     gemm_mma_q4_k: Option<CUfunction>,
     gemm_mma_q8_0: Option<CUfunction>,
     gemm_mma_q4_0: Option<CUfunction>,
@@ -108,7 +109,6 @@ pub struct Runtime {
     act_cur: u64,
     tok_buf: CudaBuffer,
     pos_buf: CudaBuffer,
-    pos_table: CudaBuffer,
     attn_scratch: CudaBuffer,
     q8_1_buf: CudaBuffer,
 
@@ -256,6 +256,7 @@ impl Runtime {
                     embed_lookup: get_kernel(module, "embed_lookup")?,
                     argmax_f32: get_kernel(module, "argmax_f32")?,
                     kv_shift_rope: get_kernel(module, "kv_shift_rope")?,
+                    set_u32: get_kernel(module, "set_u32")?,
                     gemm_mma_q4_k,
                     gemm_mma_q8_0,
                     gemm_mma_q4_0,
@@ -276,13 +277,6 @@ impl Runtime {
 
             let tok_buf = CudaBuffer::alloc(2048 * 4).ok()?;
             let pos_buf = CudaBuffer::alloc(256).ok()?;
-            let pos_table = CudaBuffer::alloc(131072 * 4).ok()?;
-            let pos_init: Vec<u32> = (0..131072u32).collect();
-            let _ = (api.cuMemcpyHtoD_v2)(
-                pos_table.ptr,
-                pos_init.as_ptr() as *const c_void,
-                pos_init.len() * 4,
-            );
             // Split-K scratch: up to 128 heads * 16 splits * (2 + 128) floats = ~1.06 MB
             let attn_scratch = CudaBuffer::alloc(128 * 16 * 132 * 4).ok()?;
             // Q8_1 activation scratch: up to 65536 elements / 32 * 40 bytes = 80 KB
@@ -302,7 +296,6 @@ impl Runtime {
                 act_cur: 0,
                 tok_buf,
                 pos_buf,
-                pos_table,
                 attn_scratch,
                 q8_1_buf,
                 decode_graph: None,
@@ -602,7 +595,7 @@ impl Runtime {
                     if let Some(func) = mma_func {
                         let mut p_batch = eff_batch;
                         let gx_m = ((out + 31) / 32) as u32;
-                        let gy_m = (eff_batch + 15) / 16;
+                        let gy_m = (eff_batch + 31) / 32;
                         let mut params = [
                             &mut p_w as *mut _ as *mut c_void,
                             &mut p_x as *mut _ as *mut c_void,
@@ -1497,22 +1490,14 @@ impl Runtime {
             self.logits_graph.map(|(_, _, _, e)| e)
         };
         if let Some(exec) = exec_opt {
+            let mut p_dst = self.pos_buf.ptr;
+            let mut p_val = pos as u32;
+            let mut params = [
+                &mut p_dst as *mut _ as *mut c_void,
+                &mut p_val as *mut _ as *mut c_void,
+            ];
             unsafe {
-                if pos < 131072 {
-                    let _ = (self.api.cuMemcpyDtoDAsync_v2)(
-                        self.pos_buf.ptr,
-                        self.pos_table.ptr + (pos * 4) as u64,
-                        4,
-                        self.stream,
-                    );
-                } else {
-                    let pos_u32 = pos as u32;
-                    let _ = (self.api.cuMemcpyHtoD_v2)(
-                        self.pos_buf.ptr,
-                        &pos_u32 as *const u32 as *const c_void,
-                        4,
-                    );
-                }
+                launch_kernel(self.kernels.set_u32, (1, 1, 1), (1, 1, 1), 0, self.stream, &mut params)?;
                 let rc = (self.api.cuGraphLaunch)(exec, self.stream);
                 if rc != CUDA_SUCCESS {
                     return Err(format!("cuGraphLaunch failed: rc={rc}"));
@@ -1538,12 +1523,14 @@ impl Runtime {
     ) -> Option<u32> {
         self.bind_ctx();
         let t0 = Instant::now();
+        let mut p_dst = self.tok_buf.ptr;
+        let mut p_val = tok_id;
+        let mut params = [
+            &mut p_dst as *mut _ as *mut c_void,
+            &mut p_val as *mut _ as *mut c_void,
+        ];
         unsafe {
-            let _ = (self.api.cuMemcpyHtoD_v2)(
-                self.tok_buf.ptr,
-                &tok_id as *const u32 as *const c_void,
-                4,
-            );
+            launch_kernel(self.kernels.set_u32, (1, 1, 1), (1, 1, 1), 0, self.stream, &mut params).ok()?;
         }
         self.launch_captured_decode(g, kv, pos, true).ok()?;
         self.stat_enc += t0.elapsed().as_secs_f64();
@@ -1570,12 +1557,14 @@ impl Runtime {
     ) -> Option<&[f32]> {
         self.bind_ctx();
         let t0 = Instant::now();
+        let mut p_dst = self.tok_buf.ptr;
+        let mut p_val = tok_id;
+        let mut params = [
+            &mut p_dst as *mut _ as *mut c_void,
+            &mut p_val as *mut _ as *mut c_void,
+        ];
         unsafe {
-            let _ = (self.api.cuMemcpyHtoD_v2)(
-                self.tok_buf.ptr,
-                &tok_id as *const u32 as *const c_void,
-                4,
-            );
+            launch_kernel(self.kernels.set_u32, (1, 1, 1), (1, 1, 1), 0, self.stream, &mut params).ok()?;
         }
         self.launch_captured_decode(g, kv, pos, false).ok()?;
         self.stat_enc += t0.elapsed().as_secs_f64();

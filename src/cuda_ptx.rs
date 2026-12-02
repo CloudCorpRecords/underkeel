@@ -3002,4 +3002,21 @@ L_ks_f32_l:
 L_ks_exit:
     ret;
 }
+
+// =========================================================================
+// set_u32: writes a single u32 value to a device pointer on the Compute Engine
+// (avoids WDDM Copy-Engine <-> Compute-Engine handoff before cuGraphLaunch)
+// Grid: (1, 1, 1), Block: (1, 1, 1)
+// =========================================================================
+.visible .entry set_u32(
+    .param .u64 p_dst,
+    .param .u32 p_val
+) {
+    .reg .u64 %rd0;
+    .reg .u32 %r0;
+    ld.param.u64 %rd0, [p_dst];
+    ld.param.u32 %r0, [p_val];
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
 "#;
