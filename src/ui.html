@@ -427,7 +427,7 @@ details.think-box summary {
       </div>
       <div>
         <div class="brand-title">Underkeel Studio</div>
-        <div class="brand-sub">Apple Silicon Metal</div>
+        <div class="brand-sub" id="brandGpuSub">Local GPU Runtime</div>
       </div>
     </div>
 
@@ -530,10 +530,12 @@ details.think-box summary {
               <label>Context Window</label>
               <select class="select" id="cfgCtx">
                 <option value="2048">2,048 tokens</option>
-                <option value="4096" selected>4,096 tokens</option>
+                <option value="4096">4,096 tokens</option>
                 <option value="8192">8,192 tokens</option>
-                <option value="16384">16,384 tokens</option>
-                <option value="32768">32,768 tokens</option>
+                <option value="16384" selected>16,384 tokens (16K)</option>
+                <option value="32768">32,768 tokens (32K)</option>
+                <option value="65536">65,536 tokens (64K)</option>
+                <option value="131072">131,072 tokens (128K)</option>
               </select>
             </div>
             <div class="field">
@@ -566,7 +568,7 @@ details.think-box summary {
             </div>
             <div class="field">
               <label>Max Tokens</label>
-              <input class="input" type="number" id="cfgMaxTokens" value="1024" min="32" max="8192">
+              <input class="input" type="number" id="cfgMaxTokens" value="2048" min="32" max="32768">
             </div>
             <div class="toggle-row">
               <span>Thinking Mode (&lt;think&gt;)</span>
@@ -898,6 +900,10 @@ async function refreshStatus() {
 
 function renderStatus(st) {
   if (!st) return;
+  if (st.gpu_name) {
+    const sub = document.getElementById('brandGpuSub');
+    if (sub) sub.textContent = st.gpu_name;
+  }
   const dot = document.getElementById('railDot');
   const name = document.getElementById('railModel');
   const meta = document.getElementById('railMeta');

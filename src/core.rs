@@ -34,6 +34,9 @@
 #[cfg(target_os = "macos")]
 use metal::*;
 
+#[cfg(not(target_os = "macos"))]
+pub use crate::core_cuda::{read_buffer_f16_as_f32, read_buffer_f32, runtime, KvState, Runtime};
+
 // ---------------------------------------------------------------------
 // Platform-independent data types: tensor handles, addresses, ops, graph.
 // ---------------------------------------------------------------------

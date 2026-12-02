@@ -145,7 +145,7 @@ fn main() {
             let mut host = "127.0.0.1".to_string();
             let mut port: u16 = 11434;
             let mut preload: Option<String> = None;
-            let mut max_ctx: usize = 4096;
+            let mut max_ctx: usize = 16384;
             let mut ngram_k: Option<usize> = None;
             let mut i = 2;
             while i < args.len() {
@@ -168,6 +168,10 @@ fn main() {
                     std::thread::sleep(std::time::Duration::from_millis(350));
                     #[cfg(target_os = "macos")]
                     let _ = std::process::Command::new("open").arg(&url).status();
+                    #[cfg(target_os = "windows")]
+                    let _ = std::process::Command::new("cmd").args(["/C", "start", "", &url]).status();
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    let _ = std::process::Command::new("xdg-open").arg(&url).status();
                 });
             }
             if let Err(e) = run_server(&host, port, preload.as_deref(), max_ctx, ngram_k) {

@@ -1,6 +1,16 @@
-//! Underkeel — High-throughput local LLM runtime & Keel Metal kernel compiler for Apple Silicon.
+//! Underkeel — High-throughput local LLM runtime & Keel GPU kernel compiler (Apple Silicon Metal + NVIDIA CUDA PTX).
 
 pub mod core;
+#[cfg(not(target_os = "macos"))]
+pub mod core_cuda;
+#[cfg(not(target_os = "macos"))]
+pub mod cuda_driver;
+#[cfg(not(target_os = "macos"))]
+pub mod cuda_ptx;
+#[cfg(not(target_os = "macos"))]
+pub mod cuda_ptx_mma;
+#[cfg(not(target_os = "macos"))]
+pub mod cuda_ptx_opt;
 pub mod engine;
 pub mod eval;
 pub mod gemma;

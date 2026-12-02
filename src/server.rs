@@ -119,10 +119,25 @@ impl Telemetry {
                 "status": p.status,
             })
         });
+        let (gpu_name, gpu_backend) = {
+            #[cfg(target_os = "macos")]
+            {
+                ("Apple Silicon Metal".to_string(), "metal")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let name = crate::cuda_driver::query_device_info(0)
+                    .map(|d| format!("{} (CUDA PTX)", d.name))
+                    .unwrap_or_else(|_| "CPU Fallback".to_string());
+                (name, "cuda")
+            }
+        };
         json!({
             "ok": true,
             "engine": "underkeel",
             "version": env!("CARGO_PKG_VERSION"),
+            "gpu_name": gpu_name,
+            "gpu_backend": gpu_backend,
             "host": self.host,
             "port": self.port,
             "ui_url": format!("{base}/"),
@@ -780,7 +795,7 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
             let req_ctx = req
                 .get("ctx")
                 .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(256, 65536))
+                .map(|n| (n as usize).clamp(256, 131072))
                 .unwrap_or(slot.max_ctx);
             let req_kv = req
                 .get("kv")

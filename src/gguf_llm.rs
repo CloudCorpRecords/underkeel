@@ -18,17 +18,49 @@
 use crate::core::{align256, Act, Fmt, Graph, KvFmt, KvState, Op, Prologue, Runtime, TensorRef};
 use crate::gguf::{parse_typed, parse_vocab, TensorInfo, TypedHeader};
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 const MAX_BATCH: usize = 512;
 const MAX_SPEC_BATCH: usize = 8;
 
-/// Read-only mmap wrapper using libc (zero extra dependencies).
+/// Read-only mmap wrapper (zero extra dependencies; Unix mmap + Windows MapViewOfFile).
 struct MmapFile {
     ptr: *const u8,
     len: usize,
+    #[cfg(windows)]
+    mapping: *mut std::ffi::c_void,
     _file: File,
+}
+
+#[cfg(windows)]
+mod win_mmap {
+    use std::ffi::c_void;
+    pub const PAGE_READONLY: u32 = 0x02;
+    pub const FILE_MAP_READ: u32 = 0x0004;
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateFileMappingW(
+            hFile: *mut c_void,
+            lpAttributes: *const c_void,
+            flProtect: u32,
+            dwMaximumSizeHigh: u32,
+            dwMaximumSizeLow: u32,
+            lpName: *const u16,
+        ) -> *mut c_void;
+        pub fn MapViewOfFile(
+            hFileMappingObject: *mut c_void,
+            dwDesiredAccess: u32,
+            dwFileOffsetHigh: u32,
+            dwFileOffsetLow: u32,
+            dwNumberOfBytesToMap: usize,
+        ) -> *mut c_void;
+        pub fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
+        pub fn CloseHandle(hObject: *mut c_void) -> i32;
+    }
 }
 
 impl MmapFile {
@@ -38,20 +70,43 @@ impl MmapFile {
         if len == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "empty file"));
         }
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
+        #[cfg(unix)]
+        {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self { ptr: ptr as *const u8, len, _file: file })
         }
-        Ok(Self { ptr: ptr as *const u8, len, _file: file })
+        #[cfg(windows)]
+        unsafe {
+            let mapping = win_mmap::CreateFileMappingW(
+                file.as_raw_handle() as *mut std::ffi::c_void,
+                std::ptr::null(),
+                win_mmap::PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            if mapping.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let ptr = win_mmap::MapViewOfFile(mapping, win_mmap::FILE_MAP_READ, 0, 0, len);
+            if ptr.is_null() {
+                win_mmap::CloseHandle(mapping);
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self { ptr: ptr as *const u8, len, mapping, _file: file })
+        }
     }
     fn as_bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
@@ -60,8 +115,14 @@ impl MmapFile {
 
 impl Drop for MmapFile {
     fn drop(&mut self) {
+        #[cfg(unix)]
         unsafe {
             libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+        #[cfg(windows)]
+        unsafe {
+            win_mmap::UnmapViewOfFile(self.ptr as *const std::ffi::c_void);
+            win_mmap::CloseHandle(self.mapping);
         }
     }
 }
@@ -313,7 +374,6 @@ fn parse_config(hdr: &TypedHeader) -> LlmConfig {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub struct GgufLlm {
     pub cfg: LlmConfig,
     pub vocab_strs: Vec<String>,
@@ -329,7 +389,6 @@ pub struct GgufLlm {
     pub kv_shifts: usize,
 }
 
-#[cfg(target_os = "macos")]
 impl GgufLlm {
     /// Load any standard GGUF Transformer (`qwen3`, `qwen2`, `llama`, `mistral`, ...)
     /// directly into a `StorageModePrivate` Metal weight arena and build its fused `core::Graph`.

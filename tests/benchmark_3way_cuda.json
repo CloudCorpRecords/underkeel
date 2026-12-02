@@ -1,0 +1,57 @@
+{
+  "qwen3:0.6b": {
+    "underkeel": {
+      "tokens": 128,
+      "ttft_ms": 30,
+      "decode_tok_s": 246.84,
+      "vram_mib": 3703,
+      "snippet": "Unified Memory GPUs and Discrete GDDR6 GPUs differ in their architecture and design for lo"
+    },
+    "ollama": {
+      "tokens": 128,
+      "ttft_ms": 4.6,
+      "decode_tok_s": 315.12,
+      "vram_mib": 2916,
+      "snippet": "<think> Okay, so I need to explain the key architectural differences between unified memor"
+    }
+  },
+  "llama3.2:3b": {
+    "underkeel": {
+      "tokens": 128,
+      "ttft_ms": 11.5,
+      "decode_tok_s": 102.18,
+      "vram_mib": 5055,
+      "snippet": "For local Large Language Model (LLM) inference, the choice between unified memory GPUs and"
+    },
+    "ollama": {
+      "tokens": 128,
+      "ttft_ms": 7.7,
+      "decode_tok_s": 147.27,
+      "vram_mib": 4269,
+      "snippet": "For local Large Language Model (LLM) inference, the choice between unified memory GPUs and"
+    }
+  },
+  "gemma4:12b": {
+    "underkeel": {
+      "tokens": 128,
+      "ttft_ms": 3568.2,
+      "decode_tok_s": 32.63,
+      "vram_mib": 14062,
+      "snippet": "The fundamental architectural difference between unified memory GPUs (like Apple’s M-serie"
+    },
+    "ollama": {
+      "tokens": 128,
+      "ttft_ms": 64.5,
+      "decode_tok_s": 43.69,
+      "vram_mib": 9101,
+      "snippet": ""
+    },
+    "lmstudio": {
+      "tokens": 0,
+      "ttft_ms": 3408.1,
+      "decode_tok_s": 0,
+      "vram_mib": 10641,
+      "snippet": ""
+    }
+  }
+}

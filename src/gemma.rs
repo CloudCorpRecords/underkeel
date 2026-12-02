@@ -237,7 +237,10 @@ pub fn softcap(x: f32, cap: f32) -> f32 {
 use crate::gguf::TensorInfo;
 use rayon::prelude::*;
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 
 /// Cached byte range + shape of one tensor (hot-path lookup; the header's
 /// tensor() is a linear scan over ~667 entries).
@@ -330,10 +333,25 @@ impl GemmaModel {
     pub fn load(path: &str) -> GemmaModel {
         let f = File::open(path).expect("open model");
         let len = f.metadata().expect("stat").len() as usize;
+        #[cfg(unix)]
         let ptr = unsafe {
-            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0)
+            let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0);
+            assert!(p != libc::MAP_FAILED, "mmap {path}");
+            p
         };
-        assert!(ptr != libc::MAP_FAILED, "mmap {path}");
+        #[cfg(windows)]
+        let ptr = unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateFileMappingW(h: *mut libc::c_void, a: *const libc::c_void, p: u32, hi: u32, lo: u32, n: *const u16) -> *mut libc::c_void;
+                fn MapViewOfFile(h: *mut libc::c_void, acc: u32, hi: u32, lo: u32, n: usize) -> *mut libc::c_void;
+            }
+            let mapping = CreateFileMappingW(f.as_raw_handle() as *mut libc::c_void, std::ptr::null(), 0x02, 0, 0, std::ptr::null());
+            assert!(!mapping.is_null(), "CreateFileMappingW {path}");
+            let p = MapViewOfFile(mapping, 0x0004, 0, 0, len);
+            assert!(!p.is_null(), "MapViewOfFile {path}");
+            p
+        };
         let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
         let mut cur = std::io::Cursor::new(&data[..usize::min(len, 64 * 1024 * 1024)]);
         let header = crate::gguf::parse_typed(&mut cur).expect("parse gguf header");
@@ -3611,14 +3629,12 @@ pub fn metal_stats() -> Option<String> { metal_q4::stats_string() }
 #[cfg(not(target_os = "macos"))]
 pub fn metal_stats() -> Option<String> { None }
 
-#[cfg(target_os = "macos")]
 fn metal_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("GEMMA_METAL").map(|v| v == "1").unwrap_or(false))
 }
 
-#[cfg(target_os = "macos")]
 fn core_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3629,7 +3645,6 @@ fn core_enabled() -> bool {
 /// F2 attention-prep fold switched on in isolation (Attn op carries
 /// prep; the Q/K/V norm, RoPE, V-norm and KV-append stages collapse
 /// into the attention dispatch). Default off = shipped graph.
-#[cfg(target_os = "macos")]
 fn attn_prep_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3642,7 +3657,6 @@ fn attn_prep_enabled() -> bool {
 /// f16 KV too), gated against LM Studio greedy + top-20 logit
 /// overlap — never token-exactness vs the f32 reference. Default
 /// OFF; the f32 path is untouched and remains the reference.
-#[cfg(target_os = "macos")]
 fn core_kv_f16_enabled() -> bool {
     std::env::var("GEMMA_CORE_KV_F16").map(|v| v == "1").unwrap_or(false)
         || crate::core::KvFmt::from_env() == crate::core::KvFmt::F16
@@ -3660,7 +3674,6 @@ fn core_kv_f16_enabled() -> bool {
 /// token-exact (BOS/France/France-256), in the 2026-11-30
 /// diagnostic sequence → compiled-in DEFAULT;
 /// GEMMA_CORE_STACKED=0 (or =off) restores the separate ops.
-#[cfg(target_os = "macos")]
 fn stacked_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3669,7 +3682,6 @@ fn stacked_enabled() -> bool {
 
 /// Dispatch-reduction fusions (Op::Prep + Op::TailNorm peephole):
 /// compiled-in DEFAULT; GEMMA_KEEL_FUSE=0 disables.
-#[cfg(target_os = "macos")]
 fn keel_fuse_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3684,13 +3696,11 @@ fn raw_len(m: &GemmaModel, name: &str, want: u32) -> Option<u64> {
     if dtype != want { None } else { Some(raw.len() as u64) }
 }
 
-#[cfg(target_os = "macos")]
 fn core_stage_f32(rt: &mut crate::core::Runtime, v: &[f32]) -> crate::core::TensorRef {
     let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
     rt.stage(bytes, crate::core::Fmt::F32, 1, v.len() as u64)
 }
 
-#[cfg(target_os = "macos")]
 fn core_stage_raw(
     rt: &mut crate::core::Runtime,
     m: &GemmaModel,
@@ -3723,7 +3733,6 @@ fn core_stage_raw(
 /// RmsNorm op with `w: None`, the two RoPE tables are TensorRefs
 /// chosen per layer, layer_output_scale is the Tail op's scalar. The
 /// core itself stays architecture-independent.
-#[cfg(target_os = "macos")]
 fn build_core_graph(m: &GemmaModel, rt: &mut crate::core::Runtime) -> Option<crate::core::Graph> {
     use crate::core::{Addr, Fmt, Graph, Op, Prologue};
     let cfg = &m.cfg;
@@ -4024,7 +4033,6 @@ fn build_core_graph(m: &GemmaModel, rt: &mut crate::core::Runtime) -> Option<cra
 /// as the resident path: non-default debug toggles, a cache that
 /// already holds CPU-side KV, or a cache that hit the GPU capacity
 /// (which first migrates its KV back into the CPU Vecs).
-#[cfg(target_os = "macos")]
 pub fn forward_core(m: &GemmaModel, token: u32, cache: &mut GemmaCache) -> Option<Vec<f32>> {
     use crate::core;
     let tg = toggles();
@@ -4136,7 +4144,6 @@ pub fn forward_core(m: &GemmaModel, token: u32, cache: &mut GemmaCache) -> Optio
 
 /// Greedy decode step on the general runtime core: runs the forward graph
 /// + 2-stage GPU argmax in ONE command buffer and reads back only 4 bytes.
-#[cfg(target_os = "macos")]
 pub fn forward_core_greedy(m: &GemmaModel, token: u32, cache: &mut GemmaCache) -> Option<u32> {
     use crate::core;
     let tg = toggles();
@@ -4207,7 +4214,6 @@ pub fn forward_core_greedy(m: &GemmaModel, token: u32, cache: &mut GemmaCache) -
 }
 
 /// Zero-bubble pipelined greedy decode of `count` tokens on the general core.
-#[cfg(target_os = "macos")]
 pub fn forward_core_greedy_steps(m: &GemmaModel, first_tok: u32, count: usize, cache: &mut GemmaCache) -> Option<Vec<u32>> {
     use crate::core;
     let tg = toggles();
@@ -4244,7 +4250,6 @@ pub fn forward_core_greedy_steps(m: &GemmaModel, first_tok: u32, count: usize, c
 /// Batched greedy forward for `tokens` (len 2..=8) on the general core:
 /// appends all `k` KV entries causally and returns either `[pred_last]` (`all_logits = false`)
 /// or `[pred_0, ..., pred_{k-1}]` (`all_logits = true`).
-#[cfg(target_os = "macos")]
 pub fn forward_core_batch_greedy(
     m: &GemmaModel,
     tokens: &[u32],
@@ -4320,7 +4325,6 @@ pub fn forward_core_batch_greedy(
     None
 }
 
-#[cfg(target_os = "macos")]
 pub fn core_stats() -> Option<String> {
     let cell = crate::core::runtime();
     let guard = cell.lock().ok()?;
@@ -4338,9 +4342,6 @@ pub fn core_stats() -> Option<String> {
     ))
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn core_stats() -> Option<String> { None }
-
 pub struct GemmaCache {
     pub k: Vec<Vec<f32>>, // per layer, flat [pos * kv_dim]
     pub v: Vec<Vec<f32>>,
@@ -4355,7 +4356,6 @@ pub struct GemmaCache {
     /// General-core KV state (CORE extraction phase): Some while the
     /// runtime-core path owns this cache's forward steps. Same
     /// ownership/migration contract as `gpu`.
-    #[cfg(target_os = "macos")]
     pub core: Option<crate::core::KvState>,
 }
 
@@ -4372,7 +4372,6 @@ impl GemmaCache {
             max_ctx: max_ctx.max(256),
             #[cfg(target_os = "macos")]
             gpu: None,
-            #[cfg(target_os = "macos")]
             core: None,
         }
     }
@@ -4391,7 +4390,6 @@ impl GemmaModel {
         all_logits: bool,
         cache: &mut GemmaCache,
     ) -> Option<Vec<u32>> {
-        #[cfg(target_os = "macos")]
         if metal_enabled() && core_enabled() {
             let __t0 = std::time::Instant::now();
             if let Some(preds) = forward_core_batch_greedy(self, tokens, all_logits, cache) {
@@ -4404,7 +4402,6 @@ impl GemmaModel {
 
     /// Pre-compile batched Metal pipelines for `ks` before timed decode.
     pub fn prewarm_batch(&self, ks: &[usize]) {
-        #[cfg(target_os = "macos")]
         if metal_enabled() && core_enabled() {
             let cell = crate::core::runtime();
             if let Ok(guard) = cell.lock() {
