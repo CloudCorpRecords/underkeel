@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 
 /**
  * Resolve the native `underkeel` binary for this platform.
- * Checks: UNDERKEEL_BIN env -> @underkeel/darwin-arm64 -> monorepo sibling -> cargo target -> PATH.
+ * Checks: UNDERKEEL_BIN env -> @reneturcios/underkeel-darwin-arm64 -> monorepo sibling -> cargo target -> PATH.
  */
 export function resolveBinary() {
   if (process.env.UNDERKEEL_BIN && existsSync(process.env.UNDERKEEL_BIN)) {
@@ -18,7 +18,7 @@ export function resolveBinary() {
   const key = `${process.platform}-${process.arch}`;
   if (key === "darwin-arm64") {
     try {
-      const pkgPath = require.resolve("@underkeel/darwin-arm64/package.json");
+      const pkgPath = require.resolve("@reneturcios/underkeel-darwin-arm64/package.json");
       const candidate = join(dirname(pkgPath), "bin", "underkeel");
       if (existsSync(candidate)) return candidate;
     } catch {

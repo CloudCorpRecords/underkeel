@@ -4,18 +4,20 @@ use std::io::{self, BufRead, Write};
 use underkeel::core::KvFmt;
 use underkeel::engine::{GenerateOptions, UnderkeelEngine};
 use underkeel::eval::{run_eval_kl, run_eval_niah, run_eval_ppl, run_eval_shift, BUILTIN_CORPUS};
-use underkeel::registry::{list_local_models, pull_model, resolve_local, ALIASES};
+use underkeel::registry::{import_local_gguf, list_local_models, pull_model, resolve_local, ALIASES};
 use underkeel::server::run_server;
 use underkeel::tokenizer::{ChatMessage, Tokenizer};
 
 fn print_help() {
     println!(
-        r#"underkeel {} — Apple Silicon Metal LLM runtime (powered by Keel)
+        r#"underkeel {} — Apple Silicon Metal LLM runtime & Desktop Studio (powered by Keel)
 
 USAGE:
+  underkeel ui [options]                      Launch local infra server & open Underkeel Studio UI
   underkeel run <model> [prompt] [options]    Run one-shot prompt or interactive chat
-  underkeel serve [options]                   Start OpenAI + Ollama compatible HTTP server
+  underkeel serve [options]                   Start OpenAI + Ollama + Studio HTTP server
   underkeel pull <model>                      Download a GGUF model from Hugging Face
+  underkeel import <path.gguf> [--copy]       Import a local .gguf model into Underkeel
   underkeel list                              List local models & built-in aliases
   underkeel bench <model> [options]           Benchmark decode & prefill throughput
   underkeel eval <mode> <model> [options]     Researcher eval: ppl | kl | niah | shift | all
@@ -37,12 +39,13 @@ OPTIONS:
   --raw                 Send raw prompt without chat template
   --host <addr>         Server bind host (default: 127.0.0.1)
   --port <n>            Server port (default: 11434)
-  --model <model>       Preload a model when starting `serve`
+  --model <model>       Preload a model when starting `serve` or `ui`
 
 EXAMPLES:
-  underkeel pull qwen3:8b
+  underkeel ui
+  underkeel pull phi4:mini
+  underkeel import ~/Downloads/model.gguf
   underkeel run qwen3:8b "Explain Metal simdgroup matrices concisely."
-  underkeel run llama3.2:3b
   underkeel serve --model qwen3:8b --port 11434"#,
         env!("CARGO_PKG_VERSION")
     );
@@ -67,21 +70,49 @@ fn main() {
             let locals = list_local_models();
             println!("LOCAL MODELS ({}):", locals.len());
             if locals.is_empty() {
-                println!("  (none found — run `underkeel pull qwen3:8b`)");
+                println!("  (none found — run `underkeel pull qwen3:8b` or `underkeel import <file.gguf>`)");
             } else {
                 for m in &locals {
                     println!(
-                        "  {:28} {:6.2} GB  [{:9}]  {}",
+                        "  {:28} {:6.2} GB  {:8} {:7} [{:9}]  {}",
                         m.name,
                         m.size_bytes as f64 / 1e9,
+                        m.arch,
+                        m.quant,
                         m.source,
                         m.path.display()
                     );
                 }
             }
-            println!("\nBUILT-IN PULL ALIASES:");
+            println!("\nBUILT-IN PULL ALIASES ({}):", ALIASES.len());
             for a in ALIASES {
-                println!("  {:16} {}", a.name, a.description);
+                println!(
+                    "  {:18} {:11} {:5.2} GB  {}",
+                    a.name, a.family, a.size_gb, a.description
+                );
+            }
+        }
+        "import" => {
+            if args.len() < 3 {
+                eprintln!("Usage: underkeel import <path/to/model.gguf> [--copy]");
+                std::process::exit(1);
+            }
+            let copy_file = args.iter().any(|a| a == "--copy");
+            match import_local_gguf(std::path::Path::new(&args[2]), copy_file) {
+                Ok(m) => {
+                    println!(
+                        "Imported {} ({}, {}, {:.2} GB) -> {}",
+                        m.name,
+                        m.arch,
+                        m.quant,
+                        m.size_bytes as f64 / 1e9,
+                        m.path.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("Import failed: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         "pull" => {
@@ -109,7 +140,8 @@ fn main() {
             println!("IDS {:?}", ids);
             println!("DECODED {:?}", tok.decode(&ids, false));
         }
-        "serve" => {
+        "serve" | "ui" => {
+            let open_ui = args[1] == "ui";
             let mut host = "127.0.0.1".to_string();
             let mut port: u16 = 11434;
             let mut preload: Option<String> = None;
@@ -129,6 +161,14 @@ fn main() {
                     other => { eprintln!("Unknown flag: {other}"); std::process::exit(1); }
                 }
                 i += 1;
+            }
+            if open_ui {
+                let url = format!("http://{host}:{port}/");
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    #[cfg(target_os = "macos")]
+                    let _ = std::process::Command::new("open").arg(&url).status();
+                });
             }
             if let Err(e) = run_server(&host, port, preload.as_deref(), max_ctx, ngram_k) {
                 eprintln!("Server error: {e}");

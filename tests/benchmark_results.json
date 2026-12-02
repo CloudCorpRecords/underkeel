@@ -1,0 +1,1134 @@
+{
+  "hardware": {
+    "chip": "Apple M1 Pro",
+    "gpu": "16-core Metal GPU",
+    "memory_gb": 16.0,
+    "os": "macOS 27.2 (arm64)",
+    "underkeel_binary": "desktop/dist/Underkeel.app/Contents/Resources/underkeel",
+    "underkeel_version": "underkeel 0.2.0",
+    "llama_bench_version": "llama-bench (llama.cpp 1.1.0)",
+    "timestamp_utc": "2026-12-02T00:53:52Z"
+  },
+  "models": [
+    {
+      "spec": "qwen3:0.6b",
+      "family": "Qwen3",
+      "arch": "qwen3",
+      "quant": "Q8_0",
+      "size_gb": 0.64,
+      "source": "cache",
+      "prompt_len": 512,
+      "gen": 64,
+      "underkeel_tg_d0": {
+        "kv": "f32",
+        "load_s": 2.27,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 133.7,
+            "prefill_tok_s": 37.4,
+            "decode_ms": 316.4,
+            "decode_tok_s": 202.25
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 6.7,
+            "prefill_tok_s": 746.27,
+            "decode_ms": 308.4,
+            "decode_tok_s": 207.55
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 6.3,
+            "prefill_tok_s": 793.65,
+            "decode_ms": 310.1,
+            "decode_tok_s": 206.37
+          }
+        ],
+        "prefill_tok_s_best": 793.65,
+        "prefill_tok_s_avg": 769.96,
+        "decode_tok_s_best": 207.55,
+        "decode_tok_s_avg": 206.96
+      },
+      "underkeel_f32": {
+        "kv": "f32",
+        "load_s": 1.5,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 210.7,
+            "prefill_tok_s": 2430.0,
+            "decode_ms": 392.9,
+            "decode_tok_s": 162.9
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 169.4,
+            "prefill_tok_s": 3022.43,
+            "decode_ms": 411.3,
+            "decode_tok_s": 155.6
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 181.7,
+            "prefill_tok_s": 2817.83,
+            "decode_ms": 438.7,
+            "decode_tok_s": 145.87
+          }
+        ],
+        "prefill_tok_s_best": 3022.43,
+        "prefill_tok_s_avg": 2920.13,
+        "decode_tok_s_best": 155.6,
+        "decode_tok_s_avg": 150.74
+      },
+      "underkeel_q8": {
+        "kv": "q8_0",
+        "load_s": 1.52,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 200.7,
+            "prefill_tok_s": 2551.07,
+            "decode_ms": 448.6,
+            "decode_tok_s": 142.67
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 167.3,
+            "prefill_tok_s": 3060.37,
+            "decode_ms": 444.4,
+            "decode_tok_s": 144.03
+          }
+        ],
+        "prefill_tok_s_best": 3060.37,
+        "prefill_tok_s_avg": 3060.37,
+        "decode_tok_s_best": 144.03,
+        "decode_tok_s_avg": 144.03
+      },
+      "llama_bench": {
+        "pp_avg_tok_s": 3256.22,
+        "pp_std_tok_s": 35.0,
+        "tg_avg_tok_s": 124.24,
+        "tg_std_tok_s": 3.6
+      },
+      "coherence": {
+        "passed": true,
+        "sample_output": "The capital of France is Paris."
+      }
+    },
+    {
+      "spec": "deepseek-r1:1.5b",
+      "family": "DeepSeek-R1",
+      "arch": "qwen2",
+      "quant": "Q4_K_M",
+      "size_gb": 1.12,
+      "source": "underkeel",
+      "prompt_len": 512,
+      "gen": 64,
+      "underkeel_tg_d0": {
+        "kv": "f32",
+        "load_s": 3.23,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 382.0,
+            "prefill_tok_s": 13.09,
+            "decode_ms": 581.3,
+            "decode_tok_s": 110.1
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 17.5,
+            "prefill_tok_s": 285.71,
+            "decode_ms": 536.0,
+            "decode_tok_s": 119.4
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 18.5,
+            "prefill_tok_s": 270.27,
+            "decode_ms": 577.6,
+            "decode_tok_s": 110.8
+          }
+        ],
+        "prefill_tok_s_best": 285.71,
+        "prefill_tok_s_avg": 277.99,
+        "decode_tok_s_best": 119.4,
+        "decode_tok_s_avg": 115.1
+      },
+      "underkeel_f32": {
+        "kv": "f32",
+        "load_s": 1.58,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 485.3,
+            "prefill_tok_s": 1055.02,
+            "decode_ms": 625.7,
+            "decode_tok_s": 102.28
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 457.6,
+            "prefill_tok_s": 1118.88,
+            "decode_ms": 630.4,
+            "decode_tok_s": 101.52
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 441.1,
+            "prefill_tok_s": 1160.73,
+            "decode_ms": 595.3,
+            "decode_tok_s": 107.5
+          }
+        ],
+        "prefill_tok_s_best": 1160.73,
+        "prefill_tok_s_avg": 1139.81,
+        "decode_tok_s_best": 107.5,
+        "decode_tok_s_avg": 104.51
+      },
+      "underkeel_q8": {
+        "kv": "q8_0",
+        "load_s": 1.57,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 480.0,
+            "prefill_tok_s": 1066.67,
+            "decode_ms": 669.8,
+            "decode_tok_s": 95.55
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 447.1,
+            "prefill_tok_s": 1145.16,
+            "decode_ms": 621.1,
+            "decode_tok_s": 103.05
+          }
+        ],
+        "prefill_tok_s_best": 1145.16,
+        "prefill_tok_s_avg": 1145.16,
+        "decode_tok_s_best": 103.05,
+        "decode_tok_s_avg": 103.05
+      },
+      "llama_bench": {
+        "pp_avg_tok_s": 1196.25,
+        "pp_std_tok_s": 43.8,
+        "tg_avg_tok_s": 90.1,
+        "tg_std_tok_s": 3.1
+      },
+      "coherence": {
+        "passed": true,
+        "sample_output": "<think>\nOkay, so I need to figure out the capital of France. I remember that France is a country in Europe, and capitals are usually the largest cities. I think Paris is the capita"
+      }
+    },
+    {
+      "spec": "llama3.2:3b",
+      "family": "Llama 3",
+      "arch": "llama",
+      "quant": "Q4_K_M",
+      "size_gb": 2.02,
+      "source": "cache",
+      "prompt_len": 512,
+      "gen": 64,
+      "underkeel_tg_d0": {
+        "kv": "f32",
+        "load_s": 4.09,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 258.9,
+            "prefill_tok_s": 19.31,
+            "decode_ms": 990.2,
+            "decode_tok_s": 64.63
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 36.0,
+            "prefill_tok_s": 138.89,
+            "decode_ms": 969.2,
+            "decode_tok_s": 66.03
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 36.6,
+            "prefill_tok_s": 136.61,
+            "decode_ms": 1028.5,
+            "decode_tok_s": 62.23
+          }
+        ],
+        "prefill_tok_s_best": 138.89,
+        "prefill_tok_s_avg": 137.75,
+        "decode_tok_s_best": 66.03,
+        "decode_tok_s_avg": 64.13
+      },
+      "underkeel_f32": {
+        "kv": "f32",
+        "load_s": 2.02,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 934.4,
+            "prefill_tok_s": 547.95,
+            "decode_ms": 1067.8,
+            "decode_tok_s": 59.94
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 916.2,
+            "prefill_tok_s": 558.83,
+            "decode_ms": 1080.5,
+            "decode_tok_s": 59.23
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 918.3,
+            "prefill_tok_s": 557.55,
+            "decode_ms": 1031.0,
+            "decode_tok_s": 62.08
+          }
+        ],
+        "prefill_tok_s_best": 558.83,
+        "prefill_tok_s_avg": 558.19,
+        "decode_tok_s_best": 62.08,
+        "decode_tok_s_avg": 60.66
+      },
+      "underkeel_q8": {
+        "kv": "q8_0",
+        "load_s": 2.05,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 946.7,
+            "prefill_tok_s": 540.83,
+            "decode_ms": 1086.5,
+            "decode_tok_s": 58.9
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 911.0,
+            "prefill_tok_s": 562.02,
+            "decode_ms": 1135.1,
+            "decode_tok_s": 56.38
+          }
+        ],
+        "prefill_tok_s_best": 562.02,
+        "prefill_tok_s_avg": 562.02,
+        "decode_tok_s_best": 56.38,
+        "decode_tok_s_avg": 56.38
+      },
+      "llama_bench": {
+        "pp_avg_tok_s": 575.74,
+        "pp_std_tok_s": 18.48,
+        "tg_avg_tok_s": 52.91,
+        "tg_std_tok_s": 0.64
+      },
+      "coherence": {
+        "passed": true,
+        "sample_output": "The capital of France is Paris."
+      }
+    },
+    {
+      "spec": "phi4:mini",
+      "family": "Phi-4",
+      "arch": "phi3",
+      "quant": "Q4_K_M",
+      "size_gb": 2.49,
+      "source": "underkeel",
+      "prompt_len": 512,
+      "gen": 64,
+      "underkeel_tg_d0": {
+        "kv": "f32",
+        "load_s": 3.94,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 195.6,
+            "prefill_tok_s": 25.56,
+            "decode_ms": 1313.2,
+            "decode_tok_s": 48.74
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 40.1,
+            "prefill_tok_s": 124.69,
+            "decode_ms": 1303.9,
+            "decode_tok_s": 49.08
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 42.6,
+            "prefill_tok_s": 117.37,
+            "decode_ms": 1238.7,
+            "decode_tok_s": 51.67
+          }
+        ],
+        "prefill_tok_s_best": 124.69,
+        "prefill_tok_s_avg": 121.03,
+        "decode_tok_s_best": 51.67,
+        "decode_tok_s_avg": 50.38
+      },
+      "underkeel_f32": {
+        "kv": "f32",
+        "load_s": 2.28,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 1051.1,
+            "prefill_tok_s": 487.11,
+            "decode_ms": 1413.7,
+            "decode_tok_s": 45.27
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 1048.5,
+            "prefill_tok_s": 488.32,
+            "decode_ms": 1370.4,
+            "decode_tok_s": 46.7
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 1060.8,
+            "prefill_tok_s": 482.65,
+            "decode_ms": 1367.7,
+            "decode_tok_s": 46.8
+          }
+        ],
+        "prefill_tok_s_best": 488.32,
+        "prefill_tok_s_avg": 485.49,
+        "decode_tok_s_best": 46.8,
+        "decode_tok_s_avg": 46.75
+      },
+      "underkeel_q8": {
+        "kv": "q8_0",
+        "load_s": 2.25,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 1061.1,
+            "prefill_tok_s": 482.52,
+            "decode_ms": 1419.3,
+            "decode_tok_s": 45.09
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 1075.9,
+            "prefill_tok_s": 475.88,
+            "decode_ms": 1439.7,
+            "decode_tok_s": 44.45
+          }
+        ],
+        "prefill_tok_s_best": 475.88,
+        "prefill_tok_s_avg": 475.88,
+        "decode_tok_s_best": 44.45,
+        "decode_tok_s_avg": 44.45
+      },
+      "llama_bench": {
+        "pp_avg_tok_s": 489.15,
+        "pp_std_tok_s": 2.7,
+        "tg_avg_tok_s": 43.81,
+        "tg_std_tok_s": 1.01
+      },
+      "coherence": {
+        "passed": true,
+        "sample_output": "Paris"
+      }
+    },
+    {
+      "spec": "gemma3:4b",
+      "family": "Gemma 3",
+      "arch": "gemma3",
+      "quant": "Q4_K_M",
+      "size_gb": 2.49,
+      "source": "underkeel",
+      "prompt_len": 512,
+      "gen": 64,
+      "underkeel_tg_d0": {
+        "kv": "f32",
+        "load_s": 5.46,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 409.5,
+            "prefill_tok_s": 12.21,
+            "decode_ms": 1281.5,
+            "decode_tok_s": 49.94
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 43.6,
+            "prefill_tok_s": 114.68,
+            "decode_ms": 1220.1,
+            "decode_tok_s": 52.45
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 42.2,
+            "prefill_tok_s": 118.48,
+            "decode_ms": 1306.9,
+            "decode_tok_s": 48.97
+          }
+        ],
+        "prefill_tok_s_best": 118.48,
+        "prefill_tok_s_avg": 116.58,
+        "decode_tok_s_best": 52.45,
+        "decode_tok_s_avg": 50.71
+      },
+      "underkeel_f32": {
+        "kv": "f32",
+        "load_s": 2.37,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 1176.3,
+            "prefill_tok_s": 435.26,
+            "decode_ms": 1329.4,
+            "decode_tok_s": 48.14
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 1132.8,
+            "prefill_tok_s": 451.98,
+            "decode_ms": 1360.3,
+            "decode_tok_s": 47.05
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 1124.9,
+            "prefill_tok_s": 455.15,
+            "decode_ms": 1341.3,
+            "decode_tok_s": 47.72
+          }
+        ],
+        "prefill_tok_s_best": 455.15,
+        "prefill_tok_s_avg": 453.56,
+        "decode_tok_s_best": 47.72,
+        "decode_tok_s_avg": 47.38
+      },
+      "underkeel_q8": {
+        "kv": "q8_0",
+        "load_s": 2.4,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 1229.8,
+            "prefill_tok_s": 416.33,
+            "decode_ms": 1388.5,
+            "decode_tok_s": 46.09
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 1241.2,
+            "prefill_tok_s": 412.5,
+            "decode_ms": 1355.6,
+            "decode_tok_s": 47.21
+          }
+        ],
+        "prefill_tok_s_best": 412.5,
+        "prefill_tok_s_avg": 412.5,
+        "decode_tok_s_best": 47.21,
+        "decode_tok_s_avg": 47.21
+      },
+      "llama_bench": {
+        "pp_avg_tok_s": 498.01,
+        "pp_std_tok_s": 18.61,
+        "tg_avg_tok_s": 42.51,
+        "tg_std_tok_s": 0.93
+      },
+      "coherence": {
+        "passed": true,
+        "sample_output": "The capital of France is Paris."
+      }
+    },
+    {
+      "spec": "qwen2.5-coder:7b",
+      "family": "Qwen2.5",
+      "arch": "qwen2",
+      "quant": "GGUF",
+      "size_gb": 4.68,
+      "source": "ollama",
+      "prompt_len": 512,
+      "gen": 64,
+      "underkeel_tg_d0": {
+        "kv": "f32",
+        "load_s": 9.33,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 527.0,
+            "prefill_tok_s": 9.49,
+            "decode_ms": 2006.5,
+            "decode_tok_s": 31.9
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 73.1,
+            "prefill_tok_s": 68.4,
+            "decode_ms": 2070.4,
+            "decode_tok_s": 30.91
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 76.7,
+            "prefill_tok_s": 65.19,
+            "decode_ms": 2032.8,
+            "decode_tok_s": 31.48
+          }
+        ],
+        "prefill_tok_s_best": 68.4,
+        "prefill_tok_s_avg": 66.8,
+        "decode_tok_s_best": 31.48,
+        "decode_tok_s_avg": 31.2
+      },
+      "underkeel_f32": {
+        "kv": "f32",
+        "load_s": 7.25,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 2047.3,
+            "prefill_tok_s": 250.09,
+            "decode_ms": 2138.5,
+            "decode_tok_s": 29.93
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 2027.0,
+            "prefill_tok_s": 252.59,
+            "decode_ms": 2126.3,
+            "decode_tok_s": 30.1
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 2023.2,
+            "prefill_tok_s": 253.06,
+            "decode_ms": 2124.0,
+            "decode_tok_s": 30.13
+          }
+        ],
+        "prefill_tok_s_best": 253.06,
+        "prefill_tok_s_avg": 252.82,
+        "decode_tok_s_best": 30.13,
+        "decode_tok_s_avg": 30.12
+      },
+      "underkeel_q8": {
+        "kv": "q8_0",
+        "load_s": 8.55,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 2090.8,
+            "prefill_tok_s": 244.88,
+            "decode_ms": 2225.3,
+            "decode_tok_s": 28.76
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 2056.0,
+            "prefill_tok_s": 249.03,
+            "decode_ms": 2195.4,
+            "decode_tok_s": 29.15
+          }
+        ],
+        "prefill_tok_s_best": 249.03,
+        "prefill_tok_s_avg": 249.03,
+        "decode_tok_s_best": 29.15,
+        "decode_tok_s_avg": 29.15
+      },
+      "llama_bench": {
+        "pp_avg_tok_s": 251.98,
+        "pp_std_tok_s": 2.29,
+        "tg_avg_tok_s": 25.49,
+        "tg_std_tok_s": 0.08
+      },
+      "coherence": {
+        "passed": true,
+        "sample_output": "The capital of France is Paris."
+      }
+    },
+    {
+      "spec": "qwen3:8b",
+      "family": "Qwen3",
+      "arch": "qwen3",
+      "quant": "Q4_K_M",
+      "size_gb": 5.03,
+      "source": "cache",
+      "prompt_len": 512,
+      "gen": 64,
+      "underkeel_tg_d0": {
+        "kv": "f32",
+        "load_s": 10.01,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 372.9,
+            "prefill_tok_s": 13.41,
+            "decode_ms": 2131.7,
+            "decode_tok_s": 30.02
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 78.8,
+            "prefill_tok_s": 63.45,
+            "decode_ms": 2184.3,
+            "decode_tok_s": 29.3
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 83.4,
+            "prefill_tok_s": 59.95,
+            "decode_ms": 2140.1,
+            "decode_tok_s": 29.91
+          }
+        ],
+        "prefill_tok_s_best": 63.45,
+        "prefill_tok_s_avg": 61.7,
+        "decode_tok_s_best": 29.91,
+        "decode_tok_s_avg": 29.61
+      },
+      "underkeel_f32": {
+        "kv": "f32",
+        "load_s": 7.62,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 2179.6,
+            "prefill_tok_s": 234.91,
+            "decode_ms": 2345.7,
+            "decode_tok_s": 27.28
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 2157.2,
+            "prefill_tok_s": 237.34,
+            "decode_ms": 2366.2,
+            "decode_tok_s": 27.05
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 2161.6,
+            "prefill_tok_s": 236.86,
+            "decode_ms": 2328.8,
+            "decode_tok_s": 27.48
+          }
+        ],
+        "prefill_tok_s_best": 237.34,
+        "prefill_tok_s_avg": 237.1,
+        "decode_tok_s_best": 27.48,
+        "decode_tok_s_avg": 27.27
+      },
+      "underkeel_q8": {
+        "kv": "q8_0",
+        "load_s": 9.38,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 2243.7,
+            "prefill_tok_s": 228.19,
+            "decode_ms": 2452.2,
+            "decode_tok_s": 26.1
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 512,
+            "gen_tokens": 64,
+            "prefill_ms": 2163.7,
+            "prefill_tok_s": 236.63,
+            "decode_ms": 2456.7,
+            "decode_tok_s": 26.05
+          }
+        ],
+        "prefill_tok_s_best": 236.63,
+        "prefill_tok_s_avg": 236.63,
+        "decode_tok_s_best": 26.05,
+        "decode_tok_s_avg": 26.05
+      },
+      "llama_bench": {
+        "pp_avg_tok_s": 238.17,
+        "pp_std_tok_s": 0.94,
+        "tg_avg_tok_s": 23.63,
+        "tg_std_tok_s": 0.19
+      },
+      "coherence": {
+        "passed": true,
+        "sample_output": "The capital of France is Paris."
+      }
+    },
+    {
+      "spec": "gemma4:12b",
+      "family": "Gemma 4",
+      "arch": "gemma4",
+      "quant": "Q4_0",
+      "size_gb": 6.98,
+      "source": "lmstudio",
+      "prompt_len": 128,
+      "gen": 64,
+      "underkeel_tg_d0": {
+        "kv": "f32",
+        "load_s": 2.08,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 13245.3,
+            "prefill_tok_s": 0.38,
+            "decode_ms": 3093.3,
+            "decode_tok_s": 20.69
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 94.2,
+            "prefill_tok_s": 53.08,
+            "decode_ms": 3132.1,
+            "decode_tok_s": 20.43
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 5,
+            "gen_tokens": 64,
+            "prefill_ms": 91.3,
+            "prefill_tok_s": 54.76,
+            "decode_ms": 3067.3,
+            "decode_tok_s": 20.87
+          }
+        ],
+        "prefill_tok_s_best": 54.76,
+        "prefill_tok_s_avg": 53.92,
+        "decode_tok_s_best": 20.87,
+        "decode_tok_s_avg": 20.65
+      },
+      "underkeel_f32": {
+        "kv": "f32",
+        "load_s": 2.07,
+        "runs": [
+          {
+            "run": 0,
+            "prompt_tokens": 128,
+            "gen_tokens": 64,
+            "prefill_ms": 13506.1,
+            "prefill_tok_s": 9.48,
+            "decode_ms": 3217.7,
+            "decode_tok_s": 19.89
+          },
+          {
+            "run": 1,
+            "prompt_tokens": 128,
+            "gen_tokens": 64,
+            "prefill_ms": 899.2,
+            "prefill_tok_s": 142.35,
+            "decode_ms": 3208.9,
+            "decode_tok_s": 19.94
+          },
+          {
+            "run": 2,
+            "prompt_tokens": 128,
+            "gen_tokens": 64,
+            "prefill_ms": 900.5,
+            "prefill_tok_s": 142.14,
+            "decode_ms": 3205.0,
+            "decode_tok_s": 19.97
+          }
+        ],
+        "prefill_tok_s_best": 142.35,
+        "prefill_tok_s_avg": 142.25,
+        "decode_tok_s_best": 19.97,
+        "decode_tok_s_avg": 19.95
+      },
+      "underkeel_q8": null,
+      "llama_bench": {
+        "pp_avg_tok_s": 165.81,
+        "pp_std_tok_s": 6.83,
+        "tg_avg_tok_s": 19.48,
+        "tg_std_tok_s": 0.05
+      },
+      "coherence": {
+        "passed": true,
+        "sample_output": "The capital of France is Paris."
+      }
+    }
+  ],
+  "desktop_api_parity": {
+    "passed": true,
+    "ui_served": true,
+    "model": "llama3.2:3b",
+    "kv_fmt": "f32",
+    "pp512_tok_s": 591.2,
+    "tg64_tok_s": 57.46
+  },
+  "kl_evals": [
+    {
+      "model": "llama3.2:3b",
+      "result": {
+        "passed": true,
+        "regimes": [
+          {
+            "regime": "F32 KV + FP32 prefill (ref)",
+            "mean_kl": 0.0,
+            "max_kl": 0.0,
+            "top1_agree": "100.0%",
+            "max_dlog": 0.0,
+            "ppl": 30.9487,
+            "kv_ram": "1.00x"
+          },
+          {
+            "regime": "F16 KV + FP32 prefill",
+            "mean_kl": 0.0,
+            "max_kl": 1e-06,
+            "top1_agree": "100.0%",
+            "max_dlog": 0.0066,
+            "ppl": 30.9433,
+            "kv_ram": "0.50x"
+          },
+          {
+            "regime": "Q8_0 KV + FP32 prefill",
+            "mean_kl": 0.000127,
+            "max_kl": 0.000542,
+            "top1_agree": "100.0%",
+            "max_dlog": 0.1399,
+            "ppl": 30.9196,
+            "kv_ram": "0.28x"
+          },
+          {
+            "regime": "F32 KV + FP16-MMA prefill",
+            "mean_kl": 1e-06,
+            "max_kl": 1.1e-05,
+            "top1_agree": "95.8%",
+            "max_dlog": 0.0169,
+            "ppl": 30.9554,
+            "kv_ram": "1.00x"
+          },
+          {
+            "regime": "Q8_0 KV + FP16-MMA prefill",
+            "mean_kl": 0.000129,
+            "max_kl": 0.00059,
+            "top1_agree": "95.8%",
+            "max_dlog": 0.1285,
+            "ppl": 30.8876,
+            "kv_ram": "0.28x"
+          }
+        ]
+      }
+    },
+    {
+      "model": "phi4:mini",
+      "result": {
+        "passed": true,
+        "regimes": [
+          {
+            "regime": "F32 KV + FP32 prefill (ref)",
+            "mean_kl": 0.0,
+            "max_kl": 0.0,
+            "top1_agree": "100.0%",
+            "max_dlog": 0.0,
+            "ppl": 19.0303,
+            "kv_ram": "1.00x"
+          },
+          {
+            "regime": "F16 KV + FP32 prefill",
+            "mean_kl": 0.0,
+            "max_kl": 0.0,
+            "top1_agree": "100.0%",
+            "max_dlog": 0.004,
+            "ppl": 19.0317,
+            "kv_ram": "0.50x"
+          },
+          {
+            "regime": "Q8_0 KV + FP32 prefill",
+            "mean_kl": 8e-05,
+            "max_kl": 0.000283,
+            "top1_agree": "100.0%",
+            "max_dlog": 0.1347,
+            "ppl": 18.9809,
+            "kv_ram": "0.28x"
+          },
+          {
+            "regime": "F32 KV + FP16-MMA prefill",
+            "mean_kl": 1e-06,
+            "max_kl": 3e-06,
+            "top1_agree": "100.0%",
+            "max_dlog": 0.0151,
+            "ppl": 19.0273,
+            "kv_ram": "1.00x"
+          },
+          {
+            "regime": "Q8_0 KV + FP16-MMA prefill",
+            "mean_kl": 6.9e-05,
+            "max_kl": 0.000227,
+            "top1_agree": "100.0%",
+            "max_dlog": 0.1327,
+            "ppl": 19.0345,
+            "kv_ram": "0.28x"
+          }
+        ]
+      }
+    },
+    {
+      "model": "gemma3:4b",
+      "result": {
+        "passed": true,
+        "regimes": [
+          {
+            "regime": "F32 KV + FP32 prefill (ref)",
+            "mean_kl": 0.0,
+            "max_kl": 0.0,
+            "top1_agree": "100.0%",
+            "max_dlog": 0.0,
+            "ppl": 42.1593,
+            "kv_ram": "1.00x"
+          },
+          {
+            "regime": "F16 KV + FP32 prefill",
+            "mean_kl": 0.0,
+            "max_kl": 1e-06,
+            "top1_agree": "100.0%",
+            "max_dlog": 0.0178,
+            "ppl": 42.1523,
+            "kv_ram": "0.50x"
+          },
+          {
+            "regime": "Q8_0 KV + FP32 prefill",
+            "mean_kl": 0.000569,
+            "max_kl": 0.007742,
+            "top1_agree": "95.8%",
+            "max_dlog": 0.3218,
+            "ppl": 41.8399,
+            "kv_ram": "0.28x"
+          },
+          {
+            "regime": "F32 KV + FP16-MMA prefill",
+            "mean_kl": 3e-06,
+            "max_kl": 1.4e-05,
+            "top1_agree": "100.0%",
+            "max_dlog": 0.0295,
+            "ppl": 42.1072,
+            "kv_ram": "1.00x"
+          },
+          {
+            "regime": "Q8_0 KV + FP16-MMA prefill",
+            "mean_kl": 0.000395,
+            "max_kl": 0.003133,
+            "top1_agree": "95.8%",
+            "max_dlog": 0.3865,
+            "ppl": 41.4772,
+            "kv_ram": "0.28x"
+          }
+        ]
+      }
+    }
+  ],
+  "all_passed": true,
+  "failures": []
+}

@@ -1,23 +1,156 @@
-//! Zero-dependency OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/models`)
-//! & Ollama-compatible (`/api/chat`, `/api/generate`, `/api/tags`) HTTP/1.1 streaming server.
+//! Zero-dependency local AI infrastructure server for Underkeel & Underkeel Studio.
 //!
-//! Uses `std::net::TcpListener` + `serde_json` with automatic hot-model caching and
-//! multi-turn KV prefix cache reuse across requests.
+//! Exposes:
+//! - Embedded Underkeel Studio UI (`GET /`)
+//! - OpenAI-compatible API (`/v1/chat/completions`, `/v1/completions`, `/v1/models`)
+//! - Ollama-compatible API (`/api/chat`, `/api/generate`, `/api/tags`)
+//! - Seamless Desktop/Studio Management API (`/api/status`, `/api/models`, `/api/models/load`,
+//!   `/api/models/unload`, `/api/catalog`, `/api/hf/search`, `/api/hf/files`, `/api/pull`,
+//!   `/api/import`, `/api/compact`, `/api/kv/reset`, `/api/bench`, `/api/logs`)
+//!
+//! Telemetry and catalog/search/import/download routes never contend on the GPU engine lock,
+//! keeping the Desktop UI instantaneous even while streaming or loading large models.
 
+use crate::core::KvFmt;
 use crate::engine::{GenerateOptions, UnderkeelEngine};
-use crate::registry::{list_local_models, resolve_local};
+use crate::registry::{
+    import_local_gguf, list_hf_gguf_files, list_local_models, pull_model_with_progress,
+    resolve_local, search_hf_gguf, LocalModel, PullProgress, ALIASES,
+};
 use crate::sampler::SamplingParams;
 use crate::tokenizer::{inject_tools_prompt, parse_tool_calls, tool_names_from_defs, ChatMessage};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-struct ServerState {
+const STUDIO_HTML: &str = include_str!("ui.html");
+const MAX_LOGS: usize = 120;
+
+struct EngineSlot {
     engine: Option<UnderkeelEngine>,
     max_ctx: usize,
+    kv_fmt: KvFmt,
     ngram_k: Option<usize>,
+}
+
+#[derive(Clone)]
+struct RequestLog {
+    ts: u64,
+    method: String,
+    path: String,
+    status: u16,
+    ms: f64,
+    model: String,
+    tokens: usize,
+    tok_s: f64,
+}
+
+struct Telemetry {
+    host: String,
+    port: u16,
+    loaded_model: Option<String>,
+    loaded_path: Option<String>,
+    arch: Option<String>,
+    quant: Option<String>,
+    weight_bytes: u64,
+    kv_fmt: String,
+    kv_pos: usize,
+    max_ctx: usize,
+    kv_shifts: usize,
+    prefix_hits: usize,
+    ngram_k: Option<usize>,
+    last_tok_s: f64,
+    last_prefill_ms: f64,
+    busy: bool,
+    loading_model: Option<String>,
+    active_pull: Option<PullProgress>,
+    logs: VecDeque<RequestLog>,
+}
+
+impl Telemetry {
+    fn sync_from_engine(&mut self, eng: &UnderkeelEngine, ngram_k: Option<usize>) {
+        self.loaded_model = Some(eng.model_name.clone());
+        self.loaded_path = Some(eng.model_path.to_string_lossy().to_string());
+        self.arch = Some(eng.arch.clone());
+        self.quant = Some(eng.quant());
+        self.weight_bytes = eng.weight_bytes;
+        self.kv_fmt = eng.kv_fmt_str().to_string();
+        self.kv_pos = eng.kv_pos();
+        self.max_ctx = eng.max_ctx;
+        self.kv_shifts = eng.kv_shifts();
+        self.prefix_hits = eng.last_prefix_hits();
+        self.ngram_k = ngram_k;
+    }
+
+    fn clear_engine(&mut self) {
+        self.loaded_model = None;
+        self.loaded_path = None;
+        self.arch = None;
+        self.quant = None;
+        self.weight_bytes = 0;
+        self.kv_pos = 0;
+        self.kv_shifts = 0;
+        self.prefix_hits = 0;
+        self.last_tok_s = 0.0;
+        self.last_prefill_ms = 0.0;
+    }
+
+    fn push_log(&mut self, entry: RequestLog) {
+        if self.logs.len() >= MAX_LOGS {
+            self.logs.pop_back();
+        }
+        self.logs.push_front(entry);
+    }
+
+    fn to_json(&self) -> Value {
+        let base = format!("http://{}:{}", self.host, self.port);
+        let pull_json = self.active_pull.as_ref().map(|p| {
+            json!({
+                "spec": p.spec,
+                "filename": p.filename,
+                "downloaded_bytes": p.downloaded_bytes,
+                "total_bytes": p.total_bytes,
+                "percent": p.percent,
+                "speed_mbps": p.speed_mbps,
+                "status": p.status,
+            })
+        });
+        json!({
+            "ok": true,
+            "engine": "underkeel",
+            "version": env!("CARGO_PKG_VERSION"),
+            "host": self.host,
+            "port": self.port,
+            "ui_url": format!("{base}/"),
+            "openai_base": format!("{base}/v1"),
+            "ollama_base": format!("{base}/api"),
+            "loaded_model": self.loaded_model,
+            "loaded_path": self.loaded_path,
+            "arch": self.arch,
+            "quant": self.quant,
+            "weight_bytes": self.weight_bytes,
+            "kv_fmt": self.kv_fmt,
+            "kv_pos": self.kv_pos,
+            "max_ctx": self.max_ctx,
+            "kv_shifts": self.kv_shifts,
+            "prefix_hits": self.prefix_hits,
+            "ngram_k": self.ngram_k,
+            "last_tok_s": self.last_tok_s,
+            "last_prefill_ms": self.last_prefill_ms,
+            "busy": self.busy,
+            "loading_model": self.loading_model,
+            "active_pull": pull_json,
+        })
+    }
+}
+
+struct SharedServer {
+    slot: Mutex<EngineSlot>,
+    telemetry: Mutex<Telemetry>,
 }
 
 fn unix_ts() -> u64 {
@@ -27,39 +160,137 @@ fn unix_ts() -> u64 {
         .unwrap_or(0)
 }
 
-fn ensure_model<'a>(state: &'a mut ServerState, requested: &str) -> Result<&'a mut UnderkeelEngine, String> {
+fn kv_fmt_str(f: KvFmt) -> &'static str {
+    match f {
+        KvFmt::F32 => "f32",
+        KvFmt::F16 => "f16",
+        KvFmt::Q8_0 => "q8_0",
+    }
+}
+
+fn model_to_json(m: &LocalModel, loaded_name: Option<&str>, loaded_path: Option<&str>) -> Value {
+    let p_str = m.path.to_string_lossy().to_string();
+    let is_loaded = loaded_name
+        .map(|ln| ln.eq_ignore_ascii_case(&m.name))
+        .unwrap_or(false)
+        || loaded_path.map(|lp| lp == p_str).unwrap_or(false);
+    json!({
+        "name": m.name,
+        "path": p_str,
+        "size_bytes": m.size_bytes,
+        "source": m.source,
+        "arch": m.arch,
+        "quant": m.quant,
+        "ctx_len": m.ctx_len,
+        "loaded": is_loaded,
+    })
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(raw_target: &str, key: &str) -> Option<String> {
+    let query = raw_target.split_once('?')?.1;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(url_decode(v));
+        }
+    }
+    None
+}
+
+fn ensure_model<'a>(
+    slot: &'a mut EngineSlot,
+    telemetry: &Mutex<Telemetry>,
+    requested: &str,
+) -> Result<&'a mut UnderkeelEngine, String> {
     let want = if requested.is_empty() {
-        if let Some(ref eng) = state.engine {
+        if let Some(ref eng) = slot.engine {
             eng.model_name.clone()
         } else {
             list_local_models()
                 .first()
                 .map(|m| m.name.clone())
-                .ok_or_else(|| "No local GGUF models found. Run `underkeel pull qwen3:8b` first.".to_string())?
+                .ok_or_else(|| {
+                    "No local GGUF models found. Import a .gguf file or pull a model in Underkeel Studio.".to_string()
+                })?
         }
     } else {
         requested.to_string()
     };
 
-    let need_load = match &state.engine {
-        Some(eng) => !eng.model_name.eq_ignore_ascii_case(&want) && eng.model_path.to_string_lossy() != want,
+    let need_load = match &slot.engine {
+        Some(eng) => {
+            !eng.model_name.eq_ignore_ascii_case(&want)
+                && eng.model_path.to_string_lossy() != want
+        }
         None => true,
     };
     if need_load {
-        let path = resolve_local(&want)
-            .ok_or_else(|| format!("Model '{want}' not found locally. Run `underkeel pull {want}` or pass a .gguf path."))?;
-        eprintln!("[underkeel] loading model '{want}' from {}", path.display());
-        let eng = UnderkeelEngine::load(&path, &want, state.max_ctx)
-            .map_err(|e| format!("Failed to load model '{want}': {e}"))?;
-        state.engine = Some(eng);
+        let path = resolve_local(&want).ok_or_else(|| {
+            format!("Model '{want}' not found locally. Pull it from Models & Hub or pass a .gguf path.")
+        })?;
+        if let Ok(mut t) = telemetry.lock() {
+            t.loading_model = Some(want.clone());
+        }
+        // Drop previous engine first to release Metal unified memory before allocating the next one.
+        slot.engine = None;
+        eprintln!(
+            "[underkeel] loading model '{want}' (ctx={}, kv={}) from {}",
+            slot.max_ctx,
+            kv_fmt_str(slot.kv_fmt),
+            path.display()
+        );
+        let res = UnderkeelEngine::load_with_kv(&path, &want, slot.max_ctx, slot.kv_fmt);
+        if let Ok(mut t) = telemetry.lock() {
+            t.loading_model = None;
+        }
+        let eng = res.map_err(|e| format!("Failed to load model '{want}': {e}"))?;
+        if let Ok(mut t) = telemetry.lock() {
+            t.sync_from_engine(&eng, slot.ngram_k);
+        }
+        slot.engine = Some(eng);
     }
-    Ok(state.engine.as_mut().unwrap())
+    Ok(slot.engine.as_mut().unwrap())
+}
+
+fn write_html(stream: &mut TcpStream, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
 }
 
 fn write_json(stream: &mut TcpStream, status: &str, body: &Value) {
     let payload = body.to_string();
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         payload.len(),
         payload
     );
@@ -69,7 +300,7 @@ fn write_json(stream: &mut TcpStream, status: &str, body: &Value) {
 
 fn write_sse_headers(stream: &mut TcpStream, content_type: &str) -> std::io::Result<()> {
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(hdr.as_bytes())?;
     stream.flush()
@@ -131,6 +362,11 @@ fn parse_opts(req: &Value, default_ngram: Option<usize>) -> GenerateOptions {
         .and_then(|v| v.as_u64())
         .unwrap_or_else(unix_ts);
     let thinking = req.get("thinking").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ngram_k = match req.get("ngram") {
+        Some(Value::Number(n)) => n.as_u64().map(|x| x as usize).filter(|&x| x >= 2),
+        Some(Value::Null) => default_ngram,
+        _ => default_ngram,
+    };
     let mut stop_strings = Vec::new();
     if let Some(st) = req.get("stop") {
         if let Some(s) = st.as_str() {
@@ -169,7 +405,7 @@ fn parse_opts(req: &Value, default_ngram: Option<usize>) -> GenerateOptions {
             seed,
         },
         thinking,
-        ngram_k: default_ngram,
+        ngram_k,
         stop_strings,
         auto_compact,
         json_mode,
@@ -182,7 +418,6 @@ fn parse_messages(req: &Value) -> Vec<ChatMessage> {
         for m in arr {
             let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
             let mut content = m.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            // Reconstruct assistant tool_calls history for multi-turn agent loops
             if role == "assistant" {
                 if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
@@ -214,7 +449,6 @@ fn parse_messages(req: &Value) -> Vec<ChatMessage> {
             out.push(ChatMessage { role, content });
         }
     }
-    // If response_format specifies a json_schema, append a concise schema hint to the system message.
     if let Some(schema) = req
         .get("response_format")
         .and_then(|rf| rf.get("json_schema"))
@@ -249,7 +483,32 @@ fn pending_tag_prefix_len(s: &str, tag: &str) -> usize {
     0
 }
 
-fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
+fn log_request(
+    shared: &SharedServer,
+    method: &str,
+    path: &str,
+    status: u16,
+    t0: Instant,
+    model: &str,
+    tokens: usize,
+    tok_s: f64,
+) {
+    if let Ok(mut t) = shared.telemetry.lock() {
+        t.push_log(RequestLog {
+            ts: unix_ts(),
+            method: method.to_string(),
+            path: path.to_string(),
+            status,
+            ms: t0.elapsed().as_secs_f64() * 1e3,
+            model: model.to_string(),
+            tokens,
+            tok_s,
+        });
+    }
+}
+
+fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
+    let t_req = Instant::now();
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -263,7 +522,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
         return;
     }
     let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+    let raw_target = parts[1];
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     let mut content_length: usize = 0;
     loop {
@@ -283,7 +543,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
     }
 
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes());
         return;
     }
@@ -295,13 +555,479 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
     }
 
     match (method, path) {
-        ("GET", "/health") | ("GET", "/") => {
-            let loaded = state.lock().ok().and_then(|s| s.engine.as_ref().map(|e| e.model_name.clone()));
+        ("GET", "/") | ("GET", "/index.html") => {
+            write_html(&mut stream, STUDIO_HTML);
+        }
+        ("GET", "/health") => {
+            let (loaded, port) = shared
+                .telemetry
+                .lock()
+                .map(|t| (t.loaded_model.clone(), t.port))
+                .unwrap_or((None, 11434));
             write_json(
                 &mut stream,
                 "200 OK",
-                &json!({"status": "ok", "engine": "underkeel", "version": env!("CARGO_PKG_VERSION"), "loaded_model": loaded}),
+                &json!({
+                    "status": "ok",
+                    "engine": "underkeel",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "loaded_model": loaded,
+                    "port": port
+                }),
             );
+        }
+        ("GET", "/api/status") => {
+            let body = shared
+                .telemetry
+                .lock()
+                .map(|t| t.to_json())
+                .unwrap_or_else(|_| json!({"ok": false}));
+            write_json(&mut stream, "200 OK", &body);
+        }
+        ("GET", "/api/models") => {
+            let (loaded_name, loaded_path) = shared
+                .telemetry
+                .lock()
+                .map(|t| (t.loaded_model.clone(), t.loaded_path.clone()))
+                .unwrap_or((None, None));
+            let models: Vec<Value> = list_local_models()
+                .iter()
+                .map(|m| model_to_json(m, loaded_name.as_deref(), loaded_path.as_deref()))
+                .collect();
+            write_json(&mut stream, "200 OK", &json!({ "models": models }));
+        }
+        ("GET", "/api/catalog") => {
+            let locals = list_local_models();
+            let items: Vec<Value> = ALIASES
+                .iter()
+                .map(|a| {
+                    let installed = locals.iter().any(|m| {
+                        m.name.eq_ignore_ascii_case(a.name)
+                            || m.path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .map(|f| f.eq_ignore_ascii_case(a.filename))
+                                .unwrap_or(false)
+                    });
+                    json!({
+                        "name": a.name,
+                        "family": a.family,
+                        "hf_repo": a.hf_repo,
+                        "filename": a.filename,
+                        "quant": a.quant,
+                        "size_gb": a.size_gb,
+                        "recommended_ram_gb": a.recommended_ram_gb,
+                        "description": a.description,
+                        "installed": installed,
+                    })
+                })
+                .collect();
+            write_json(&mut stream, "200 OK", &json!({ "catalog": items }));
+        }
+        ("GET", "/api/hf/search") => {
+            let q = query_param(raw_target, "q").unwrap_or_default();
+            let limit = query_param(raw_target, "limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(12);
+            if q.trim().is_empty() {
+                write_json(&mut stream, "200 OK", &json!({ "models": [] }));
+                return;
+            }
+            match search_hf_gguf(&q, limit) {
+                Ok(v) => {
+                    write_json(&mut stream, "200 OK", &v);
+                    log_request(&shared, method, path, 200, t_req, &q, 0, 0.0);
+                }
+                Err(e) => {
+                    write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e }));
+                    log_request(&shared, method, path, 502, t_req, &q, 0, 0.0);
+                }
+            }
+        }
+        ("GET", "/api/hf/files") => {
+            let repo = query_param(raw_target, "repo").unwrap_or_default();
+            if repo.trim().is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "repo parameter required" }));
+                return;
+            }
+            match list_hf_gguf_files(&repo) {
+                Ok(v) => write_json(&mut stream, "200 OK", &v),
+                Err(e) => write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/import") => {
+            let req: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json(&mut stream, "400 Bad Request", &json!({"error": format!("invalid json: {e}")}));
+                    return;
+                }
+            };
+            let path_str = req.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let copy_file = req.get("copy").and_then(|v| v.as_bool()).unwrap_or(false);
+            if path_str.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({"error": "path is required"}));
+                return;
+            }
+            // Expand leading ~/ cleanly
+            let expanded = if let Some(rest) = path_str.strip_prefix("~/") {
+                crate::registry::home_dir().join(rest)
+            } else {
+                Path::new(path_str).to_path_buf()
+            };
+            match import_local_gguf(&expanded, copy_file) {
+                Ok(m) => {
+                    let (ln, lp) = shared
+                        .telemetry
+                        .lock()
+                        .map(|t| (t.loaded_model.clone(), t.loaded_path.clone()))
+                        .unwrap_or((None, None));
+                    let mj = model_to_json(&m, ln.as_deref(), lp.as_deref());
+                    log_request(&shared, method, path, 200, t_req, &m.name, 0, 0.0);
+                    write_json(&mut stream, "200 OK", &json!({ "ok": true, "model": mj }));
+                }
+                Err(e) => {
+                    log_request(&shared, method, path, 400, t_req, path_str, 0, 0.0);
+                    write_json(&mut stream, "400 Bad Request", &json!({ "ok": false, "error": e.to_string() }));
+                }
+            }
+        }
+        ("POST", "/api/pull") => {
+            let req: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json(&mut stream, "400 Bad Request", &json!({"error": format!("invalid json: {e}")}));
+                    return;
+                }
+            };
+            let spec = req
+                .get("model")
+                .or_else(|| req.get("spec"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if spec.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({"error": "model spec required"}));
+                return;
+            }
+            if write_sse_headers(&mut stream, "text/event-stream").is_err() {
+                return;
+            }
+            let pull_res = pull_model_with_progress(&spec, |prog| {
+                if let Ok(mut t) = shared.telemetry.lock() {
+                    t.active_pull = Some(prog.clone());
+                }
+                let ev = json!({
+                    "spec": prog.spec,
+                    "filename": prog.filename,
+                    "downloaded_bytes": prog.downloaded_bytes,
+                    "total_bytes": prog.total_bytes,
+                    "percent": prog.percent,
+                    "speed_mbps": prog.speed_mbps,
+                    "status": prog.status,
+                });
+                write_chunk(&mut stream, format!("data: {}\n\n", ev).as_bytes()).is_ok()
+            });
+            if let Ok(mut t) = shared.telemetry.lock() {
+                t.active_pull = None;
+            }
+            match pull_res {
+                Ok(saved_path) => {
+                    let locals = list_local_models();
+                    let found = locals.iter().find(|m| m.path == saved_path);
+                    let mj = found.map(|m| model_to_json(m, None, None));
+                    let fin = json!({
+                        "status": "complete",
+                        "spec": spec,
+                        "path": saved_path.to_string_lossy(),
+                        "model": mj,
+                    });
+                    let _ = write_chunk(&mut stream, format!("data: {}\n\n", fin).as_bytes());
+                    log_request(&shared, method, path, 200, t_req, &spec, 0, 0.0);
+                }
+                Err(e) => {
+                    let err_ev = json!({ "status": "error", "spec": spec, "error": e.to_string() });
+                    let _ = write_chunk(&mut stream, format!("data: {}\n\n", err_ev).as_bytes());
+                    log_request(&shared, method, path, 500, t_req, &spec, 0, 0.0);
+                }
+            }
+            end_chunks(&mut stream);
+        }
+        ("POST", "/api/models/load") => {
+            let req: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json(&mut stream, "400 Bad Request", &json!({"error": format!("invalid json: {e}")}));
+                    return;
+                }
+            };
+            let model_req = req.get("model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if model_req.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({"error": "model is required"}));
+                return;
+            }
+            let Some(model_path) = resolve_local(&model_req) else {
+                write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({"ok": false, "error": format!("Model '{model_req}' not found locally")}),
+                );
+                return;
+            };
+
+            let mut slot = shared.slot.lock().unwrap();
+            let req_ctx = req
+                .get("ctx")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(256, 65536))
+                .unwrap_or(slot.max_ctx);
+            let req_kv = req
+                .get("kv")
+                .and_then(|v| v.as_str())
+                .and_then(KvFmt::parse)
+                .unwrap_or(slot.kv_fmt);
+            let req_ngram = match req.get("ngram") {
+                Some(Value::Number(n)) => n.as_u64().map(|x| x as usize).filter(|&x| x >= 2),
+                Some(Value::Null) => None,
+                Some(Value::Bool(false)) => None,
+                _ => slot.ngram_k,
+            };
+
+            let already_same = slot.engine.as_ref().map(|e| {
+                (e.model_name.eq_ignore_ascii_case(&model_req) || e.model_path == model_path)
+                    && e.max_ctx == req_ctx
+                    && e.kv_fmt == req_kv
+            }).unwrap_or(false);
+
+            slot.max_ctx = req_ctx;
+            slot.kv_fmt = req_kv;
+            slot.ngram_k = req_ngram;
+
+            if !already_same {
+                if let Ok(mut t) = shared.telemetry.lock() {
+                    t.loading_model = Some(model_req.clone());
+                    t.busy = true;
+                }
+                // Release old GPU arena before allocating the new model.
+                slot.engine = None;
+                eprintln!(
+                    "[underkeel] loading '{model_req}' (ctx={req_ctx}, kv={}) from {}",
+                    kv_fmt_str(req_kv),
+                    model_path.display()
+                );
+                let res = UnderkeelEngine::load_with_kv(&model_path, &model_req, req_ctx, req_kv);
+                if let Ok(mut t) = shared.telemetry.lock() {
+                    t.loading_model = None;
+                    t.busy = false;
+                }
+                match res {
+                    Ok(eng) => {
+                        if let Ok(mut t) = shared.telemetry.lock() {
+                            t.sync_from_engine(&eng, slot.ngram_k);
+                        }
+                        slot.engine = Some(eng);
+                    }
+                    Err(e) => {
+                        if let Ok(mut t) = shared.telemetry.lock() {
+                            t.clear_engine();
+                        }
+                        log_request(&shared, method, path, 500, t_req, &model_req, 0, 0.0);
+                        write_json(&mut stream, "500 Internal Server Error", &json!({"ok": false, "error": e.to_string()}));
+                        return;
+                    }
+                }
+            } else if let Some(ref eng) = slot.engine {
+                if let Ok(mut t) = shared.telemetry.lock() {
+                    t.sync_from_engine(eng, slot.ngram_k);
+                }
+            }
+            drop(slot);
+            log_request(&shared, method, path, 200, t_req, &model_req, 0, 0.0);
+            let status_json = shared.telemetry.lock().map(|t| t.to_json()).unwrap_or_else(|_| json!({}));
+            write_json(&mut stream, "200 OK", &status_json);
+        }
+        ("POST", "/api/models/unload") => {
+            let prev = {
+                let mut slot = shared.slot.lock().unwrap();
+                let p = slot.engine.as_ref().map(|e| e.model_name.clone()).unwrap_or_default();
+                slot.engine = None;
+                p
+            };
+            if let Ok(mut t) = shared.telemetry.lock() {
+                t.clear_engine();
+            }
+            eprintln!("[underkeel] unloaded model '{prev}' (GPU memory freed)");
+            log_request(&shared, method, path, 200, t_req, &prev, 0, 0.0);
+            let status_json = shared.telemetry.lock().map(|t| t.to_json()).unwrap_or_else(|_| json!({}));
+            write_json(&mut stream, "200 OK", &status_json);
+        }
+        ("POST", "/api/kv/reset") => {
+            let model_name = {
+                let mut slot = shared.slot.lock().unwrap();
+                let ng = slot.ngram_k;
+                if let Some(ref mut eng) = slot.engine {
+                    eng.reset();
+                    if let Ok(mut t) = shared.telemetry.lock() {
+                        t.sync_from_engine(eng, ng);
+                    }
+                    eng.model_name.clone()
+                } else {
+                    String::new()
+                }
+            };
+            log_request(&shared, method, path, 200, t_req, &model_name, 0, 0.0);
+            let status_json = shared.telemetry.lock().map(|t| t.to_json()).unwrap_or_else(|_| json!({}));
+            write_json(&mut stream, "200 OK", &status_json);
+        }
+        ("POST", "/api/compact") => {
+            let req: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json(&mut stream, "400 Bad Request", &json!({"error": format!("invalid json: {e}")}));
+                    return;
+                }
+            };
+            let messages = parse_messages(&req);
+            let model_req = req.get("model").and_then(|v| v.as_str()).unwrap_or("");
+            let mut slot = shared.slot.lock().unwrap();
+            let default_ng = slot.ngram_k;
+            if let Ok(mut t) = shared.telemetry.lock() {
+                t.busy = true;
+            }
+            let eng = match ensure_model(&mut slot, &shared.telemetry, model_req) {
+                Ok(e) => e,
+                Err(msg) => {
+                    if let Ok(mut t) = shared.telemetry.lock() {
+                        t.busy = false;
+                    }
+                    write_json(&mut stream, "404 Not Found", &json!({"ok": false, "error": msg}));
+                    return;
+                }
+            };
+            let (compacted_msgs, did) = eng.compact_messages_force(&messages);
+            let model_name = eng.model_name.clone();
+            if let Ok(mut t) = shared.telemetry.lock() {
+                t.sync_from_engine(eng, default_ng);
+                t.busy = false;
+            }
+            drop(slot);
+            log_request(&shared, method, path, 200, t_req, &model_name, 0, 0.0);
+            let out_msgs: Vec<Value> = compacted_msgs
+                .into_iter()
+                .map(|m| json!({"role": m.role, "content": m.content}))
+                .collect();
+            write_json(&mut stream, "200 OK", &json!({ "ok": true, "compacted": did, "messages": out_msgs }));
+        }
+        ("POST", "/api/bench") => {
+            let req: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json(&mut stream, "400 Bad Request", &json!({"error": format!("invalid json: {e}")}));
+                    return;
+                }
+            };
+            let model_req = req.get("model").and_then(|v| v.as_str()).unwrap_or("");
+            let prompt_len = req
+                .get("prompt_len")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(8, 2048))
+                .unwrap_or(512);
+            let gen = req
+                .get("gen")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(8, 256))
+                .unwrap_or(64);
+            let mut slot = shared.slot.lock().unwrap();
+            let default_ng = slot.ngram_k;
+            let ngram_k = match req.get("ngram") {
+                Some(Value::Number(n)) => n.as_u64().map(|x| x as usize).filter(|&x| x >= 2),
+                Some(Value::Null) => None,
+                _ => default_ng,
+            };
+            if let Ok(mut t) = shared.telemetry.lock() {
+                t.busy = true;
+            }
+            let eng = match ensure_model(&mut slot, &shared.telemetry, model_req) {
+                Ok(e) => e,
+                Err(msg) => {
+                    if let Ok(mut t) = shared.telemetry.lock() {
+                        t.busy = false;
+                    }
+                    write_json(&mut stream, "404 Not Found", &json!({"ok": false, "error": msg}));
+                    return;
+                }
+            };
+            let eff_prompt = prompt_len.min(eng.max_ctx.saturating_sub(gen + 16).max(8));
+            let seed_ids = eng.tokenizer.encode("The capital of France is", true, true);
+            let mut prompt_ids = Vec::with_capacity(eff_prompt);
+            while prompt_ids.len() < eff_prompt {
+                prompt_ids.push(seed_ids[prompt_ids.len() % seed_ids.len()]);
+            }
+            // Warmup + measured run (matching llama-bench steady-state)
+            let _ = eng.bench_n1(&prompt_ids, gen.min(16), ngram_k);
+            let (pf_s, dc_s, n_gen) = eng.bench_n1(&prompt_ids, gen, ngram_k);
+            let pf_tps = eff_prompt as f64 / pf_s.max(1e-9);
+            let dc_tps = n_gen as f64 / dc_s.max(1e-9);
+            let model_name = eng.model_name.clone();
+            let arch = eng.arch.clone();
+            let quant = eng.quant();
+            let kv_fmt_s = eng.kv_fmt_str().to_string();
+            if let Ok(mut t) = shared.telemetry.lock() {
+                t.sync_from_engine(eng, default_ng);
+                t.last_tok_s = dc_tps;
+                t.last_prefill_ms = pf_s * 1e3;
+                t.busy = false;
+            }
+            drop(slot);
+            log_request(&shared, method, path, 200, t_req, &model_name, n_gen, dc_tps);
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "model": model_name,
+                    "arch": arch,
+                    "quant": quant,
+                    "kv_fmt": kv_fmt_s,
+                    "prompt_tokens": eff_prompt,
+                    "gen_tokens": n_gen,
+                    "prefill_ms": pf_s * 1e3,
+                    "prefill_tok_s": pf_tps,
+                    "decode_ms": dc_s * 1e3,
+                    "decode_tok_s": dc_tps,
+                }),
+            );
+        }
+        ("GET", "/api/logs") => {
+            let logs: Vec<Value> = shared
+                .telemetry
+                .lock()
+                .map(|t| {
+                    t.logs
+                        .iter()
+                        .map(|l| {
+                            json!({
+                                "ts": l.ts,
+                                "method": l.method,
+                                "path": l.path,
+                                "status": l.status,
+                                "ms": l.ms,
+                                "model": l.model,
+                                "tokens": l.tokens,
+                                "tok_s": l.tok_s,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            write_json(&mut stream, "200 OK", &json!({ "logs": logs }));
+        }
+        ("POST", "/api/logs/clear") => {
+            if let Ok(mut t) = shared.telemetry.lock() {
+                t.logs.clear();
+            }
+            write_json(&mut stream, "200 OK", &json!({ "ok": true }));
         }
         ("GET", "/v1/models") => {
             let models: Vec<Value> = list_local_models()
@@ -313,6 +1039,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                         "created": 1735689600,
                         "owned_by": "underkeel",
                         "size_bytes": m.size_bytes,
+                        "arch": m.arch,
+                        "quant": m.quant,
                     })
                 })
                 .collect();
@@ -326,7 +1054,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                         "name": m.name,
                         "model": m.name,
                         "size": m.size_bytes,
-                        "details": {"format": "gguf", "source": m.source}
+                        "details": {
+                            "format": "gguf",
+                            "family": m.arch,
+                            "quantization_level": m.quant,
+                            "source": m.source
+                        }
                     })
                 })
                 .collect();
@@ -361,12 +1094,19 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             if has_tools {
                 messages = inject_tools_prompt(&messages, &tools_defs);
             }
-            let mut guard = state.lock().unwrap();
-            let default_ng = guard.ngram_k;
+            let mut slot = shared.slot.lock().unwrap();
+            let default_ng = slot.ngram_k;
             let opts = parse_opts(&req, default_ng);
-            let eng = match ensure_model(&mut guard, model_req) {
+            if let Ok(mut t) = shared.telemetry.lock() {
+                t.busy = true;
+            }
+            let eng = match ensure_model(&mut slot, &shared.telemetry, model_req) {
                 Ok(e) => e,
                 Err(msg) => {
+                    if let Ok(mut t) = shared.telemetry.lock() {
+                        t.busy = false;
+                    }
+                    log_request(&shared, method, path, 404, t_req, model_req, 0, 0.0);
                     write_json(&mut stream, "404 Not Found", &json!({"error": {"message": msg}}));
                     return;
                 }
@@ -378,6 +1118,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
 
             if do_stream {
                 if write_sse_headers(&mut stream, "text/event-stream").is_err() {
+                    if let Ok(mut t) = shared.telemetry.lock() {
+                        t.busy = false;
+                    }
                     return;
                 }
                 let mut hold = String::new();
@@ -497,6 +1240,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                     }
                 }
 
+                let tps = (rep.generated_tokens as f64) / rep.decode_s.max(1e-9);
+                if let Ok(mut t) = shared.telemetry.lock() {
+                    t.sync_from_engine(eng, default_ng);
+                    t.last_tok_s = tps;
+                    t.last_prefill_ms = rep.prefill_s * 1e3;
+                    t.busy = false;
+                }
                 let done_chunk = json!({
                     "id": cid,
                     "object": "chat.completion.chunk",
@@ -510,14 +1260,24 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                         "prefix_cache_hits": rep.prefix_hits,
                         "compacted": rep.compacted,
                         "kv_shifts": rep.kv_shifts,
-                        "tokens_per_second": (rep.generated_tokens as f64) / rep.decode_s.max(1e-9),
+                        "prefill_ms": rep.prefill_s * 1e3,
+                        "tokens_per_second": tps,
                     }
                 });
                 let _ = write_chunk(&mut stream, format!("data: {}\n\ndata: [DONE]\n\n", done_chunk).as_bytes());
                 end_chunks(&mut stream);
+                drop(slot);
+                log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
             } else {
                 let rep = eng.chat_stream(&messages, &opts, |_| true);
                 let tps = rep.generated_tokens as f64 / rep.decode_s.max(1e-9);
+                if let Ok(mut t) = shared.telemetry.lock() {
+                    t.sync_from_engine(eng, default_ng);
+                    t.last_tok_s = tps;
+                    t.last_prefill_ms = rep.prefill_s * 1e3;
+                    t.busy = false;
+                }
+                drop(slot);
                 let (msg_obj, final_finish) = if has_tools {
                     let (clean, calls) = parse_tool_calls(&rep.text, &tool_names, &call_prefix);
                     if !calls.is_empty() {
@@ -545,6 +1305,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                 } else {
                     (json!({"role": "assistant", "content": rep.text}), rep.finish_reason.clone())
                 };
+                log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
                 write_json(
                     &mut stream,
                     "200 OK",
@@ -584,12 +1345,19 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             let model_req = req.get("model").and_then(|v| v.as_str()).unwrap_or("");
             let prompt = req.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
             let do_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut guard = state.lock().unwrap();
-            let default_ng = guard.ngram_k;
+            let mut slot = shared.slot.lock().unwrap();
+            let default_ng = slot.ngram_k;
             let opts = parse_opts(&req, default_ng);
-            let eng = match ensure_model(&mut guard, model_req) {
+            if let Ok(mut t) = shared.telemetry.lock() {
+                t.busy = true;
+            }
+            let eng = match ensure_model(&mut slot, &shared.telemetry, model_req) {
                 Ok(e) => e,
                 Err(msg) => {
+                    if let Ok(mut t) = shared.telemetry.lock() {
+                        t.busy = false;
+                    }
+                    log_request(&shared, method, path, 404, t_req, model_req, 0, 0.0);
                     write_json(&mut stream, "404 Not Found", &json!({"error": {"message": msg}}));
                     return;
                 }
@@ -599,6 +1367,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             let model_id = eng.model_name.clone();
             if do_stream {
                 if write_sse_headers(&mut stream, "text/event-stream").is_err() {
+                    if let Ok(mut t) = shared.telemetry.lock() {
+                        t.busy = false;
+                    }
                     return;
                 }
                 let rep = eng.generate_stream(prompt, &opts, |piece| {
@@ -611,14 +1382,32 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                     });
                     write_chunk(&mut stream, format!("data: {}\n\n", chunk).as_bytes()).is_ok()
                 });
+                let tps = rep.generated_tokens as f64 / rep.decode_s.max(1e-9);
+                if let Ok(mut t) = shared.telemetry.lock() {
+                    t.sync_from_engine(eng, default_ng);
+                    t.last_tok_s = tps;
+                    t.last_prefill_ms = rep.prefill_s * 1e3;
+                    t.busy = false;
+                }
                 let done = json!({
                     "id": cid, "object": "text_completion", "created": created, "model": model_id,
                     "choices": [{"index": 0, "text": "", "finish_reason": rep.finish_reason}]
                 });
                 let _ = write_chunk(&mut stream, format!("data: {}\n\ndata: [DONE]\n\n", done).as_bytes());
                 end_chunks(&mut stream);
+                drop(slot);
+                log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
             } else {
                 let rep = eng.generate_stream(prompt, &opts, |_| true);
+                let tps = rep.generated_tokens as f64 / rep.decode_s.max(1e-9);
+                if let Ok(mut t) = shared.telemetry.lock() {
+                    t.sync_from_engine(eng, default_ng);
+                    t.last_tok_s = tps;
+                    t.last_prefill_ms = rep.prefill_s * 1e3;
+                    t.busy = false;
+                }
+                drop(slot);
+                log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
                 write_json(
                     &mut stream,
                     "200 OK",
@@ -632,14 +1421,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                             "prompt_tokens": rep.prompt_tokens,
                             "completion_tokens": rep.generated_tokens,
                             "total_tokens": rep.prompt_tokens + rep.generated_tokens,
-                            "tokens_per_second": rep.generated_tokens as f64 / rep.decode_s.max(1e-9)
+                            "tokens_per_second": tps
                         }
                     }),
                 );
             }
         }
         ("POST", "/api/chat") | ("POST", "/api/generate") => {
-            // Ollama-compatible NDJSON endpoint
             let req: Value = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
                 Err(e) => {
@@ -650,12 +1438,19 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             let is_chat = path == "/api/chat";
             let model_req = req.get("model").and_then(|v| v.as_str()).unwrap_or("");
             let do_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
-            let mut guard = state.lock().unwrap();
-            let default_ng = guard.ngram_k;
+            let mut slot = shared.slot.lock().unwrap();
+            let default_ng = slot.ngram_k;
             let opts = parse_opts(&req, default_ng);
-            let eng = match ensure_model(&mut guard, model_req) {
+            if let Ok(mut t) = shared.telemetry.lock() {
+                t.busy = true;
+            }
+            let eng = match ensure_model(&mut slot, &shared.telemetry, model_req) {
                 Ok(e) => e,
                 Err(msg) => {
+                    if let Ok(mut t) = shared.telemetry.lock() {
+                        t.busy = false;
+                    }
+                    log_request(&shared, method, path, 404, t_req, model_req, 0, 0.0);
                     write_json(&mut stream, "404 Not Found", &json!({"error": msg}));
                     return;
                 }
@@ -663,6 +1458,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             let model_id = eng.model_name.clone();
             if do_stream {
                 if write_sse_headers(&mut stream, "application/x-ndjson").is_err() {
+                    if let Ok(mut t) = shared.telemetry.lock() {
+                        t.busy = false;
+                    }
                     return;
                 }
                 let rep = if is_chat {
@@ -678,6 +1476,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                         write_chunk(&mut stream, line.as_bytes()).is_ok()
                     })
                 };
+                let tps = rep.generated_tokens as f64 / rep.decode_s.max(1e-9);
+                if let Ok(mut t) = shared.telemetry.lock() {
+                    t.sync_from_engine(eng, default_ng);
+                    t.last_tok_s = tps;
+                    t.last_prefill_ms = rep.prefill_s * 1e3;
+                    t.busy = false;
+                }
                 let tail = json!({
                     "model": model_id,
                     "done": true,
@@ -688,12 +1493,23 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                 });
                 let _ = write_chunk(&mut stream, format!("{tail}\n").as_bytes());
                 end_chunks(&mut stream);
+                drop(slot);
+                log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
             } else {
                 let rep = if is_chat {
                     eng.chat_stream(&parse_messages(&req), &opts, |_| true)
                 } else {
                     eng.generate_stream(req.get("prompt").and_then(|v| v.as_str()).unwrap_or(""), &opts, |_| true)
                 };
+                let tps = rep.generated_tokens as f64 / rep.decode_s.max(1e-9);
+                if let Ok(mut t) = shared.telemetry.lock() {
+                    t.sync_from_engine(eng, default_ng);
+                    t.last_tok_s = tps;
+                    t.last_prefill_ms = rep.prefill_s * 1e3;
+                    t.busy = false;
+                }
+                drop(slot);
+                log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
                 if is_chat {
                     write_json(&mut stream, "200 OK", &json!({
                         "model": model_id,
@@ -726,11 +1542,12 @@ pub fn run_server(
     max_ctx: usize,
     ngram_k: Option<usize>,
 ) -> std::io::Result<()> {
+    let kv_fmt = KvFmt::from_env();
     let mut initial_engine = None;
     if let Some(m) = preload_model {
         if let Some(p) = resolve_local(m) {
             eprintln!("[underkeel] preloading {m} ({})...", p.display());
-            initial_engine = Some(UnderkeelEngine::load(&p, m, max_ctx)?);
+            initial_engine = Some(UnderkeelEngine::load_with_kv(&p, m, max_ctx, kv_fmt)?);
         } else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -738,20 +1555,52 @@ pub fn run_server(
             ));
         }
     }
-    let state = Arc::new(Mutex::new(ServerState {
-        engine: initial_engine,
+
+    let mut telemetry = Telemetry {
+        host: host.to_string(),
+        port,
+        loaded_model: None,
+        loaded_path: None,
+        arch: None,
+        quant: None,
+        weight_bytes: 0,
+        kv_fmt: kv_fmt_str(kv_fmt).to_string(),
+        kv_pos: 0,
         max_ctx,
+        kv_shifts: 0,
+        prefix_hits: 0,
         ngram_k,
-    }));
+        last_tok_s: 0.0,
+        last_prefill_ms: 0.0,
+        busy: false,
+        loading_model: None,
+        active_pull: None,
+        logs: VecDeque::with_capacity(MAX_LOGS),
+    };
+    if let Some(ref eng) = initial_engine {
+        telemetry.sync_from_engine(eng, ngram_k);
+    }
+
+    let shared = Arc::new(SharedServer {
+        slot: Mutex::new(EngineSlot {
+            engine: initial_engine,
+            max_ctx,
+            kv_fmt,
+            ngram_k,
+        }),
+        telemetry: Mutex::new(telemetry),
+    });
+
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)?;
-    println!("Underkeel server listening on http://{addr}");
-    println!("  OpenAI API:  POST http://{addr}/v1/chat/completions");
-    println!("  Ollama API:  POST http://{addr}/api/chat");
-    println!("  Models:      GET  http://{addr}/v1/models");
+    println!("Underkeel Studio & Local Infra Server listening on http://{addr}");
+    println!("  Studio UI:   http://{addr}/");
+    println!("  OpenAI API:  http://{addr}/v1/chat/completions");
+    println!("  Ollama API:  http://{addr}/api/chat");
+    println!("  Models Hub:  GET http://{addr}/api/models  |  POST http://{addr}/api/import");
     for stream in listener.incoming() {
         if let Ok(s) = stream {
-            let st = Arc::clone(&state);
+            let st = Arc::clone(&shared);
             std::thread::spawn(move || handle_client(s, st));
         }
     }

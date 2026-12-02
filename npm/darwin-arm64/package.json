@@ -1,6 +1,6 @@
 {
-  "name": "@underkeel/darwin-arm64",
-  "version": "0.1.0",
+  "name": "@reneturcios/underkeel-darwin-arm64",
+  "version": "0.2.0",
   "description": "Apple Silicon (darwin-arm64) native Metal binary for Underkeel",
   "license": "MIT",
   "os": [
@@ -11,5 +11,13 @@
   ],
   "files": [
     "bin/underkeel"
-  ]
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CloudCorpRecords/underkeel.git"
+  },
+  "homepage": "https://github.com/CloudCorpRecords/underkeel#readme"
 }
