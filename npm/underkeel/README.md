@@ -1,6 +1,6 @@
 # Underkeel & Underkeel Studio
 
-**We make the Macs companies already own run AI a full hardware generation faster, with 3.6× longer memory, at $0 API cost.**
+**We make Macs run AI a full hardware generation faster, with 3.6× longer memory, at $0 API cost.**
 
 - **3.6× less memory** → A $1,200 standard Mac runs what used to require a $3,000+ Mac — or a $0 cloud bill instead of ~$500/yr per employee.
 - **25% faster generation** → Your 3-year-old M1 Mac runs AI as fast as a brand-new M3 Mac, for free, via software.
