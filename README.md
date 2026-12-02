@@ -1,6 +1,6 @@
 # Underkeel & Underkeel Studio
 
-**We make Macs run AI a full hardware generation faster, with 3.6× longer memory, at $0 API cost.**
+**We make the Macs companies already own run AI a full hardware generation faster, with 3.6× longer memory, at $0 API cost.**
 
 - **3.6× less memory** → A $1,200 standard Mac runs what used to require a $3,000+ Mac — or a $0 cloud bill instead of ~$500/yr per employee.
 - **25% faster generation** → Your 3-year-old M1 Mac runs AI as fast as a brand-new M3 Mac, for free, via software.
@@ -185,19 +185,6 @@ cargo build --release
 cargo test --release --lib   # 38/38 Metal GPU, Keel, KV, JSON FSM, tool-calling, chat template & eval tests
 ./desktop/build_app.sh       # Builds desktop/dist/Underkeel.app (2.0 MB) & Underkeel-0.2.0-arm64.dmg (1.3 MB)
 ./target/release/underkeel list
-```
-
-## Publishing to npm
-
-```bash
-# 1. Build & copy the release Apple Silicon binary
-cargo build --release
-cp target/release/underkeel npm/darwin-arm64/bin/underkeel
-chmod +x npm/darwin-arm64/bin/underkeel
-
-# 2. Publish platform binary package first, then the main CLI/SDK package
-(cd npm/darwin-arm64 && npm publish --access public)
-(cd npm/underkeel && npm publish)
 ```
 
 ## License
