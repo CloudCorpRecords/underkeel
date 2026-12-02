@@ -78,8 +78,15 @@ pub struct LlmConfig {
     pub vocab: usize,
     pub eps: f32,
     pub rope_base: f64,
+    pub rope_base_local: f64,
+    pub rope_scale_global: f64,
     pub rope_dim: usize,
     pub rope_neox: bool,
+    pub embed_scale: f32,
+    pub attn_scale: f32,
+    pub final_logit_softcap: f32,
+    pub sliding_window: usize,
+    pub is_geglu: bool,
     pub tied_embd: bool,
     pub has_qk_norm: bool,
     pub has_qkv_bias: bool,
@@ -244,13 +251,37 @@ fn parse_config(hdr: &TypedHeader) -> LlmConfig {
     let kvh = u("attention.head_count_kv").unwrap_or(heads);
     let hd = u("attention.key_length").unwrap_or(hidden / heads);
     let eps = f("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32;
-    let rope_base = f("rope.freq_base").unwrap_or(10000.0);
+    let is_gemma = matches!(arch.as_str(), "gemma" | "gemma2" | "gemma3");
+    let rope_base = f("rope.freq_base").unwrap_or(if arch == "gemma3" { 1_000_000.0 } else { 10000.0 });
+    let rope_base_local = f("rope.freq_base_local").unwrap_or(10000.0);
+    let rope_scaling_type = hdr
+        .get(&format!("{arch}.rope.scaling.type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let rope_scale_global = if rope_scaling_type == "linear" {
+        f("rope.scaling.factor").unwrap_or(1.0).max(1.0)
+    } else {
+        1.0
+    };
     let rope_dim = u("rope.dimension_count").unwrap_or(hd);
+    let embed_scale = if is_gemma { (hidden as f32).sqrt() } else { 1.0 };
+    let attn_scale = if arch == "gemma2" || arch == "gemma3" {
+        if let Some(q_pre) = f("attention.query_pre_attn_scalar") {
+            1.0f32 / (q_pre as f32).sqrt()
+        } else {
+            1.0f32 / (hd as f32).sqrt()
+        }
+    } else {
+        1.0f32 / (hd as f32).sqrt()
+    };
+    let final_logit_softcap = f("final_logit_softcapping").unwrap_or(0.0) as f32;
+    let sliding_window = u("attention.sliding_window").unwrap_or(0);
     let emb = hdr.tensor("token_embd.weight").expect("missing token_embd.weight");
     let vocab = emb.dims[1] as usize;
     let tied_embd = hdr.tensor("output.weight").is_none();
     let has_qk_norm = hdr.tensor("blk.0.attn_q_norm.weight").is_some();
-    let has_qkv_bias = hdr.tensor("blk.0.attn_q.bias").is_some();
+    let has_qkv_bias = hdr.tensor("blk.0.attn_q.bias").is_some()
+        || hdr.tensor("blk.0.attn_qkv.bias").is_some();
     let bos_id = hdr.get("tokenizer.ggml.bos_token_id").and_then(|v| v.as_u64()).map(|x| x as u32);
     let eos_id = hdr.get("tokenizer.ggml.eos_token_id").and_then(|v| v.as_u64()).map(|x| x as u32);
     LlmConfig {
@@ -265,7 +296,14 @@ fn parse_config(hdr: &TypedHeader) -> LlmConfig {
         vocab,
         eps,
         rope_base,
+        rope_base_local,
+        rope_scale_global,
         rope_dim,
+        embed_scale,
+        attn_scale,
+        final_logit_softcap,
+        sliding_window,
+        is_geglu: is_gemma,
         tied_embd,
         has_qk_norm,
         has_qkv_bias,
@@ -326,28 +364,45 @@ impl GgufLlm {
             add_t(&mut weight_bytes, "output.weight");
         }
         add_t(&mut weight_bytes, "output_norm.weight");
-        // Precomputed RoPE inv-frequency table [hd/2] f32.
+        // Precomputed RoPE inv-frequency tables [hd/2] f32 (global + optional local for Gemma-3).
         weight_bytes = align256(weight_bytes) + ((cfg.hd / 2) * 4) as u64;
+        if cfg.arch == "gemma3" {
+            weight_bytes = align256(weight_bytes) + ((cfg.hd / 2) * 4) as u64;
+        }
         for l in 0..cfg.layers {
             add_t(&mut weight_bytes, &format!("blk.{l}.attn_norm.weight"));
-            add_t(&mut weight_bytes, &format!("blk.{l}.attn_q.weight"));
-            add_t(&mut weight_bytes, &format!("blk.{l}.attn_k.weight"));
-            add_t(&mut weight_bytes, &format!("blk.{l}.attn_v.weight"));
+            if hdr.tensor(&format!("blk.{l}.attn_qkv.weight")).is_some() {
+                add_t(&mut weight_bytes, &format!("blk.{l}.attn_qkv.weight"));
+                if hdr.tensor(&format!("blk.{l}.attn_qkv.bias")).is_some() {
+                    add_t(&mut weight_bytes, &format!("blk.{l}.attn_qkv.bias"));
+                }
+            } else {
+                add_t(&mut weight_bytes, &format!("blk.{l}.attn_q.weight"));
+                add_t(&mut weight_bytes, &format!("blk.{l}.attn_k.weight"));
+                add_t(&mut weight_bytes, &format!("blk.{l}.attn_v.weight"));
+                for sfx in ["attn_q.bias", "attn_k.bias", "attn_v.bias"] {
+                    let nm = format!("blk.{l}.{sfx}");
+                    if hdr.tensor(&nm).is_some() {
+                        add_t(&mut weight_bytes, &nm);
+                    }
+                }
+            }
             add_t(&mut weight_bytes, &format!("blk.{l}.attn_output.weight"));
-            if hdr.tensor(&format!("blk.{l}.attn_q_norm.weight")).is_some() {
-                add_t(&mut weight_bytes, &format!("blk.{l}.attn_q_norm.weight"));
-            }
-            if hdr.tensor(&format!("blk.{l}.attn_k_norm.weight")).is_some() {
-                add_t(&mut weight_bytes, &format!("blk.{l}.attn_k_norm.weight"));
-            }
-            for sfx in ["attn_q.bias", "attn_k.bias", "attn_v.bias"] {
+            for sfx in [
+                "attn_q_norm.weight",
+                "attn_k_norm.weight",
+                "post_attention_norm.weight",
+                "post_ffw_norm.weight",
+            ] {
                 let nm = format!("blk.{l}.{sfx}");
                 if hdr.tensor(&nm).is_some() {
                     add_t(&mut weight_bytes, &nm);
                 }
             }
             add_t(&mut weight_bytes, &format!("blk.{l}.ffn_norm.weight"));
-            add_t(&mut weight_bytes, &format!("blk.{l}.ffn_gate.weight"));
+            if hdr.tensor(&format!("blk.{l}.ffn_gate.weight")).is_some() {
+                add_t(&mut weight_bytes, &format!("blk.{l}.ffn_gate.weight"));
+            }
             add_t(&mut weight_bytes, &format!("blk.{l}.ffn_up.weight"));
             add_t(&mut weight_bytes, &format!("blk.{l}.ffn_down.weight"));
         }
@@ -421,18 +476,31 @@ impl GgufLlm {
             rt.stage(f32_as_bytes(&cat), Fmt::F32, 1, cat.len() as u64)
         };
 
-        // Precompute RoPE inverse frequency table [hd/2] (incorporating optional rope_freqs.weight).
+        // Precompute RoPE inverse frequency table [hd/2] (incorporating optional rope_freqs / Phi-3 short factors
+        // and partial RoPE dimension count: dims >= rope_dim stay unrotated via freq = 0.0!).
         let rope_factors: Option<Vec<f32>> = hdr
             .tensor("rope_freqs.weight")
+            .or_else(|| hdr.tensor("rope_factors_short.weight"))
             .map(|t| read_tensor_f32(bytes, hdr.data_start, t));
         let hf = cfg.hd / 2;
-        let mut fr_vec = vec![0f32; hf];
-        for i in 0..hf {
-            let base = cfg.rope_base.powf(-2.0 * (i as f64) / (cfg.rope_dim as f64));
-            let fac = rope_factors.as_ref().and_then(|v| v.get(i).copied()).unwrap_or(1.0) as f64;
-            fr_vec[i] = (base / fac) as f32;
-        }
+        let rope_hf = (cfg.rope_dim / 2).min(hf);
+        let build_rope_table = |base_freq: f64, linear_scale: f64, factors: Option<&[f32]>| -> Vec<f32> {
+            let mut v = vec![0f32; hf];
+            for i in 0..rope_hf {
+                let base = base_freq.powf(-2.0 * (i as f64) / (cfg.rope_dim as f64));
+                let fac = factors.and_then(|f| f.get(i).copied()).unwrap_or(1.0) as f64 * linear_scale;
+                v[i] = (base / fac) as f32;
+            }
+            v
+        };
+        let fr_vec = build_rope_table(cfg.rope_base, cfg.rope_scale_global, rope_factors.as_deref());
         let fr_ref = rt.stage(f32_as_bytes(&fr_vec), Fmt::F32, 1, hf as u64);
+        let fr_local_ref = if cfg.arch == "gemma3" {
+            let v_loc = build_rope_table(cfg.rope_base_local, 1.0, None);
+            Some(rt.stage(f32_as_bytes(&v_loc), Fmt::F32, 1, hf as u64))
+        } else {
+            None
+        };
 
         let wemb = stage_mat(&mut rt, "token_embd.weight");
         let wlm = if cfg.tied_embd {
@@ -470,69 +538,82 @@ impl GgufLlm {
             eps: cfg.eps,
         });
 
-        let attn_scale = 1.0f32 / (cfg.hd as f32).sqrt();
+        let attn_scale = cfg.attn_scale;
         for l in 0..cfg.layers {
-            let nm_q = format!("blk.{l}.attn_q.weight");
-            let nm_k = format!("blk.{l}.attn_k.weight");
-            let nm_v = format!("blk.{l}.attn_v.weight");
-            let dt_q = hdr.tensor(&nm_q).unwrap().dtype;
-            let dt_k = hdr.tensor(&nm_k).unwrap().dtype;
-            let dt_v = hdr.tensor(&nm_v).unwrap().dtype;
-            let has_q_b = hdr.tensor(&format!("blk.{l}.attn_q.bias")).is_some();
-            let has_k_b = hdr.tensor(&format!("blk.{l}.attn_k.bias")).is_some();
-            let has_v_b = hdr.tensor(&format!("blk.{l}.attn_v.bias")).is_some();
-
-            let (bq_l, bk_l, bv_l) = if stacked_on && dt_q == dt_k && dt_k == dt_v && (has_q_b == has_k_b && has_k_b == has_v_b) {
-                // Full 3-way Q|K|V stacking into 1 matvec!
-                let wqkv = stage_mat_stack(&mut rt, &[nm_q, nm_k, nm_v]);
+            let nm_qkv = format!("blk.{l}.attn_qkv.weight");
+            let (bq_l, bk_l, bv_l) = if hdr.tensor(&nm_qkv).is_some() {
+                // Fused QKV weight (Phi-3 / Phi-3.5 / Phi-4 / Phi-4-mini)
+                let wqkv = stage_mat(&mut rt, &nm_qkv);
                 ops.push(Op::Matvec { w: wqkv, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim + 2 * kv_dim, pro: Prologue::None, cap: 0.0 });
-                if has_q_b {
-                    let bqkv_b = stage_vec_stack(&mut rt, &[
-                        format!("blk.{l}.attn_q.bias"),
-                        format!("blk.{l}.attn_k.bias"),
-                        format!("blk.{l}.attn_v.bias"),
-                    ]);
+                let nm_qkv_b = format!("blk.{l}.attn_qkv.bias");
+                if hdr.tensor(&nm_qkv_b).is_some() {
+                    let bqkv_b = stage_vec(&mut rt, &nm_qkv_b);
                     ops.push(Op::AddBias { v: bqkv, b: bqkv_b, n: q_dim + 2 * kv_dim });
                 }
                 (bqkv, bqkv + (q_dim * 4) as u64, bqkv + ((q_dim + kv_dim) * 4) as u64)
-            } else if stacked_on && dt_q == dt_k && (has_q_b == has_k_b) {
-                // 2-way Q|K stacking + separate V (covers all Q4_K_M models where Q,K=Q4_K and V=Q6_K!)
-                let wqk = stage_mat_stack(&mut rt, &[nm_q, nm_k]);
-                ops.push(Op::Matvec { w: wqk, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim + kv_dim, pro: Prologue::None, cap: 0.0 });
-                if has_q_b {
-                    let bqk_b = stage_vec_stack(&mut rt, &[
-                        format!("blk.{l}.attn_q.bias"),
-                        format!("blk.{l}.attn_k.bias"),
-                    ]);
-                    ops.push(Op::AddBias { v: bqkv, b: bqk_b, n: q_dim + kv_dim });
-                }
-                let wv = stage_mat(&mut rt, &nm_v);
-                ops.push(Op::Matvec { w: wv, x: bh, y: bv_sep, inn: cfg.hidden, out: kv_dim, pro: Prologue::None, cap: 0.0 });
-                if has_v_b {
-                    let bv_b = stage_vec(&mut rt, &format!("blk.{l}.attn_v.bias"));
-                    ops.push(Op::AddBias { v: bv_sep, b: bv_b, n: kv_dim });
-                }
-                (bqkv, bqkv + (q_dim * 4) as u64, bv_sep)
             } else {
-                let wq = stage_mat(&mut rt, &nm_q);
-                let wk = stage_mat(&mut rt, &nm_k);
-                let wv = stage_mat(&mut rt, &nm_v);
-                ops.push(Op::Matvec { w: wq, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim, pro: Prologue::None, cap: 0.0 });
-                if has_q_b {
-                    let b = stage_vec(&mut rt, &format!("blk.{l}.attn_q.bias"));
-                    ops.push(Op::AddBias { v: bqkv, b, n: q_dim });
+                let nm_q = format!("blk.{l}.attn_q.weight");
+                let nm_k = format!("blk.{l}.attn_k.weight");
+                let nm_v = format!("blk.{l}.attn_v.weight");
+                let dt_q = hdr.tensor(&nm_q).unwrap().dtype;
+                let dt_k = hdr.tensor(&nm_k).unwrap().dtype;
+                let dt_v = hdr.tensor(&nm_v).unwrap().dtype;
+                let has_q_b = hdr.tensor(&format!("blk.{l}.attn_q.bias")).is_some();
+                let has_k_b = hdr.tensor(&format!("blk.{l}.attn_k.bias")).is_some();
+                let has_v_b = hdr.tensor(&format!("blk.{l}.attn_v.bias")).is_some();
+
+                if stacked_on && dt_q == dt_k && dt_k == dt_v && (has_q_b == has_k_b && has_k_b == has_v_b) {
+                    // Full 3-way Q|K|V stacking into 1 matvec!
+                    let wqkv = stage_mat_stack(&mut rt, &[nm_q, nm_k, nm_v]);
+                    ops.push(Op::Matvec { w: wqkv, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim + 2 * kv_dim, pro: Prologue::None, cap: 0.0 });
+                    if has_q_b {
+                        let bqkv_b = stage_vec_stack(&mut rt, &[
+                            format!("blk.{l}.attn_q.bias"),
+                            format!("blk.{l}.attn_k.bias"),
+                            format!("blk.{l}.attn_v.bias"),
+                        ]);
+                        ops.push(Op::AddBias { v: bqkv, b: bqkv_b, n: q_dim + 2 * kv_dim });
+                    }
+                    (bqkv, bqkv + (q_dim * 4) as u64, bqkv + ((q_dim + kv_dim) * 4) as u64)
+                } else if stacked_on && dt_q == dt_k && (has_q_b == has_k_b) {
+                    // 2-way Q|K stacking + separate V (covers all Q4_K_M models where Q,K=Q4_K and V=Q6_K!)
+                    let wqk = stage_mat_stack(&mut rt, &[nm_q, nm_k]);
+                    ops.push(Op::Matvec { w: wqk, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim + kv_dim, pro: Prologue::None, cap: 0.0 });
+                    if has_q_b {
+                        let bqk_b = stage_vec_stack(&mut rt, &[
+                            format!("blk.{l}.attn_q.bias"),
+                            format!("blk.{l}.attn_k.bias"),
+                        ]);
+                        ops.push(Op::AddBias { v: bqkv, b: bqk_b, n: q_dim + kv_dim });
+                    }
+                    let wv = stage_mat(&mut rt, &nm_v);
+                    ops.push(Op::Matvec { w: wv, x: bh, y: bv_sep, inn: cfg.hidden, out: kv_dim, pro: Prologue::None, cap: 0.0 });
+                    if has_v_b {
+                        let bv_b = stage_vec(&mut rt, &format!("blk.{l}.attn_v.bias"));
+                        ops.push(Op::AddBias { v: bv_sep, b: bv_b, n: kv_dim });
+                    }
+                    (bqkv, bqkv + (q_dim * 4) as u64, bv_sep)
+                } else {
+                    let wq = stage_mat(&mut rt, &nm_q);
+                    let wk = stage_mat(&mut rt, &nm_k);
+                    let wv = stage_mat(&mut rt, &nm_v);
+                    ops.push(Op::Matvec { w: wq, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim, pro: Prologue::None, cap: 0.0 });
+                    if has_q_b {
+                        let b = stage_vec(&mut rt, &format!("blk.{l}.attn_q.bias"));
+                        ops.push(Op::AddBias { v: bqkv, b, n: q_dim });
+                    }
+                    ops.push(Op::Matvec { w: wk, x: bh, y: bk_sep, inn: cfg.hidden, out: kv_dim, pro: Prologue::None, cap: 0.0 });
+                    if has_k_b {
+                        let b = stage_vec(&mut rt, &format!("blk.{l}.attn_k.bias"));
+                        ops.push(Op::AddBias { v: bk_sep, b, n: kv_dim });
+                    }
+                    ops.push(Op::Matvec { w: wv, x: bh, y: bv_sep, inn: cfg.hidden, out: kv_dim, pro: Prologue::None, cap: 0.0 });
+                    if has_v_b {
+                        let b = stage_vec(&mut rt, &format!("blk.{l}.attn_v.bias"));
+                        ops.push(Op::AddBias { v: bv_sep, b, n: kv_dim });
+                    }
+                    (bqkv, bk_sep, bv_sep)
                 }
-                ops.push(Op::Matvec { w: wk, x: bh, y: bk_sep, inn: cfg.hidden, out: kv_dim, pro: Prologue::None, cap: 0.0 });
-                if has_k_b {
-                    let b = stage_vec(&mut rt, &format!("blk.{l}.attn_k.bias"));
-                    ops.push(Op::AddBias { v: bk_sep, b, n: kv_dim });
-                }
-                ops.push(Op::Matvec { w: wv, x: bh, y: bv_sep, inn: cfg.hidden, out: kv_dim, pro: Prologue::None, cap: 0.0 });
-                if has_v_b {
-                    let b = stage_vec(&mut rt, &format!("blk.{l}.attn_v.bias"));
-                    ops.push(Op::AddBias { v: bv_sep, b, n: kv_dim });
-                }
-                (bqkv, bk_sep, bv_sep)
             };
 
             let wo = stage_mat(&mut rt, &format!("blk.{l}.attn_output.weight"));
@@ -542,12 +623,33 @@ impl GgufLlm {
             let nk = hdr
                 .tensor(&format!("blk.{l}.attn_k_norm.weight"))
                 .map(|_| stage_vec(&mut rt, &format!("blk.{l}.attn_k_norm.weight")));
+            let w_post_attn = hdr
+                .tensor(&format!("blk.{l}.post_attention_norm.weight"))
+                .map(|_| stage_vec(&mut rt, &format!("blk.{l}.post_attention_norm.weight")));
+            let w_post_ffn = hdr
+                .tensor(&format!("blk.{l}.post_ffw_norm.weight"))
+                .map(|_| stage_vec(&mut rt, &format!("blk.{l}.post_ffw_norm.weight")));
             let w_ffn_norm = stage_vec(&mut rt, &format!("blk.{l}.ffn_norm.weight"));
             let nm_gate = format!("blk.{l}.ffn_gate.weight");
             let nm_up = format!("blk.{l}.ffn_up.weight");
-            let dt_gate = hdr.tensor(&nm_gate).unwrap().dtype;
-            let dt_up = hdr.tensor(&nm_up).unwrap().dtype;
+            let fused_gate_up = hdr.tensor(&nm_gate).is_none();
             let wdown = stage_mat(&mut rt, &format!("blk.{l}.ffn_down.weight"));
+
+            let is_local_layer = match cfg.arch.as_str() {
+                "gemma3" => (l + 1) % 6 != 0,
+                "gemma2" => l % 2 == 0,
+                _ => cfg.sliding_window > 0,
+            };
+            let layer_win = if is_local_layer && cfg.sliding_window > 0 && cfg.sliding_window < max_ctx {
+                cfg.sliding_window
+            } else {
+                0
+            };
+            let layer_fr = if is_local_layer {
+                fr_local_ref.unwrap_or(fr_ref)
+            } else {
+                fr_ref
+            };
 
             ops.push(Op::StdPrep {
                 q: bq_l,
@@ -556,10 +658,11 @@ impl GgufLlm {
                 layer: l,
                 nq,
                 nk,
-                fr: fr_ref,
+                fr: layer_fr,
                 heads: cfg.heads,
                 kvh: cfg.kvh,
                 hd: cfg.hd,
+                rope_dim: cfg.rope_dim,
                 rope_neox: cfg.rope_neox,
                 eps: cfg.eps,
             });
@@ -572,28 +675,61 @@ impl GgufLlm {
                 heads: cfg.heads,
                 hd: cfg.hd,
                 kvh: cfg.kvh,
-                win: 0,
+                win: layer_win,
                 scale: attn_scale,
                 prep: None,
             });
             ops.push(Op::Matvec { w: wo, x: ba, y: bo, inn: q_dim, out: cfg.hidden, pro: Prologue::None, cap: 0.0 });
-            ops.push(Op::ResNorm { bf: bo, bx, bh, wnext: w_ffn_norm, n: cfg.hidden, eps: cfg.eps });
-            if stacked_on && dt_gate == dt_up {
-                // Stacked Gate|Up into 1 matvec!
-                let wgu = stage_mat_stack(&mut rt, &[nm_gate, nm_up]);
-                ops.push(Op::Matvec { w: wgu, x: bh, y: bgu, inn: cfg.hidden, out: 2 * cfg.ff, pro: Prologue::None, cap: 0.0 });
-                ops.push(Op::SiluMul { g: bgu, u: bgu + (cfg.ff * 4) as u64, o: bm, n: cfg.ff });
+            if let Some(wpa) = w_post_attn {
+                // Gemma-2 / Gemma-3 post-attention RMSNorm + residual + FFN RMSNorm
+                ops.push(Op::Chain { ba: bo, bx, bh, wpa, wff: w_ffn_norm, n: cfg.hidden, eps: cfg.eps });
             } else {
-                let wgate = stage_mat(&mut rt, &nm_gate);
-                let wup = stage_mat(&mut rt, &nm_up);
-                let bu_sep = bgu + (MAX_BATCH * cfg.ff * 4) as u64;
-                ops.push(Op::Matvec { w: wgate, x: bh, y: bgu, inn: cfg.hidden, out: cfg.ff, pro: Prologue::None, cap: 0.0 });
-                ops.push(Op::Matvec { w: wup, x: bh, y: bu_sep, inn: cfg.hidden, out: cfg.ff, pro: Prologue::None, cap: 0.0 });
-                ops.push(Op::SiluMul { g: bgu, u: bu_sep, o: bm, n: cfg.ff });
+                ops.push(Op::ResNorm { bf: bo, bx, bh, wnext: w_ffn_norm, n: cfg.hidden, eps: cfg.eps });
+            }
+            if fused_gate_up {
+                // Fused [gate | up] in `ffn_up.weight` (Phi-3 / Phi-4)
+                let wgu = stage_mat(&mut rt, &nm_up);
+                ops.push(Op::Matvec { w: wgu, x: bh, y: bgu, inn: cfg.hidden, out: 2 * cfg.ff, pro: Prologue::None, cap: 0.0 });
+                let u_off = bgu + (cfg.ff * 4) as u64;
+                if cfg.is_geglu {
+                    ops.push(Op::Act { g: bgu, u: u_off, o: bm, n: cfg.ff });
+                } else {
+                    ops.push(Op::SiluMul { g: bgu, u: u_off, o: bm, n: cfg.ff });
+                }
+            } else {
+                let dt_gate = hdr.tensor(&nm_gate).unwrap().dtype;
+                let dt_up = hdr.tensor(&nm_up).unwrap().dtype;
+                if stacked_on && dt_gate == dt_up {
+                    // Stacked Gate|Up into 1 matvec!
+                    let wgu = stage_mat_stack(&mut rt, &[nm_gate, nm_up]);
+                    ops.push(Op::Matvec { w: wgu, x: bh, y: bgu, inn: cfg.hidden, out: 2 * cfg.ff, pro: Prologue::None, cap: 0.0 });
+                    let u_off = bgu + (cfg.ff * 4) as u64;
+                    if cfg.is_geglu {
+                        ops.push(Op::Act { g: bgu, u: u_off, o: bm, n: cfg.ff });
+                    } else {
+                        ops.push(Op::SiluMul { g: bgu, u: u_off, o: bm, n: cfg.ff });
+                    }
+                } else {
+                    let wgate = stage_mat(&mut rt, &nm_gate);
+                    let wup = stage_mat(&mut rt, &nm_up);
+                    let bu_sep = bgu + (MAX_BATCH * cfg.ff * 4) as u64;
+                    ops.push(Op::Matvec { w: wgate, x: bh, y: bgu, inn: cfg.hidden, out: cfg.ff, pro: Prologue::None, cap: 0.0 });
+                    ops.push(Op::Matvec { w: wup, x: bh, y: bu_sep, inn: cfg.hidden, out: cfg.ff, pro: Prologue::None, cap: 0.0 });
+                    if cfg.is_geglu {
+                        ops.push(Op::Act { g: bgu, u: bu_sep, o: bm, n: cfg.ff });
+                    } else {
+                        ops.push(Op::SiluMul { g: bgu, u: bu_sep, o: bm, n: cfg.ff });
+                    }
+                }
             }
             ops.push(Op::Matvec { w: wdown, x: bm, y: bo, inn: cfg.ff, out: cfg.hidden, pro: Prologue::None, cap: 0.0 });
             let next_norm = if l + 1 < cfg.layers { attn_norms[l + 1] } else { w_out_norm };
-            ops.push(Op::ResNorm { bf: bo, bx, bh, wnext: next_norm, n: cfg.hidden, eps: cfg.eps });
+            if let Some(wpf) = w_post_ffn {
+                // Gemma-2 / Gemma-3 post-FFN RMSNorm + residual + next RMSNorm
+                ops.push(Op::TailNorm { bf: bo, bx, bh, wpf, wnext: next_norm, n: cfg.hidden, eps: cfg.eps, los: 1.0 });
+            } else {
+                ops.push(Op::ResNorm { bf: bo, bx, bh, wnext: next_norm, n: cfg.hidden, eps: cfg.eps });
+            }
         }
         ops.push(Op::Matvec {
             w: wlm,
@@ -602,10 +738,10 @@ impl GgufLlm {
             inn: cfg.hidden,
             out: cfg.vocab,
             pro: Prologue::None,
-            cap: 0.0,
+            cap: cfg.final_logit_softcap,
         });
 
-        rt.set_embed(wemb, cfg.hidden, 1.0);
+        rt.set_embed(wemb, cfg.hidden, cfg.embed_scale);
         rt.finish_staging();
         drop(mmap);
 
@@ -705,6 +841,7 @@ impl GgufLlm {
             self.fr_ref,
             self.cfg.kvh,
             self.cfg.hd,
+            self.cfg.rope_dim,
             self.cfg.rope_neox,
             n_keep,
             n_discard,

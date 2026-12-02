@@ -106,6 +106,9 @@ impl Tokenizer {
             "<|im_end|>",
             "<|eot_id|>",
             "<|endoftext|>",
+            "<|end|>",
+            "<|return|>",
+            "<｜end▁of▁sentence｜>",
             "<turn|>",
             "<end_of_turn>",
             "<eos>",
@@ -426,7 +429,23 @@ impl Tokenizer {
     /// Format a chat conversation using the model architecture's native chat template.
     pub fn format_chat(&self, messages: &[ChatMessage], add_generation_prompt: bool, thinking: bool) -> String {
         let mut s = String::new();
-        if self.arch == "qwen3" || self.arch == "qwen2" || self.token_to_id.contains_key("<|im_start|>") {
+        if self.token_to_id.contains_key("<｜User｜>") && self.token_to_id.contains_key("<｜Assistant｜>") {
+            // DeepSeek-R1-Distill template (checked before qwen2/llama because distills retain base vocab)
+            s.push_str("<｜begin▁of▁sentence｜>");
+            for m in messages {
+                match m.role.as_str() {
+                    "system" => { s.push_str(&m.content); s.push('\n'); }
+                    "assistant" => { s.push_str("<｜Assistant｜>"); s.push_str(&m.content); s.push_str("<｜end▁of▁sentence｜>"); }
+                    _ => { s.push_str("<｜User｜>"); s.push_str(&m.content); }
+                }
+            }
+            if add_generation_prompt {
+                s.push_str("<｜Assistant｜>");
+                if thinking && self.token_to_id.contains_key("<think>") {
+                    s.push_str("<think>\n");
+                }
+            }
+        } else if self.arch == "qwen3" || self.arch == "qwen2" || self.token_to_id.contains_key("<|im_start|>") {
             for m in messages {
                 s.push_str("<|im_start|>");
                 s.push_str(&m.role);
@@ -469,12 +488,61 @@ impl Tokenizer {
                     s.push_str("<|channel>thought\n<channel|>");
                 }
             }
-        } else if self.token_to_id.contains_key("<start_of_turn>") {
+        } else if self.token_to_id.contains_key("<|user|>") && self.token_to_id.contains_key("<|end|>") {
+            // Phi-3 / Phi-3.5 / Phi-4-mini Instruct template
             for m in messages {
-                let role = if m.role == "assistant" { "model" } else { m.role.as_str() };
+                match m.role.as_str() {
+                    "system" => { s.push_str("<|system|>"); s.push_str(&m.content); s.push_str("<|end|>"); }
+                    "assistant" => { s.push_str("<|assistant|>"); s.push_str(&m.content); s.push_str("<|end|>"); }
+                    _ => { s.push_str("<|user|>"); s.push_str(&m.content); s.push_str("<|end|>"); }
+                }
+            }
+            if add_generation_prompt {
+                s.push_str("<|assistant|>");
+            }
+        } else if self.token_to_id.contains_key("[INST]") && self.token_to_id.contains_key("[/INST]") {
+            // Mistral / Mixtral Instruct template
+            let mut sys_prefix = String::new();
+            for m in messages {
+                match m.role.as_str() {
+                    "system" => {
+                        if !sys_prefix.is_empty() { sys_prefix.push('\n'); }
+                        sys_prefix.push_str(&m.content);
+                    }
+                    "assistant" => { s.push_str(&m.content); s.push_str("</s>"); }
+                    _ => {
+                        s.push_str("[INST] ");
+                        if !sys_prefix.is_empty() {
+                            s.push_str(&sys_prefix);
+                            s.push_str("\n\n");
+                            sys_prefix.clear();
+                        }
+                        s.push_str(&m.content);
+                        s.push_str(" [/INST]");
+                    }
+                }
+            }
+        } else if self.token_to_id.contains_key("<start_of_turn>") {
+            // Gemma-2 / Gemma-3 Instruct template
+            if self.token_to_id.contains_key("<bos>") {
+                s.push_str("<bos>");
+            }
+            let mut sys_prefix = String::new();
+            for m in messages {
+                if m.role == "system" {
+                    if !sys_prefix.is_empty() { sys_prefix.push('\n'); }
+                    sys_prefix.push_str(&m.content);
+                    continue;
+                }
+                let role = if m.role == "assistant" { "model" } else { "user" };
                 s.push_str("<start_of_turn>");
                 s.push_str(role);
                 s.push('\n');
+                if role == "user" && !sys_prefix.is_empty() {
+                    s.push_str(&sys_prefix);
+                    s.push_str("\n\n");
+                    sys_prefix.clear();
+                }
                 s.push_str(&m.content);
                 s.push_str("<end_of_turn>\n");
             }
@@ -862,5 +930,62 @@ mod tests {
         let (prose3, calls3) = parse_tool_calls(plain, &names, "call_plain");
         assert_eq!(prose3, plain);
         assert!(calls3.is_empty());
+    }
+
+    #[test]
+    fn chat_templates_multi_family() {
+        let msgs = vec![
+            ChatMessage { role: "system".into(), content: "Be concise.".into() },
+            ChatMessage { role: "user".into(), content: "Hi".into() },
+        ];
+
+        // Phi-3 / Phi-4-mini
+        let phi = Tokenizer::from_data(TokenizerData {
+            arch: "phi3".into(),
+            model: "gpt2".into(),
+            tokens: vec!["<|system|>".into(), "<|user|>".into(), "<|assistant|>".into(), "<|end|>".into()],
+            ..Default::default()
+        });
+        let phi_s = phi.format_chat(&msgs, true, false);
+        assert_eq!(phi_s, "<|system|>Be concise.<|end|><|user|>Hi<|end|><|assistant|>");
+        assert!(phi.stop_ids.contains(&3));
+
+        // DeepSeek-R1 Distill on qwen2 base (must take priority over <|im_start|>!)
+        let ds = Tokenizer::from_data(TokenizerData {
+            arch: "qwen2".into(),
+            model: "gpt2".into(),
+            tokens: vec![
+                "<|im_start|>".into(),
+                "<｜begin▁of▁sentence｜>".into(),
+                "<｜User｜>".into(),
+                "<｜Assistant｜>".into(),
+                "<｜end▁of▁sentence｜>".into(),
+                "<think>".into(),
+            ],
+            ..Default::default()
+        });
+        let ds_s = ds.format_chat(&msgs, true, true);
+        assert!(ds_s.contains("<｜User｜>Hi<｜Assistant｜><think>\n"));
+        assert!(ds.stop_ids.contains(&4));
+
+        // Mistral Instruct
+        let mist = Tokenizer::from_data(TokenizerData {
+            arch: "llama".into(),
+            model: "llama".into(),
+            tokens: vec!["[INST]".into(), "[/INST]".into(), "</s>".into()],
+            ..Default::default()
+        });
+        let mist_s = mist.format_chat(&msgs, true, false);
+        assert_eq!(mist_s, "[INST] Be concise.\n\nHi [/INST]");
+
+        // Gemma-2 / Gemma-3
+        let g3 = Tokenizer::from_data(TokenizerData {
+            arch: "gemma3".into(),
+            model: "llama".into(),
+            tokens: vec!["<start_of_turn>".into(), "<end_of_turn>".into()],
+            ..Default::default()
+        });
+        let g3_s = g3.format_chat(&msgs, true, false);
+        assert_eq!(g3_s, "<start_of_turn>user\nBe concise.\n\nHi<end_of_turn>\n<start_of_turn>model\n");
     }
 }

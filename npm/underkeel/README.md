@@ -1,8 +1,13 @@
-# Underkeel
+# Underkeel & Underkeel Studio
 
-**High-throughput local LLM runtime for Apple Silicon**, powered by **Keel** — a Rust-embedded Metal kernel compiler that statically specializes quantized matvec/GEMM schedules directly to Metal Shading Language (MSL).
+**High-throughput local LLM runtime & native macOS Desktop Studio for Apple Silicon**, powered by **Keel** — a Rust-embedded Metal kernel compiler that statically specializes quantized matvec/GEMM schedules directly to Metal Shading Language (MSL).
 
-- **1.4 MB native binary** (`603 kB` compressed on npm), zero Python / CUDA / C++ runtime dependencies.
+- **Ultra-lightweight footprint:** **1.5 MB native CLI/server binary** (`~620 kB` compressed on npm) and **2.0 MB native macOS `Underkeel.app`** (**1.3 MB `.dmg`** installer — >400× smaller than Electron-based desktop apps), zero Python / CUDA / C++ runtime dependencies.
+- **Seamless Desktop Studio & Local Infra Server (`Underkeel.app` / `underkeel ui`):**
+  - Native macOS `AppKit` + `WKWebView` app with macOS menu bar server status item that automatically manages the local OpenAI + Ollama infrastructure backend.
+  - **One-click & drag-and-drop `.gguf` import**, zero-copy auto-discovery of existing models from **Underkeel, LM Studio, Ollama, and local cache**, a **15-model curated multi-family catalog**, and **live Hugging Face GGUF search** with streaming progress bars.
+  - Multi-session Metal streaming chat, collapsible `<think>` reasoning traces, live KV cache fill bar, one-click conversation compaction, hot GPU load/unload, live API request log inspector, and in-app Metal GPU benchmarking.
+- **Broad Model Family Support:** `qwen3`, `qwen2` / `qwen2.5`, `llama` (Llama-3 / 3.1 / 3.2), `deepseek-r1-distill`, **`phi3` / `phi4` / `phi4-mini`** (fused QKV & Gate/Up + partial RoPE), **`gemma2` / `gemma3`** (dual global/local RoPE, sliding-window attention, post-norms, GeGLU, softcap), **`gemma4`**, and `mistral`.
 - **Faster than `llama-bench` on BOTH decoding AND prompt prefill** — **+24% to +56%** faster on pure FP32-exact `n=1` decode (`tg64`), **beating `llama-bench -fa 1` on `pp512` prefill** on Llama-3.2-3B (`575.9` vs `573.7 tok/s`) and Qwen3-8B (`240.4` vs `236.2 tok/s`), and up to **1.80×** with lossless speculation.
 - **Full production & researcher feature set:**
   - **DIRECT_B FP16-MMA Prefill (`batch ≤ 512`)** (`simdgroup_half8x8 → simdgroup_float8x8` FP32 accumulation with shared `x_ht` pre-transpose & L2-swapped 2D grids) + **14 KB Hardware-MMA FlashAttention-2** (`BQ=32`, `BK=32`, reverse-`tg.y`, `hd=64/128`, `F32`/`F16`/`Q8_0` KV).
@@ -25,6 +30,8 @@
 | **Gemma-4-12B** (`gemma4`, `Q4_0`+`Q6_K`) | `20.68 tok/s` (LM Studio) | **`19.29–23.92 tok/s`** (`29.2–37.2` `--ngram`) | — | **`139.5 tok/s`** (`p=128`, `ctx > 2K` unlocked) |
 
 > Multi-turn KV prefix caching drops repeat prompt prefill (e.g. `p=2500`) from `15.9 s → 0.0 ms`, and keeps system/tool prompts hot across API requests (`139/154` cache hits in tool-calling tests).
+>
+> **Full 8-model / 7-family Desktop v0.2.0 verified benchmark suite** (Qwen3, DeepSeek-R1, Llama 3, Phi-4, Gemma 3, Qwen2.5-Coder, Gemma 4 + Desktop HTTP API parity + KL-divergence proofs): see [`tests/BENCHMARK_RESULTS.md`](tests/BENCHMARK_RESULTS.md), raw JSON [`tests/benchmark_results.json`](tests/benchmark_results.json), and reproducible test runner [`tests/benchmark_desktop.py`](tests/benchmark_desktop.py).
 
 ---
 
@@ -64,14 +71,24 @@
 
 ## Quickstart
 
-### CLI (via `npx` or native binary)
+### Desktop Studio & CLI (via `Underkeel.app`, `npx`, or native binary)
 
 ```bash
-# Discover existing local GGUFs (~/.underkeel/models, ~/.cache/gguf-models, ~/.lmstudio/models)
+# Launch the local infra server + open Underkeel Studio UI in one command
+npx underkeel ui
+
+# Or build the standalone 2.0 MB native macOS app & 1.3 MB DMG installer
+./desktop/build_app.sh
+open desktop/dist/Underkeel.app
+
+# Discover existing local GGUFs (Underkeel, LM Studio, Ollama, cache — zero duplicates)
 npx underkeel list
 
-# Pull a model from Hugging Face (resumable)
-npx underkeel pull qwen3:8b
+# One-click zero-copy import of any local .gguf file
+npx underkeel import ~/Downloads/microsoft_Phi-4-mini-instruct-Q4_K_M.gguf
+
+# Pull any curated alias (qwen3, llama3.2, phi4:mini, gemma3:4b, deepseek-r1:8b, mistral:7b...)
+npx underkeel pull phi4:mini
 
 # One-shot prompt with real-time streaming (or --json for guaranteed RFC-8259 JSON object)
 npx underkeel run qwen3:8b "Explain Apple Silicon unified memory in 3 bullets."
@@ -80,7 +97,7 @@ npx underkeel run llama3.2:3b "Return city and country for Tokyo." --json
 # Long-context interactive chat with Q8_0 KV (3.56x less KV RAM) + auto-compaction
 npx underkeel run llama3.2:3b --ctx 16384 --kv q8_0 --compact
 
-# Start OpenAI + Ollama compatible server (with tools, JSON mode, prefix cache)
+# Start OpenAI + Ollama + Studio UI server (with tools, JSON mode, prefix cache)
 npx underkeel serve --model qwen3:8b --ctx 8192 --kv q8_0 --compact
 
 # Run the built-in researcher evaluation suite (PPL, KL-divergence, NIAH, KV-shift)
@@ -149,16 +166,18 @@ console.log(res.choices[0].message.content);
 
 - **`src/keel.rs` (Keel Metal Compiler):** Compile-time shape/quant-specialized MSL emitters for `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` — pure-FP32 `n=1` matvec (`8L_reg` / `lane4` / `v5_spec_2x4`), barrier-free `verify(2..8)`, and `DIRECT_B` 2D-grid `BM=64, BN=64` FP16-MMA prefill (`simdgroup_half8x8 → simdgroup_float8x8` FP32 accumulation, `batch ≤ 512`, `BK=64` split-32 for `Q4_K`/`Q5_K`, vectorized `ushort` for `Q6_K`/`Q8_0`), each gated against an independent CPU reference.
 - **`src/core.rs` (CORE Metal Runtime):** `StorageModePrivate` weight arena, zero-bubble async pipelined GPU decode, shared `x_ht` pre-transpose cache, Split-K FlashDecoding, 14 KB Hardware-MMA FlashAttention-2 (`BQ=32, BK=32`) & Q-tiled FA2 across `F32`, `F16`, and `Q8_0` KV caches, GPU Delta-RoPE Attention-Sink KV shifting (`kv_shift_rope_*`), Tree-Attention batched verification, and GPU embeddings/argmax across all supported formats.
-- **`src/gguf_llm.rs` & `src/gemma.rs`:** Generalized GGUF driver (`qwen3`, `qwen2`, `llama`, `mistral`, `gemma4`) with load-time `Q|K|V` & `Gate|Up` matrix stacking, multi-turn KV prefix cache, N-gram/draft/tree speculative decoding, and `>2K` context for Gemma-4.
-- **`src/tokenizer.rs` & `src/sampler.rs`:** Native zero-dependency GGUF BPE & SentencePiece encoder, streaming UTF-8 decoder, `<tools>`/`<tool_call>` prompt injector & parser, temperature/top-k/top-p/min-p/repeat-penalty sampler, and deterministic byte-level RFC-8259 `JsonConstraint` FSM.
+- **`src/gguf_llm.rs` & `src/gemma.rs`:** Generalized GGUF driver (`qwen3`, `qwen2`, `llama`, `mistral`, `phi3`/`phi4`, `gemma2`/`gemma3`, `gemma4`) with fused QKV/Gate+Up support, partial/dual RoPE, sliding-window attention, load-time matrix stacking, multi-turn KV prefix cache, N-gram/draft/tree speculative decoding, and `>2K` context for Gemma-4.
+- **`src/tokenizer.rs` & `src/sampler.rs`:** Native zero-dependency GGUF BPE & SentencePiece encoder, multi-family chat templates (Qwen, Llama-3, Phi-3/4, DeepSeek-R1, Mistral, Gemma-2/3/4), streaming UTF-8 decoder, `<tools>`/`<tool_call>` prompt injector & parser, temperature/top-k/top-p/min-p/repeat-penalty sampler, and deterministic byte-level RFC-8259 `JsonConstraint` FSM.
 - **`src/eval.rs`:** Built-in researcher evaluation harness (`ppl`, `kl`, `niah`, `shift`, `all`).
-- **`src/server.rs` & `src/registry.rs`:** Zero-dependency `std::net` OpenAI + Ollama HTTP/SSE streaming server and local/Hugging Face GGUF registry.
+- **`src/server.rs`, `src/ui.html` & `src/registry.rs`:** Zero-dependency `std::net` OpenAI + Ollama + Studio HTTP/SSE server with non-blocking telemetry, embedded zero-CDN Studio UI, Ollama/LM Studio/cache auto-discovery, 1-click `.gguf` import, and live Hugging Face GGUF search & progress-tracked downloads.
+- **`desktop/UnderkeelApp.swift` & `desktop/build_app.sh`:** Native macOS Swift `AppKit` + `WKWebView` app bundling the `underkeel` server binary, menu-bar status item, native Finder `.gguf` import & drag-and-drop, and `.dmg` packaging.
 
 ## Build & Test from Source
 
 ```bash
 cargo build --release
-cargo test --release --lib   # 37/37 Metal GPU, Keel, KV, JSON FSM, tool-calling & eval tests
+cargo test --release --lib   # 38/38 Metal GPU, Keel, KV, JSON FSM, tool-calling, chat template & eval tests
+./desktop/build_app.sh       # Builds desktop/dist/Underkeel.app (2.0 MB) & Underkeel-0.2.0-arm64.dmg (1.3 MB)
 ./target/release/underkeel list
 ```
 

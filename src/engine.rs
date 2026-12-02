@@ -87,6 +87,30 @@ impl UnderkeelEngine {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown")
             .to_string();
+        if arch != "gemma4" {
+            let has_attn = hdr.tensor("blk.0.attn_q.weight").is_some()
+                || hdr.tensor("blk.0.attn_qkv.weight").is_some();
+            let has_ffn = hdr.tensor("blk.0.ffn_down.weight").is_some()
+                && hdr.tensor("blk.0.ffn_up.weight").is_some()
+                && hdr.tensor("blk.0.ffn_norm.weight").is_some();
+            if !has_attn || !has_ffn {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("Model architecture '{arch}' is not a supported chat Transformer GGUF (missing standard attention/FFN tensors)."),
+                ));
+            }
+            for t in &hdr.tensors {
+                if !matches!(t.dtype, 0 | 1 | 2 | 8 | 12 | 13 | 14 | 30) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        format!(
+                            "Unsupported quantization dtype {} on tensor '{}'. Underkeel supports Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16, and F32.",
+                            t.dtype, t.name
+                        ),
+                    ));
+                }
+            }
+        }
         drop(f);
 
         let tokenizer = Tokenizer::from_gguf(p)?;
@@ -144,6 +168,37 @@ impl UnderkeelEngine {
             Backend::Standard(llm) => llm.kv_shifts,
             Backend::Gemma4 { .. } => 0,
         }
+    }
+
+    pub fn kv_pos(&self) -> usize {
+        match &self.backend {
+            Backend::Standard(llm) => llm.pos,
+            Backend::Gemma4 { cache, .. } => cache.len,
+        }
+    }
+
+    pub fn last_prefix_hits(&self) -> usize {
+        match &self.backend {
+            Backend::Standard(llm) => llm.last_prefix_hits,
+            Backend::Gemma4 { .. } => 0,
+        }
+    }
+
+    pub fn kv_fmt_str(&self) -> &'static str {
+        match self.kv_fmt {
+            KvFmt::F32 => "f32",
+            KvFmt::F16 => "f16",
+            KvFmt::Q8_0 => "q8_0",
+        }
+    }
+
+    pub fn quant(&self) -> String {
+        let fname = self
+            .model_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        crate::registry::infer_quant_from_name(fname)
     }
 
     pub fn reset(&mut self) {

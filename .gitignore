@@ -1,5 +1,6 @@
 /target/
 npm/*/node_modules/
 npm/darwin-arm64/bin/underkeel
+desktop/dist/
 *.tgz
 .DS_Store

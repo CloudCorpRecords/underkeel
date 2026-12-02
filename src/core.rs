@@ -463,6 +463,7 @@ pub enum Op {
         heads: usize,
         kvh: usize,
         hd: usize,
+        rope_dim: usize,
         rope_neox: bool,
         eps: f32,
     },
@@ -2291,6 +2292,7 @@ struct StdPrepP {
     uint k_stride;
     uint v_stride;
     uint pos_offs; // 0 = sequential (pos + p); nonzero = 8x 4-bit offsets for tree-verify
+    uint rope_hf;  // rope_dim / 2 (<= hd / 2); supports partial NeoX RoPE (e.g. Phi-4-mini: hd=128, rope_hf=48)
 };
 
 kernel void std_prep_g(
@@ -2310,7 +2312,7 @@ kernel void std_prep_g(
     threadgroup float red[8];
     threadgroup float bc[1];
     uint nsg = nt >> 5u;
-    uint hf = prm.hd >> 1u;
+    uint hf = prm.rope_hf;
     if (grp < prm.heads) {
         device float* row = bq + ulong(grp) * prm.hd;
         if (prm.has_nq) {
@@ -2408,7 +2410,7 @@ kernel void std_prep_g_b(
     threadgroup float red[8];
     threadgroup float bc[1];
     uint nsg = nt >> 5u;
-    uint hf = prm.hd >> 1u;
+    uint hf = prm.rope_hf;
     if (grp < prm.heads) {
         device float* row = bq + ulong(p) * ulong(prm.q_stride) + ulong(grp) * prm.hd;
         if (prm.has_nq) {
@@ -2501,7 +2503,7 @@ kernel void std_prep_g_f16(
     threadgroup float red[8];
     threadgroup float bc[1];
     uint nsg = nt >> 5u;
-    uint hf = prm.hd >> 1u;
+    uint hf = prm.rope_hf;
     if (grp < prm.heads) {
         device float* row = bq + ulong(grp) * prm.hd;
         if (prm.has_nq) {
@@ -2599,7 +2601,7 @@ kernel void std_prep_g_b_f16(
     threadgroup float red[8];
     threadgroup float bc[1];
     uint nsg = nt >> 5u;
-    uint hf = prm.hd >> 1u;
+    uint hf = prm.rope_hf;
     if (grp < prm.heads) {
         device float* row = bq + ulong(p) * ulong(prm.q_stride) + ulong(grp) * prm.hd;
         if (prm.has_nq) {
@@ -2694,7 +2696,7 @@ kernel void std_prep_g_q8(
     uint nsg = nt >> 5u;
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
-    uint hf = prm.hd >> 1u;
+    uint hf = prm.rope_hf;
     if (grp < prm.heads) {
         device float* row = bq + ulong(grp) * prm.hd;
         if (prm.has_nq) {
@@ -2808,7 +2810,7 @@ kernel void std_prep_g_b_q8(
     uint nsg = nt >> 5u;
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
-    uint hf = prm.hd >> 1u;
+    uint hf = prm.rope_hf;
     if (grp < prm.heads) {
         device float* row = bq + ulong(p) * ulong(prm.q_stride) + ulong(grp) * prm.hd;
         if (prm.has_nq) {
@@ -4229,6 +4231,7 @@ struct KvShiftP {
     uint dst_base;
     uint delta;
     uint rope_neox;
+    uint rope_hf;
 };
 
 kernel void kv_shift_rope_f32(
@@ -4247,7 +4250,7 @@ kernel void kv_shift_rope_f32(
     for (uint i = tid; i < prm.hd; i += nt) {
         vc[dst_off + i] = vc[src_off + i];
     }
-    uint hf = prm.hd >> 1u;
+    uint hf = prm.rope_hf;
     if (prm.rope_neox) {
         for (uint i = tid; i < hf; i += nt) {
             float ang = -float(prm.delta) * fr[i];
@@ -4264,6 +4267,9 @@ kernel void kv_shift_rope_f32(
             kc[dst_off + 2u * i]      = a * cs - b * sn;
             kc[dst_off + 2u * i + 1u] = a * sn + b * cs;
         }
+    }
+    for (uint i = 2u * hf + tid; i < prm.hd; i += nt) {
+        kc[dst_off + i] = kc[src_off + i];
     }
 }
 
@@ -4283,7 +4289,7 @@ kernel void kv_shift_rope_f16(
     for (uint i = tid; i < prm.hd; i += nt) {
         vc[dst_off + i] = vc[src_off + i];
     }
-    uint hf = prm.hd >> 1u;
+    uint hf = prm.rope_hf;
     if (prm.rope_neox) {
         for (uint i = tid; i < hf; i += nt) {
             float ang = -float(prm.delta) * fr[i];
@@ -4300,6 +4306,9 @@ kernel void kv_shift_rope_f16(
             kc[dst_off + 2u * i]      = half(a * cs - b * sn);
             kc[dst_off + 2u * i + 1u] = half(a * sn + b * cs);
         }
+    }
+    for (uint i = 2u * hf + tid; i < prm.hd; i += nt) {
+        kc[dst_off + i] = kc[src_off + i];
     }
 }
 
@@ -4334,7 +4343,7 @@ kernel void kv_shift_rope_q8(
         kbuf[i] = d * float(((device const char*)(kb + 4u))[ib]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint hf = prm.hd >> 1u;
+    uint hf = prm.rope_hf;
     if (prm.rope_neox) {
         for (uint i = tid; i < hf; i += nt) {
             float ang = -float(prm.delta) * fr[i];
@@ -7160,14 +7169,14 @@ impl Runtime {
                             MTLSize { width: 256, height: 1, depth: 1 },
                         );
                     }
-                    Op::StdPrep { q, k: bk, v: bv, layer, nq, nk, fr, heads, kvh, hd, rope_neox, eps } => {
+                    Op::StdPrep { q, k: bk, v: bv, layer, nq, nk, fr, heads, kvh, hd, rope_dim, rope_neox, eps } => {
                         cached_xht = None;
                         #[repr(C)]
                         struct StdPrepP {
                             hd: u32, heads: u32, kvh: u32, qkv_dim: u32,
                             pos: u32, has_nq: u32, has_nk: u32, rope_neox: u32,
                             eps: f32, q_stride: u32, k_stride: u32, v_stride: u32,
-                            pos_offs: u32,
+                            pos_offs: u32, rope_hf: u32,
                         }
                         let q_dim = *heads * *hd;
                         let kv_dim = *kvh * *hd;
@@ -7196,6 +7205,7 @@ impl Runtime {
                             k_stride: k_stride as u32,
                             v_stride: v_stride as u32,
                             pos_offs,
+                            rope_hf: ((*rope_dim).min(*hd) / 2) as u32,
                         };
                         enc.set_compute_pipeline_state(p_std_prep);
                         enc.set_buffer(0, Some(act), *q);
@@ -7466,6 +7476,7 @@ impl Runtime {
         fr: TensorRef,
         kvh: usize,
         hd: usize,
+        rope_dim: usize,
         rope_neox: bool,
         n_keep: usize,
         n_discard: usize,
@@ -7503,6 +7514,7 @@ impl Runtime {
             dst_base: u32,
             delta: u32,
             rope_neox: u32,
+            rope_hf: u32,
         }
         let nt: u64 = if hd <= 128 { 128 } else { 256 };
         let cmd = self.queue.new_command_buffer();
@@ -7519,6 +7531,7 @@ impl Runtime {
                 dst_base: (n_keep + moved) as u32,
                 delta: n_discard as u32,
                 rope_neox: rope_neox as u32,
+                rope_hf: (rope_dim.min(hd) / 2) as u32,
             };
             for l in 0..kv.layers {
                 enc.set_buffer(0, Some(kvbuf), kv.k_off[l]);
@@ -7712,8 +7725,8 @@ impl Runtime {
             Op::ScaleSigmoid { x, logit, n } => self.enc_small2(enc, 2, *x, *logit, 0, *n, 0.0),
             Op::Fma { x, f, n, s } => self.enc_small2(enc, 3, *x, *f, 0, *n, *s),
             Op::Zero { x, n } => self.enc_small2(enc, 4, *x, 0, 0, *n, 0.0),
-            Op::StdPrep { q, k, v, layer, nq, nk, fr, heads, kvh, hd, rope_neox, eps } => {
-                self.enc_std_prep(enc, kv, *q, *k, *v, *layer, *nq, *nk, *fr, *heads, *kvh, *hd, *rope_neox, *eps, pos);
+            Op::StdPrep { q, k, v, layer, nq, nk, fr, heads, kvh, hd, rope_dim, rope_neox, eps } => {
+                self.enc_std_prep(enc, kv, *q, *k, *v, *layer, *nq, *nk, *fr, *heads, *kvh, *hd, *rope_dim, *rope_neox, *eps, pos);
             }
             Op::ResNorm { bf, bx, bh, wnext, n, eps } => {
                 self.enc_res_norm(enc, *bf, *bx, *bh, *wnext, *n, *eps);
@@ -7739,6 +7752,7 @@ impl Runtime {
         heads: usize,
         kvh: usize,
         hd: usize,
+        rope_dim: usize,
         rope_neox: bool,
         eps: f32,
         pos: usize,
@@ -7751,7 +7765,7 @@ impl Runtime {
             hd: u32, heads: u32, kvh: u32, qkv_dim: u32,
             pos: u32, has_nq: u32, has_nk: u32, rope_neox: u32,
             eps: f32, q_stride: u32, k_stride: u32, v_stride: u32,
-            pos_offs: u32,
+            pos_offs: u32, rope_hf: u32,
         }
         let prm = StdPrepP {
             hd: hd as u32,
@@ -7767,6 +7781,7 @@ impl Runtime {
             k_stride: (kvh * hd) as u32,
             v_stride: (kvh * hd) as u32,
             pos_offs: 0,
+            rope_hf: (rope_dim.min(hd) / 2) as u32,
         };
         let pipe = match kv.kv_fmt {
             KvFmt::F32 => self.pipes.std_prep.as_ref().unwrap(),
@@ -9194,7 +9209,7 @@ mod kv_tests {
             for &fmt in &[KvFmt::F32, KvFmt::F16, KvFmt::Q8_0] {
                 let kv = make_kv(&rt, fmt);
                 let ops = vec![
-                    Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_neox, eps: 1e-6 },
+                    Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_dim: hd, rope_neox, eps: 1e-6 },
                     Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None },
                 ];
                 for p in 0..10 {
@@ -9219,10 +9234,10 @@ mod kv_tests {
                 let kv_shift = make_kv(&rt, fmt);
                 let kv_fresh = make_kv(&rt, fmt);
                 let ops_prep = vec![
-                    Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_neox, eps: 1e-6 },
+                    Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_dim: hd, rope_neox, eps: 1e-6 },
                 ];
                 let ops_both = vec![
-                    Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_neox, eps: 1e-6 },
+                    Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_dim: hd, rope_neox, eps: 1e-6 },
                     Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None },
                 ];
                 // Populate 0..10 into kv_shift, then shift (n_keep=2, n_discard=3 -> len 7).
@@ -9232,7 +9247,7 @@ mod kv_tests {
                     rt.write_act(bv, &make_v(p));
                     assert!(rt.encode_segment(&ops_prep, &kv_shift, p));
                 }
-                assert!(rt.shift_kv_rope(&kv_shift, fr_ref, kvh, hd, rope_neox, 2, 3, 10));
+                assert!(rt.shift_kv_rope(&kv_shift, fr_ref, kvh, hd, hd, rope_neox, 2, 3, 10));
                 // Now evaluate token 10 at pos=7 on kv_shift.
                 rt.write_act(bq, &q_in);
                 rt.write_act(bk, &make_k(10));
