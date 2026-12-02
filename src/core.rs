@@ -1,0 +1,9268 @@
+//! General GPU runtime core for bonsai-forge (CORE extraction phase,
+//! 2026-11-29). The hand-rolled per-model Metal streams (gemma.rs's
+//! resident path) proved the kernels and the scheduling diagnosis; this
+//! module is the general runtime those experiments implied, shaped the
+//! way llama.cpp's runtime is shaped:
+//!
+//! - WEIGHT ARENA: every staged weight lives in ONE MTLBuffer at a
+//!   256B-aligned offset. A [`TensorRef`] is the only handle ops see.
+//!   Replaces ~340 per-tensor buffers keyed by host pointer.
+//! - ACTIVATION ARENA: one MTLBuffer; a model's graph allocates named
+//!   slots (byte offsets) once. The KV cache is one buffer with a
+//!   per-layer offset table.
+//! - KERNEL LIBRARY: architecture-independent ops over arena tensors,
+//!   parameterized by shape and weight FORMAT only (Q4_0 / Q6_K / F32).
+//!   No model semantics live here: V=K aliasing, weightless V norms,
+//!   dual layer kinds, partial RoPE, output scales are expressed by
+//!   the model's GRAPH (op choice + parameters + data tables), never
+//!   by core code.
+//! - GRAPH + SCHEDULER: a model builds its one-token forward ONCE as
+//!   an unrolled `Vec<Op>`; the scheduler encodes a whole token from
+//!   that data (one command buffer, one commit + wait), substituting
+//!   the only runtime scalar, `pos`.
+//!
+//! Scheduling design (the phase-5 diagnosis pool: ~7 ms/token of
+//! stage-transition latency across ~480 dependent-stage transitions):
+//! small elementwise/reduction stages are folded INTO the streaming
+//! kernels that consume them as PROLOGUES — a matvec threadgroup
+//! computes a norm's global sum-of-squares redundantly (~inn L2-hot
+//! reads against 100+ MB of streamed weights) and applies it while
+//! loading activation slices, deleting the whole stage (dispatch +
+//! barrier + kernel latency). See the experiment log's Step 0 design
+//! entry for the fold list (F1-F6) and the per-step measurements.
+
+#[cfg(target_os = "macos")]
+use metal::*;
+
+// ---------------------------------------------------------------------
+// Platform-independent data types: tensor handles, addresses, ops, graph.
+// ---------------------------------------------------------------------
+
+/// Weight data format. The kernel library is keyed by format, never by
+/// model or architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fmt {
+    Q4_0,
+    Q4_K,
+    Q5_K,
+    Q6_K,
+    Q8_0,
+    F16,
+    BF16,
+    F32,
+    /// MLX affine quantization (packed U32 + BF16 scales/biases
+    /// triples). Only Op::MatvecMlx consumes it; the GGUF Matvec op
+    /// declines it.
+    MlxQ4,
+    /// MLX affine quantization at 2 bits, group 128, with **F16**
+    /// scales/biases (Ternary-Bonsai-27B as shipped by prism-ml;
+    /// the header is the authority — the 122B's 4-bit repo used
+    /// BF16). Packed U32, 16 elements per word, LSB-first:
+    /// element j of a row = 2-bit field (j % 16) of word j / 16.
+    /// Only Op::MatvecMlx consumes it.
+    MlxQ2,
+}
+
+/// Which weight-side buffer a MatvecMlx reads: the resident weight
+/// arena, or the bounded expert staging buffer (Qwen3.5-122B core
+/// design: experts are streamed per layer per token, never resident).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WBuf {
+    Arena,
+    Stage,
+}
+
+/// A staged weight tensor inside the weight arena. `off`/`len` are byte
+/// offsets; `rows`/`cols` describe the logical matrix (rows = output
+/// dim, cols = input dim) for matvec formats, or (1, len) for vectors.
+#[derive(Debug, Clone, Copy)]
+pub struct TensorRef {
+    pub off: u64,
+    pub len: u64,
+    pub fmt: Fmt,
+    pub rows: u64,
+    pub cols: u64,
+}
+
+/// Byte offset into the activation arena.
+pub type Act = u64;
+
+/// A readable/writable tensor location: an activation-arena slot, or a
+/// layer's KV-cache region (offset 0 = the region base; position
+/// offsets are supplied by the op, e.g. Copy's `dst_per_pos`).
+#[derive(Debug, Clone, Copy)]
+pub enum Addr {
+    Act(Act),
+    KvK(usize),
+    KvV(usize),
+}
+
+/// A fused input prologue for a matvec: how the kernel obtains its
+/// input vector elements instead of reading a materialized buffer.
+/// Each variant deletes one dependent stage from the token's chain.
+#[derive(Debug, Clone, Copy)]
+pub enum Prologue {
+    /// Input read directly from slot `x` of the Matvec op.
+    None,
+    /// Input = rms_norm(src, w): the kernel computes the global
+    /// sum-of-squares of `src` redundantly per threadgroup and applies
+    /// inv * w[i] while loading activation slices. (F1/F4)
+    Rms { src: Act, w: TensorRef, eps: f32 },
+    /// Input element i = gelu_tanh(gate[i]) * up[i], computed on the
+    /// fly (exact act_g formula, incl. the tanh clamp). (F3)
+    ActPair { gate: Act, up: Act },
+}
+
+/// Folded attention prep (F2): the attention kernel preps its own
+/// q/k/v rows instead of a separate prep stage.
+#[derive(Debug, Clone, Copy)]
+pub struct AttnPrep {
+    /// Per-head Q-norm weights (F32, [head_dim]).
+    pub nq: TensorRef,
+    /// Per-head K-norm weights (F32, [head_dim]).
+    pub nk: TensorRef,
+    /// RoPE frequency table for this layer kind (F32, [head_dim/2]).
+    pub fr: TensorRef,
+    /// True when the layer has no V projection: raw V is the raw K
+    /// projection (the graph expresses the alias; the kernel just
+    /// reads the K slot as V).
+    pub v_from_k: bool,
+    pub eps: f32,
+}
+
+/// One scheduled operation. All tensor references, shapes and scales
+/// are static (fixed at graph build); `pos` is the only runtime
+/// scalar, supplied by the scheduler at encode time.
+#[derive(Debug, Clone)]
+pub enum Op {
+    Matvec {
+        w: TensorRef,
+        x: Act,
+        y: Act,
+        inn: usize,
+        out: usize,
+        pro: Prologue,
+        /// Final-logit softcap for the Q6_K v2 epilogue (0 = none). If
+        /// v2 is inactive the graph carries a separate Softcap op.
+        cap: f32,
+    },
+    RmsNorm {
+        x: Act,
+        y: Act,
+        w: Option<TensorRef>,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    },
+    Rope {
+        v: Act,
+        fr: TensorRef,
+        heads: usize,
+        hd: usize,
+    },
+    Attn {
+        q: Act,
+        /// Raw K/V projection slots; read only when `prep` is set
+        /// (the prep kernel norms/ropes/appends them itself).
+        k: Act,
+        v: Act,
+        layer: usize,
+        out: Act,
+        heads: usize,
+        hd: usize,
+        kvh: usize,
+        win: usize,
+        scale: f32,
+        prep: Option<AttnPrep>,
+    },
+    /// Post-attention RMSNorm (in place) + residual add + FFN RMSNorm,
+    /// one dispatch (phase-5 fusion, re-homed as a generic op).
+    Chain {
+        ba: Act,
+        bx: Act,
+        bh: Act,
+        wpa: TensorRef,
+        wff: TensorRef,
+        n: usize,
+        eps: f32,
+    },
+    /// Post-FFN RMSNorm (in place) + scaled residual add, one dispatch.
+    Tail {
+        bf: Act,
+        bx: Act,
+        wpf: TensorRef,
+        n: usize,
+        eps: f32,
+        los: f32,
+    },
+    TailNorm {
+        bf: Act,
+        bx: Act,
+        bh: Act,
+        wpf: TensorRef,
+        wnext: TensorRef,
+        n: usize,
+        eps: f32,
+        los: f32,
+    },
+    Prep {
+        q: Act,
+        k: Act,
+        v: Act,
+        layer: usize,
+        nq: TensorRef,
+        nk: TensorRef,
+        fr: TensorRef,
+        heads: usize,
+        kvh: usize,
+        hd: usize,
+        swa: bool,
+        eps: f32,
+    },
+    Act {
+        g: Act,
+        u: Act,
+        o: Act,
+        n: usize,
+    },
+    Add {
+        x: Act,
+        a: Act,
+        n: usize,
+    },
+    Adds {
+        x: Act,
+        f: Act,
+        n: usize,
+        s: f32,
+    },
+    Copy {
+        src: Addr,
+        dst: Addr,
+        n: usize,
+        /// Extra destination element offset per position (KV append:
+        /// dst advances by qkv_dim elements per token). 0 for static
+        /// copies.
+        dst_per_pos: usize,
+    },
+    Softcap {
+        v: Act,
+        n: usize,
+        cap: f32,
+    },
+    /// MLX affine matvec: y = W x with W the packed-U32 +
+    /// scales/biases triple (w/s/b refs into `buf`). The weight
+    /// ref's format selects the variant: Fmt::MlxQ4 = 4-bit,
+    /// group 64, BF16 scales/biases; Fmt::MlxQ2 = 2-bit,
+    /// group 128, F16 scales/biases.
+    MatvecMlx {
+        w: TensorRef,
+        s: TensorRef,
+        b: TensorRef,
+        buf: WBuf,
+        x: Act,
+        y: Act,
+        inn: usize,
+        out: usize,
+    },
+    /// Keel v10 dual matvec (Bonsai MLP, KEEL_MLP=1): one
+    /// barrier-free dispatch for gate + up with a fused silu_mul
+    /// epilogue, reading the normed input slot. Replaces the
+    /// MatvecMlx + MatvecMlx + SiluMul sequence (the RmsNorm op
+    /// stays). Full MLX form: all six weight refs are carried,
+    /// biases included - no b == -s assumption.
+    KeelDual {
+        x: Act,
+        gw: TensorRef,
+        gs: TensorRef,
+        gb: TensorRef,
+        uw: TensorRef,
+        us: TensorRef,
+        ub: TensorRef,
+        o: Act,
+        inn: usize,
+        out: usize,
+    },
+    /// Keel fused MLP block (Bonsai MLP, graph built with
+    /// KEEL_MLP=1): one dispatch for rms_norm(x, w_norm) -> dual
+    /// MLX-Q2 matvec (gate, up) -> silu_mul, writing the fused
+    /// product to `o`. Replaces the RmsNorm + MatvecMlx +
+    /// MatvecMlx + SiluMul sequence. The kernel consumes the MLX
+    /// bias term through the identity b == -s (verified exactly on
+    /// all 128 Bonsai gate/up tensors, 2026-11-30), so no bias
+    /// refs are carried.
+    KeelMlp {
+        x: Act,
+        w_norm: TensorRef,
+        gw: TensorRef,
+        gs: TensorRef,
+        uw: TensorRef,
+        us: TensorRef,
+        o: Act,
+        inn: usize,
+        out: usize,
+    },
+    /// Batched MLX affine 2-bit matvec (spec-decode Stage 3,
+    /// 2026-11-30): y[p] = W x[p] for p in 0..k, where the x slot
+    /// holds k consecutive input vectors of `inn` floats and the
+    /// y slot k consecutive outputs of `out` floats. The weight
+    /// tile for a row block is loaded once and applied to all k
+    /// positions (the verify-pass amortization). MlxQ2 only; the
+    /// encoder declines other formats.
+    MatvecMlxB {
+        w: TensorRef,
+        s: TensorRef,
+        b: TensorRef,
+        buf: WBuf,
+        x: Act,
+        y: Act,
+        inn: usize,
+        out: usize,
+        k: usize,
+    },
+    /// Batched Gated DeltaNet step: k positions through ONE
+    /// layer's DeltaStep, sequentially — the conv + delta state
+    /// chains across positions exactly as k single steps would
+    /// (state lives in the state arena and is updated in place,
+    /// position by position). Slots are per-position arrays with
+    /// the single-step strides.
+    DeltaStepB {
+        qkv: Act,
+        z: Act,
+        a: Act,
+        b: Act,
+        out: Act,
+        state_off: u64,
+        conv_w: TensorRef,
+        a_log: TensorRef,
+        dt_bias: TensorRef,
+        norm_w: TensorRef,
+        k_heads: usize,
+        v_heads: usize,
+        lin_dim: usize,
+        k: usize,
+    },
+    /// Batched HeadPrep: k positions, position j prepped at
+    /// absolute position pos + j (RoPE angle and KV append row).
+    HeadPrepB {
+        qp: Act,
+        q: Act,
+        gate: Act,
+        kk: Act,
+        vv: Act,
+        layer: usize,
+        nq: TensorRef,
+        nk: TensorRef,
+        fr: TensorRef,
+        heads: usize,
+        kvh: usize,
+        hd: usize,
+        eps: f32,
+        k: usize,
+    },
+    /// Batched attention (no prep; K/V already in the KV arena):
+    /// position j attends over rows 0..=pos+j. q/out slots are
+    /// per-position arrays of heads*hd floats.
+    AttnB {
+        q: Act,
+        out: Act,
+        layer: usize,
+        heads: usize,
+        hd: usize,
+        kvh: usize,
+        scale: f32,
+        k: usize,
+    },
+    /// One token of Gated DeltaNet (Qwen3.5 linear attention):
+    /// causal depthwise conv + SiLU over the qkv slot (conv state
+    /// in the state arena), normalize_qk, the gated-delta
+    /// recurrence, and the gated RMS norm. State layout at
+    /// `state_off` (byte offset into the state buffer): conv state
+    /// [3 * conv_dim] f32, then delta state [v_heads][lin_dim]
+    /// [lin_dim] f32, where conv_dim = (2 * k_heads + v_heads) *
+    /// lin_dim. conv_w/a_log/dt_bias/norm_w are F32 tensors in
+    /// the arena. Dims are op parameters (Bonsai core build,
+    /// 2026-11-30): the 122B passes 16/64/128, Bonsai 16/48/128;
+    /// v_heads must be a multiple of k_heads.
+    DeltaStep {
+        qkv: Act,
+        z: Act,
+        a: Act,
+        b: Act,
+        out: Act,
+        state_off: u64,
+        conv_w: TensorRef,
+        a_log: TensorRef,
+        dt_bias: TensorRef,
+        norm_w: TensorRef,
+        k_heads: usize,
+        v_heads: usize,
+        lin_dim: usize,
+    },
+    /// GQA prep for gated full attention (Qwen3.5): deinterleave
+    /// the per-head [q | gate] pairs from the q-projection slot,
+    /// per-head Q/K RMSNorm + RoPE (freq table is data), KV append
+    /// of the prepped K row and the raw V row into the KV arena.
+    HeadPrep {
+        qp: Act,
+        q: Act,
+        gate: Act,
+        kk: Act,
+        vv: Act,
+        layer: usize,
+        nq: TensorRef,
+        nk: TensorRef,
+        fr: TensorRef,
+        heads: usize,
+        kvh: usize,
+        hd: usize,
+        eps: f32,
+    },
+    /// x[i] *= sigmoid(gate[i]) (attention output gate).
+    GateMul {
+        x: Act,
+        gate: Act,
+        n: usize,
+    },
+    /// o[i] = silu(g[i]) * u[i] (SwiGLU activation).
+    SiluMul {
+        g: Act,
+        u: Act,
+        o: Act,
+        n: usize,
+    },
+    /// x[i] *= sigmoid(logit[0]) (scalar gate, e.g. shared expert).
+    ScaleSigmoid {
+        x: Act,
+        logit: Act,
+        n: usize,
+    },
+    /// x[i] += s * f[i].
+    Fma {
+        x: Act,
+        f: Act,
+        n: usize,
+        s: f32,
+    },
+    /// x[i] = 0.
+    Zero {
+        x: Act,
+        n: usize,
+    },
+    /// Standard Transformer attention prep (Llama / Qwen2 / Qwen3 / Mistral):
+    /// optional per-head Q/K RMSNorm + NeoX or interleaved RoPE + KV cache append
+    /// (raw V, no weightless V-norm) in a single dispatch.
+    StdPrep {
+        q: Act,
+        k: Act,
+        v: Act,
+        layer: usize,
+        nq: Option<TensorRef>,
+        nk: Option<TensorRef>,
+        fr: TensorRef,
+        heads: usize,
+        kvh: usize,
+        hd: usize,
+        rope_neox: bool,
+        eps: f32,
+    },
+    /// Pre-norm fused residual add + next RMSNorm in a single dispatch:
+    /// bx[i] += bf[i]; bh[i] = rms_norm(bx, wnext, eps)[i].
+    ResNorm {
+        bf: Act,
+        bx: Act,
+        bh: Act,
+        wnext: TensorRef,
+        n: usize,
+        eps: f32,
+    },
+    /// In-place 1D vector bias add: v[i] += b[i] (for Qwen2 QKV biases).
+    AddBias {
+        v: Act,
+        b: TensorRef,
+        n: usize,
+    },
+}
+
+/// A model's one-token forward, built once. `x` is the residual-stream
+/// slot the caller uploads the (scaled) embedding into; `logits` is
+/// the slot the scheduler reads back after the wait.
+#[derive(Debug, Clone)]
+pub struct Graph {
+    pub ops: Vec<Op>,
+    pub x: Act,
+    pub logits: Act,
+    pub vocab: usize,
+}
+
+pub fn align256(n: u64) -> u64 {
+    (n + 255) & !255
+}
+
+// ---------------------------------------------------------------------
+// macOS runtime: arenas, pipelines, scheduler.
+// ---------------------------------------------------------------------
+
+/// KV cache element storage format.
+/// - `F32`: 4 bytes/elem (100% exact reference).
+/// - `F16`: 2 bytes/elem (2x smaller KV RAM, matches llama.cpp default).
+/// - `Q8_0`: 36 bytes per 32 elements (`float scale + 32 int8`, 4-byte aligned, 3.56x smaller than F32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvFmt {
+    F32,
+    F16,
+    Q8_0,
+}
+
+impl KvFmt {
+    pub fn slot_bytes(self, kv_dim: usize) -> usize {
+        match self {
+            KvFmt::F32 => kv_dim * 4,
+            KvFmt::F16 => kv_dim * 2,
+            KvFmt::Q8_0 => {
+                assert!(kv_dim % 32 == 0, "Q8_0 KV requires kv_dim % 32 == 0");
+                (kv_dim / 32) * 36
+            }
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "f32" | "fp32" => Some(KvFmt::F32),
+            "f16" | "fp16" => Some(KvFmt::F16),
+            "q8" | "q8_0" | "int8" => Some(KvFmt::Q8_0),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KvFmt::F32 => "f32",
+            KvFmt::F16 => "f16",
+            KvFmt::Q8_0 => "q8_0",
+        }
+    }
+
+    pub fn from_env() -> Self {
+        if let Ok(v) = std::env::var("UNDERKEEL_KV").or_else(|_| std::env::var("LLM_KV")) {
+            if let Some(f) = Self::parse(&v) {
+                return f;
+            }
+        }
+        if std::env::var("LLM_KV_F16")
+            .map(|v| v != "0" && v != "off" && v != "false")
+            .unwrap_or(false)
+        {
+            return KvFmt::F16;
+        }
+        KvFmt::F32
+    }
+}
+
+/// Per-cache GPU KV state owned by the core path. The buffer holds all
+/// layers' K and V regions; `k_off`/`v_off` are byte offsets per layer.
+#[cfg(target_os = "macos")]
+pub struct KvState {
+    pub buf: Option<Buffer>,
+    pub k_off: Vec<u64>,
+    pub v_off: Vec<u64>,
+    pub cap: usize,
+    pub layers: usize,
+    pub dead: bool,
+    pub kv_fmt: KvFmt,
+}
+
+#[cfg(target_os = "macos")]
+impl KvState {
+    /// A state that permanently declines the core path (the cache's KV
+    /// already lives on the CPU, or a capacity migration happened).
+    pub fn dead(layers: usize) -> KvState {
+        KvState { buf: None, k_off: Vec::new(), v_off: Vec::new(), cap: 0, layers, dead: true, kv_fmt: KvFmt::F32 }
+    }
+
+    #[inline]
+    pub fn is_f16(&self) -> bool {
+        self.kv_fmt == KvFmt::F16
+    }
+
+    #[inline]
+    pub fn is_q8(&self) -> bool {
+        self.kv_fmt == KvFmt::Q8_0
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_buffer_f32(buf: &Buffer, byte_off: u64, dst: &mut [f32]) {
+    unsafe {
+        let src = (buf.contents() as *const u8).add(byte_off as usize) as *const f32;
+        std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn write_buffer_f32(buf: &Buffer, byte_off: u64, src: &[f32]) {
+    unsafe {
+        let dst = (buf.contents() as *mut u8).add(byte_off as usize) as *mut f32;
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+    }
+}
+
+/// Widen an f16 region of a core buffer into f32 (KV migration
+/// readback for f16 states; round 3).
+#[cfg(target_os = "macos")]
+pub fn read_buffer_f16_as_f32(buf: &Buffer, byte_off: u64, dst: &mut [f32]) {
+    fn f16_to_f32(h: u16) -> f32 {
+        let sign = ((h >> 15) & 1) as u32;
+        let exp = ((h >> 10) & 0x1f) as i32;
+        let frac = (h & 0x3ff) as u32;
+        let bits = if exp == 0 {
+            if frac == 0 {
+                sign << 31
+            } else {
+                // subnormal: normalize
+                let mut e = -14i32;
+                let mut f = frac;
+                while f & 0x400 == 0 {
+                    f <<= 1;
+                    e -= 1;
+                }
+                (sign << 31) | (((e + 127) as u32) << 23) | ((f & 0x3ff) << 13)
+            }
+        } else if exp == 31 {
+            (sign << 31) | 0xff << 23 | (frac << 13)
+        } else {
+            (sign << 31) | (((exp - 15 + 127) as u32) << 23) | (frac << 13)
+        };
+        f32::from_bits(bits)
+    }
+    unsafe {
+        let src = (buf.contents() as *const u8).add(byte_off as usize) as *const u16;
+        for (i, d) in dst.iter_mut().enumerate() {
+            *d = f16_to_f32(*src.add(i));
+        }
+    }
+}
+
+// Q4_0 matvec v2 with an RMS-norm PROLOGUE (CORE step B, fold F1):
+// the kernel body is matvec_q4_0_v2 verbatim (same dot core, same
+// accumulation order) except the activation load: the input vector is
+// rms_norm(src, w) computed on the fly. Every threadgroup first
+// reduces the global sum-of-squares of src redundantly (64 threads,
+// strided; ~inn L2-hot reads against 100+ MB of streamed weights),
+// then applies inv * w[col] while loading activation slices — the
+// exact per-element expression of rms_norm_g ((x * inv) * w). The
+// reduction ORDER differs from rms_norm_g (64 threads / 2 simdgroups
+// vs 256 / 8), so inv can differ in the last ulp; the token gate
+// arbitrates, as it did for every earlier reduction-order change.
+#[cfg(target_os = "macos")]
+const MSL_Q4V2R: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Params2r { ulong base_off; uint blocks; uint out_rows; uint inn; float eps; };
+inline float q4v2r_dot(device const uchar* blk, float sumy, thread const float* yl, uint il) {
+    float d = float(*(device const half*)blk);
+    device const ushort* qs = (device const ushort*)(blk + 2) + il / 2;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint i = 0; i < 8; i += 2) {
+        uint u = qs[i / 2];
+        a0 += yl[i]     * float(u & 0x000Fu)
+            + yl[i + 1] * float(u & 0x0F00u);
+        a1 += yl[i + 8] * float(u & 0x00F0u)
+            + yl[i + 9] * float(u & 0xF000u);
+    }
+    return d * (sumy * -8.0f + a0 + a1);
+}
+kernel void matvec_q4_0_v2r(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Params2r& prm [[buffer(3)]],
+    device const float* wn [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    // Prologue: global sum-of-squares of the raw input, reduced
+    // redundantly in every threadgroup.
+    float ss = 0.0f;
+    uint me = sg * 32 + lane;
+    for (uint i = me; i < prm.inn; i += 64) { float v = x[i]; ss += v * v; }
+    ss = simd_sum(ss);
+    threadgroup float red2[2];
+    if (lane == 0) red2[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = 1.0f / sqrt((red2[0] + red2[1]) / float(prm.inn) + prm.eps);
+    const uint first_row = (tg * 2 + sg) * 4;
+    const uint ix = lane / 2;
+    const uint il = (lane % 2) * 8;
+    const ulong row_bytes = ulong(prm.blocks) * 18ul;
+    device const uchar* rows = w + prm.base_off + ulong(first_row) * row_bytes;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint ib = ix; ib < prm.blocks; ib += 16) {
+        uint base = ib * 32 + il;
+        float yl[16];
+        float sumy = 0.0f;
+        for (uint i = 0; i < 8; i += 2) {
+            float y0 = x[base + i]      * inv * wn[base + i];
+            float y1 = x[base + i + 1]  * inv * wn[base + i + 1];
+            float y2 = x[base + i + 16] * inv * wn[base + i + 16];
+            float y3 = x[base + i + 17] * inv * wn[base + i + 17];
+            sumy += y0 + y1;
+            yl[i]     = y0;
+            yl[i + 1] = y1 * 0.00390625f;
+            sumy += y2 + y3;
+            yl[i + 8] = y2 * 0.0625f;
+            yl[i + 9] = y3 * 0.000244140625f;
+        }
+        device const uchar* blk = rows + ulong(ib) * 18ul;
+        s0 += q4v2r_dot(blk, sumy, yl, il);
+        s1 += q4v2r_dot(blk + row_bytes, sumy, yl, il);
+        s2 += q4v2r_dot(blk + 2 * row_bytes, sumy, yl, il);
+        s3 += q4v2r_dot(blk + 3 * row_bytes, sumy, yl, il);
+    }
+    float t0 = simd_sum(s0);
+    float t1 = simd_sum(s1);
+    float t2 = simd_sum(s2);
+    float t3 = simd_sum(s3);
+    if (lane == 0) {
+        if (first_row     < prm.out_rows) y[first_row]     = t0;
+        if (first_row + 1 < prm.out_rows) y[first_row + 1] = t1;
+        if (first_row + 2 < prm.out_rows) y[first_row + 2] = t2;
+        if (first_row + 3 < prm.out_rows) y[first_row + 3] = t3;
+    }
+}
+"#;
+
+// Q6_K matvec v2 with an RMS-norm PROLOGUE (CORE step B, fold F4):
+// matvec_q6_k_v2 verbatim except the activation loads apply
+// inv * w[col] from the same redundant per-threadgroup reduction,
+// and the softcap epilogue is unchanged.
+#[cfg(target_os = "macos")]
+const MSL_Q6KV2R: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Params6v2r { ulong base_off; uint blocks; uint out_rows; float cap; uint sg_per_tg; uint inn; float eps; };
+inline float q6kr_half(device const uchar* blk, uint l, uint hf, float d, thread const float* xl) {
+    device const uchar* ql = blk + hf * 64;
+    device const uchar* qh = blk + 128 + hf * 32;
+    device const char* sc = (device const char*)(blk + 192 + hf * 8);
+    uint is = l >> 4;
+    float ds0 = d * float(sc[is]);
+    float ds1 = d * float(sc[is + 2]);
+    float ds2 = d * float(sc[is + 4]);
+    float ds3 = d * float(sc[is + 6]);
+    uint A = ql[l];
+    uint B = ql[l + 32];
+    uint H = qh[l];
+    float c0 = float((A & 0x0Fu) | ((H & 3u) << 4)) - 32.0f;
+    float c1 = float((B & 0x0Fu) | (((H >> 2) & 3u) << 4)) - 32.0f;
+    float c2 = float((A >> 4) | (((H >> 4) & 3u) << 4)) - 32.0f;
+    float c3 = float((B >> 4) | (((H >> 6) & 3u) << 4)) - 32.0f;
+    uint o = hf * 4;
+    return (ds0 * c0) * xl[o] + (ds1 * c1) * xl[o + 1]
+         + (ds2 * c2) * xl[o + 2] + (ds3 * c3) * xl[o + 3];
+}
+inline float q6kr_rowblk(device const uchar* blk, uint l, thread const float* xl) {
+    float d = float(*(device const half*)(blk + 208));
+    return q6kr_half(blk, l, 0, d, xl) + q6kr_half(blk, l, 1, d, xl);
+}
+kernel void matvec_q6_k_v2r(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Params6v2r& prm [[buffer(3)]],
+    device const float* wn [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    float ss = 0.0f;
+    uint me = sg * 32 + lane;
+    for (uint i = me; i < prm.inn; i += 64) { float v = x[i]; ss += v * v; }
+    ss = simd_sum(ss);
+    threadgroup float red2[2];
+    if (lane == 0) red2[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = 1.0f / sqrt((red2[0] + red2[1]) / float(prm.inn) + prm.eps);
+    const uint first_row = (tg * prm.sg_per_tg + sg) * 4;
+    const ulong row_bytes = ulong(prm.blocks) * 210ul;
+    device const uchar* rows = w + prm.base_off + ulong(first_row) * row_bytes;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint b = 0; b < prm.blocks; b++) {
+        uint xb0 = b * 256 + lane;
+        float xl[8];
+        xl[0] = x[xb0]       * inv * wn[xb0];
+        xl[1] = x[xb0 + 32]  * inv * wn[xb0 + 32];
+        xl[2] = x[xb0 + 64]  * inv * wn[xb0 + 64];
+        xl[3] = x[xb0 + 96]  * inv * wn[xb0 + 96];
+        xl[4] = x[xb0 + 128] * inv * wn[xb0 + 128];
+        xl[5] = x[xb0 + 160] * inv * wn[xb0 + 160];
+        xl[6] = x[xb0 + 192] * inv * wn[xb0 + 192];
+        xl[7] = x[xb0 + 224] * inv * wn[xb0 + 224];
+        device const uchar* blk = rows + ulong(b) * 210ul;
+        s0 += q6kr_rowblk(blk, lane, xl);
+        s1 += q6kr_rowblk(blk + row_bytes, lane, xl);
+        s2 += q6kr_rowblk(blk + 2 * row_bytes, lane, xl);
+        s3 += q6kr_rowblk(blk + 3 * row_bytes, lane, xl);
+    }
+    float t0 = simd_sum(s0);
+    float t1 = simd_sum(s1);
+    float t2 = simd_sum(s2);
+    float t3 = simd_sum(s3);
+    if (prm.cap > 0.0f) {
+        t0 = prm.cap * tanh(clamp(t0 / prm.cap, -15.0f, 15.0f));
+        t1 = prm.cap * tanh(clamp(t1 / prm.cap, -15.0f, 15.0f));
+        t2 = prm.cap * tanh(clamp(t2 / prm.cap, -15.0f, 15.0f));
+        t3 = prm.cap * tanh(clamp(t3 / prm.cap, -15.0f, 15.0f));
+    }
+    if (lane == 0) {
+        if (first_row     < prm.out_rows) y[first_row]     = t0;
+        if (first_row + 1 < prm.out_rows) y[first_row + 1] = t1;
+        if (first_row + 2 < prm.out_rows) y[first_row + 2] = t2;
+        if (first_row + 3 < prm.out_rows) y[first_row + 3] = t3;
+    }
+}
+"#;
+
+// Q4_0 matvec v2 with a GeGLU PROLOGUE (CORE step C, fold F3):
+// the input vector is gelu_tanh(gate[i]) * up[i], computed on the
+// fly from the two FFN branch buffers — the exact act_g formula,
+// including the tanh-argument clamp that keeps it bit-identical in
+// f32 and avoids the MSL fast-math tanh NaN. No reduction, purely
+// elementwise, so the fold is arithmetically exact, not just
+// gate-close. The separate act stage disappears.
+#[cfg(target_os = "macos")]
+const MSL_Q4V2A: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Params2a { ulong base_off; uint blocks; uint out_rows; };
+inline float q4v2a_dot(device const uchar* blk, float sumy, thread const float* yl, uint il) {
+    float d = float(*(device const half*)blk);
+    device const ushort* qs = (device const ushort*)(blk + 2) + il / 2;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint i = 0; i < 8; i += 2) {
+        uint u = qs[i / 2];
+        a0 += yl[i]     * float(u & 0x000Fu)
+            + yl[i + 1] * float(u & 0x0F00u);
+        a1 += yl[i + 8] * float(u & 0x00F0u)
+            + yl[i + 9] * float(u & 0xF000u);
+    }
+    return d * (sumy * -8.0f + a0 + a1);
+}
+inline float geglu_at(device const float* g, device const float* u, uint i) {
+    float x = g[i];
+    float z = clamp(0.7978846f * (x + 0.044715f * x * x * x), -15.0f, 15.0f);
+    float act = 0.5f * x * (1.0f + tanh(z));
+    return act * u[i];
+}
+kernel void matvec_q4_0_v2a(
+    device const uchar* w [[buffer(0)]],
+    device const float* g [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Params2a& prm [[buffer(3)]],
+    device const float* u [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint first_row = (tg * 2 + sg) * 4;
+    const uint ix = lane / 2;
+    const uint il = (lane % 2) * 8;
+    const ulong row_bytes = ulong(prm.blocks) * 18ul;
+    device const uchar* rows = w + prm.base_off + ulong(first_row) * row_bytes;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint ib = ix; ib < prm.blocks; ib += 16) {
+        uint base = ib * 32 + il;
+        float yl[16];
+        float sumy = 0.0f;
+        for (uint i = 0; i < 8; i += 2) {
+            float y0 = geglu_at(g, u, base + i);
+            float y1 = geglu_at(g, u, base + i + 1);
+            float y2 = geglu_at(g, u, base + i + 16);
+            float y3 = geglu_at(g, u, base + i + 17);
+            sumy += y0 + y1;
+            yl[i]     = y0;
+            yl[i + 1] = y1 * 0.00390625f;
+            sumy += y2 + y3;
+            yl[i + 8] = y2 * 0.0625f;
+            yl[i + 9] = y3 * 0.000244140625f;
+        }
+        device const uchar* blk = rows + ulong(ib) * 18ul;
+        s0 += q4v2a_dot(blk, sumy, yl, il);
+        s1 += q4v2a_dot(blk + row_bytes, sumy, yl, il);
+        s2 += q4v2a_dot(blk + 2 * row_bytes, sumy, yl, il);
+        s3 += q4v2a_dot(blk + 3 * row_bytes, sumy, yl, il);
+    }
+    float t0 = simd_sum(s0);
+    float t1 = simd_sum(s1);
+    float t2 = simd_sum(s2);
+    float t3 = simd_sum(s3);
+    if (lane == 0) {
+        if (first_row     < prm.out_rows) y[first_row]     = t0;
+        if (first_row + 1 < prm.out_rows) y[first_row + 1] = t1;
+        if (first_row + 2 < prm.out_rows) y[first_row + 2] = t2;
+        if (first_row + 3 < prm.out_rows) y[first_row + 3] = t3;
+    }
+}
+"#;
+
+// Attention with the whole prep chain FOLDED in (CORE step D,
+// fold F2): QK norms, NEOX RoPE (incl. the partial-RoPE freq
+// table), the weightless V norm, the V=K alias for global layers,
+// and the KV append — all computed inside the attention kernel
+// from the raw q/k/v projections. Each threadgroup (one per Q
+// head, 256 threads, mirroring attn_g's structure exactly) preps
+// its own Q row and, redundantly with its KV-group siblings, its
+// KV head's current K/V rows into threadgroup arrays. The current
+// position is scored from those LOCAL rows, never from the cache:
+// the cache append (written only by the first Q-head threadgroup
+// of each KV group) is therefore race-free by construction, and
+// dispatch-boundary hazard tracking makes it visible to every
+// later dispatch. Older positions read the cache exactly as
+// attn_g does, and the softmax/output math is attn_g verbatim
+// (same scores array, same reduction pattern), so the only
+// numerical deltas vs the staged chain are the norm reduction
+// orders — gate-arbitrated as before.
+#[cfg(target_os = "macos")]
+const MSL_ATTN_PREP: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct AttnPrepP {
+    uint pos; uint npos; uint hd; uint group; uint kvh; uint qkv_dim;
+    uint win; float scale; uint v_from_k; float eps;
+};
+// one simd+threadgroup reduction of a per-thread partial into
+// bc[0], using red[] scratch; all 256 threads participate.
+inline void tg_reduce_sum(threadgroup float* red, threadgroup float* bc, float v, uint tid) {
+    float g = simd_sum(v);
+    if (tid % 32 == 0) red[tid / 32] = g;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+inline void prep_row(
+    device const float* src, device const float* wgt, bool weighted,
+    threadgroup float* dst, device const float* fr, float eps,
+    uint hd, uint pos, uint tid, uint nt,
+    threadgroup float* red, threadgroup float* bc)
+{
+    float ss = 0.0f;
+    for (uint d = tid; d < hd; d += nt) { float v = src[d]; ss += v * v; }
+    tg_reduce_sum(red, bc, ss, tid);
+    float inv = 1.0f / sqrt(bc[0] / float(hd) + eps);
+    for (uint d = tid; d < hd; d += nt) dst[d] = weighted ? src[d] * inv * wgt[d] : src[d] * inv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fr != nullptr) {
+        uint hf = hd / 2;
+        for (uint i = tid; i < hf; i += nt) {
+            float ang = float(pos) * fr[i];
+            float s = sin(ang), c = cos(ang);
+            float a = dst[i], b = dst[i + hf];
+            dst[i] = a * c - b * s;
+            dst[i + hf] = a * s + b * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+kernel void attn_prep_g(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device float* kc [[buffer(3)]],
+    device float* vc [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    device const float* fr [[buffer(6)]],
+    device const float* nq [[buffer(7)]],
+    device const float* nk [[buffer(8)]],
+    constant AttnPrepP& prm [[buffer(9)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    threadgroup float qp[512];
+    threadgroup float kp[512];
+    threadgroup float vp[512];
+    threadgroup float scores[2048];
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint kv = head / prm.group;
+    // Q row: norm (weighted) + RoPE.
+    prep_row(q + head * prm.hd, nq, true, qp, fr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
+    // K row: norm (weighted) + RoPE.
+    prep_row(k + kv * prm.hd, nk, true, kp, fr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
+    // V row: weightless norm of v — or of the RAW k projection
+    // when the layer aliases V=K (pre-norm, pre-RoPE values).
+    if (prm.v_from_k != 0) {
+        prep_row(k + kv * prm.hd, nullptr, false, vp, nullptr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
+    } else {
+        prep_row(v + kv * prm.hd, nullptr, false, vp, nullptr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
+    }
+    // KV append: first Q-head threadgroup of the group only.
+    if (head == kv * prm.group) {
+        for (uint d = tid; d < prm.hd; d += nt) {
+            kc[ulong(prm.pos) * prm.qkv_dim + kv * prm.hd + d] = kp[d];
+            vc[ulong(prm.pos) * prm.qkv_dim + kv * prm.hd + d] = vp[d];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Scores: attn_g verbatim, except the current position reads
+    // the local prepped rows instead of the cache.
+    for (uint p = tid; p < prm.npos; p += nt) {
+        if (prm.win != 0 && p + prm.win <= prm.pos) { scores[p] = -1e30f; continue; }
+        float s = 0.0f;
+        if (p == prm.pos) {
+            for (uint d = 0; d < prm.hd; d++) s += qp[d] * kp[d];
+        } else {
+            device const float* ks = kc + ulong(p) * prm.qkv_dim + kv * prm.hd;
+            for (uint d = 0; d < prm.hd; d++) s += qp[d] * ks[d];
+        }
+        scores[p] = s * prm.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = -1e30f;
+    for (uint p = tid; p < prm.npos; p += nt) mx = max(mx, scores[p]);
+    float mg = simd_max(mx);
+    if (tid % 32 == 0) red[tid / 32] = mg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { float m = -1e30f; for (uint i = 0; i < 8; i++) m = max(m, red[i]); bc[0] = m; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = bc[0];
+    float sm = 0.0f;
+    for (uint p = tid; p < prm.npos; p += nt) {
+        float wgt = (scores[p] <= -1e29f) ? 0.0f : exp(scores[p] - mx);
+        scores[p] = wgt;
+        sm += wgt;
+    }
+    tg_reduce_sum(red, bc, sm, tid);
+    float sum = bc[0];
+    device float* os = out + head * prm.hd;
+    for (uint d = tid; d < prm.hd; d += nt) {
+        float acc = 0.0f;
+        for (uint p = 0; p < prm.npos; p++) {
+            if (p == prm.pos) acc += scores[p] * vp[d];
+            else acc += scores[p] * vc[ulong(p) * prm.qkv_dim + kv * prm.hd + d];
+        }
+        os[d] = acc / sum;
+    }
+}
+"#;
+
+// f16 KV storage (SPEED round 3, 2026-11-30): the KV arena holds
+// half elements; conversion happens at the append (f32 -> half) and
+// widening at every read (half -> f32 in registers). Three kernels:
+// copy_f16_g (the Op::Copy append into a KV region), attn_g_f16
+// (attn_g verbatim except kc/vc are half*), attn_prep_g_f16
+// (attn_prep_g verbatim except kc/vc are half* — the current
+// position is still scored from the local f32 prepped rows, exactly
+// as in the f32 kernel; only older positions widen from storage).
+// Numerics: this is a DIFFERENT regime from the f32 path by design
+// (llama.cpp/LM Studio also run f16 KV); it is gated against LM
+// Studio greedy + top-20 logit overlap, never token-exactness vs
+// the f32 reference. See the round-3 entry in the experiment log.
+#[cfg(target_os = "macos")]
+const MSL_KVF16: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct CopyF16P { uint n; uint doff; };
+kernel void copy_f16_g(
+    device const float* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant CopyF16P& prm [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < prm.n) dst[prm.doff + tid] = half(src[tid]);
+}
+struct AttnF16P {
+    uint hd; uint qkv_dim; uint group; uint npos; uint pos; uint win; float scale;
+};
+kernel void attn_g_f16(
+    device const float* q [[buffer(0)]],
+    device const half* kc [[buffer(1)]],
+    device const half* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AttnF16P& prm [[buffer(4)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    threadgroup float scores[2048];
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint kvh_i = head / prm.group;
+    device const float* qs = q + head * prm.hd;
+    for (uint p = tid; p < prm.npos; p += nt) {
+        if (prm.win != 0 && p + prm.win <= prm.pos) { scores[p] = -1e30f; continue; }
+        device const half* ks = kc + ulong(p) * prm.qkv_dim + kvh_i * prm.hd;
+        float s = 0.0f;
+        for (uint d = 0; d < prm.hd; d++) s += qs[d] * float(ks[d]);
+        scores[p] = s * prm.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = -1e30f;
+    for (uint p = tid; p < prm.npos; p += nt) mx = max(mx, scores[p]);
+    float mg = simd_max(mx);
+    if (tid % 32 == 0) red[tid / 32] = mg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { float m = -1e30f; for (uint i = 0; i < 8; i++) m = max(m, red[i]); bc[0] = m; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = bc[0];
+    float sm = 0.0f;
+    for (uint p = tid; p < prm.npos; p += nt) {
+        float wgt = (scores[p] <= -1e29f) ? 0.0f : exp(scores[p] - mx);
+        scores[p] = wgt;
+        sm += wgt;
+    }
+    float sg = simd_sum(sm);
+    if (tid % 32 == 0) red[tid / 32] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = bc[0];
+    device float* os = out + head * prm.hd;
+    for (uint d = tid; d < prm.hd; d += nt) {
+        float acc = 0.0f;
+        for (uint p = 0; p < prm.npos; p++) acc += scores[p] * float(vc[ulong(p) * prm.qkv_dim + kvh_i * prm.hd + d]);
+        os[d] = acc / sum;
+    }
+}
+struct AttnPrepF16P {
+    uint pos; uint npos; uint hd; uint group; uint kvh; uint qkv_dim;
+    uint win; float scale; uint v_from_k; float eps;
+};
+inline void tg_reduce_sum16(threadgroup float* red, threadgroup float* bc, float v, uint tid) {
+    float g = simd_sum(v);
+    if (tid % 32 == 0) red[tid / 32] = g;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+inline void prep_row16(
+    device const float* src, device const float* wgt, bool weighted,
+    threadgroup float* dst, device const float* fr, float eps,
+    uint hd, uint pos, uint tid, uint nt,
+    threadgroup float* red, threadgroup float* bc)
+{
+    float ss = 0.0f;
+    for (uint d = tid; d < hd; d += nt) { float v = src[d]; ss += v * v; }
+    tg_reduce_sum16(red, bc, ss, tid);
+    float inv = 1.0f / sqrt(bc[0] / float(hd) + eps);
+    for (uint d = tid; d < hd; d += nt) dst[d] = weighted ? src[d] * inv * wgt[d] : src[d] * inv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fr != nullptr) {
+        uint hf = hd / 2;
+        for (uint i = tid; i < hf; i += nt) {
+            float ang = float(pos) * fr[i];
+            float s = sin(ang), c = cos(ang);
+            float a = dst[i], b = dst[i + hf];
+            dst[i] = a * c - b * s;
+            dst[i + hf] = a * s + b * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+kernel void attn_prep_g_f16(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device half* kc [[buffer(3)]],
+    device half* vc [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    device const float* fr [[buffer(6)]],
+    device const float* nq [[buffer(7)]],
+    device const float* nk [[buffer(8)]],
+    constant AttnPrepF16P& prm [[buffer(9)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    threadgroup float qp[512];
+    threadgroup float kp[512];
+    threadgroup float vp[512];
+    threadgroup float scores[2048];
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint kv = head / prm.group;
+    prep_row16(q + head * prm.hd, nq, true, qp, fr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
+    prep_row16(k + kv * prm.hd, nk, true, kp, fr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
+    if (prm.v_from_k != 0) {
+        prep_row16(k + kv * prm.hd, nullptr, false, vp, nullptr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
+    } else {
+        prep_row16(v + kv * prm.hd, nullptr, false, vp, nullptr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
+    }
+    if (head == kv * prm.group) {
+        for (uint d = tid; d < prm.hd; d += nt) {
+            kc[ulong(prm.pos) * prm.qkv_dim + kv * prm.hd + d] = half(kp[d]);
+            vc[ulong(prm.pos) * prm.qkv_dim + kv * prm.hd + d] = half(vp[d]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint p = tid; p < prm.npos; p += nt) {
+        if (prm.win != 0 && p + prm.win <= prm.pos) { scores[p] = -1e30f; continue; }
+        float s = 0.0f;
+        if (p == prm.pos) {
+            for (uint d = 0; d < prm.hd; d++) s += qp[d] * kp[d];
+        } else {
+            device const half* ks = kc + ulong(p) * prm.qkv_dim + kv * prm.hd;
+            for (uint d = 0; d < prm.hd; d++) s += qp[d] * float(ks[d]);
+        }
+        scores[p] = s * prm.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = -1e30f;
+    for (uint p = tid; p < prm.npos; p += nt) mx = max(mx, scores[p]);
+    float mg = simd_max(mx);
+    if (tid % 32 == 0) red[tid / 32] = mg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { float m = -1e30f; for (uint i = 0; i < 8; i++) m = max(m, red[i]); bc[0] = m; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = bc[0];
+    float sm = 0.0f;
+    for (uint p = tid; p < prm.npos; p += nt) {
+        float wgt = (scores[p] <= -1e29f) ? 0.0f : exp(scores[p] - mx);
+        scores[p] = wgt;
+        sm += wgt;
+    }
+    tg_reduce_sum16(red, bc, sm, tid);
+    float sum = bc[0];
+    device float* os = out + head * prm.hd;
+    for (uint d = tid; d < prm.hd; d += nt) {
+        float acc = 0.0f;
+        for (uint p = 0; p < prm.npos; p++) {
+            if (p == prm.pos) acc += scores[p] * vp[d];
+            else acc += scores[p] * float(vc[ulong(p) * prm.qkv_dim + kv * prm.hd + d]);
+        }
+        os[d] = acc / sum;
+    }
+}
+struct PrepF16P { uint hd; uint heads; uint kvh; uint qkv_dim; uint pos; uint swa; float eps; };
+kernel void prep_g_f16(
+    device float* bq [[buffer(0)]],
+    device float* bk [[buffer(1)]],
+    device float* bv [[buffer(2)]],
+    device half* kc [[buffer(3)]],
+    device half* vc [[buffer(4)]],
+    device const float* nq [[buffer(5)]],
+    device const float* nk [[buffer(6)]],
+    device const float* fr [[buffer(7)]],
+    constant PrepF16P& prm [[buffer(8)]],
+    uint grp [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    if (grp < prm.heads) {
+        device float* row = bq + ulong(grp) * prm.hd;
+        float ss = 0.0f;
+        for (uint i = tid; i < prm.hd; i += nt) ss += row[i] * row[i];
+        float sg = simd_sum(ss);
+        if (tid % 32 == 0) red[tid / 32] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = bc[0];
+        for (uint i = tid; i < prm.hd; i += nt) row[i] = row[i] * inv * nq[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint hf = prm.hd / 2;
+        for (uint i = tid; i < hf; i += nt) {
+            float ang = float(prm.pos) * fr[i];
+            float sn = sin(ang), cs = cos(ang);
+            float a = row[i], b = row[i + hf];
+            row[i] = a * cs - b * sn;
+            row[i + hf] = a * sn + b * cs;
+        }
+    } else {
+        uint r = grp - prm.heads;
+        device float* krow = bk + ulong(r) * prm.hd;
+        device float* vrow = bv + ulong(r) * prm.hd;
+        if (prm.swa == 0) {
+            for (uint i = tid; i < prm.hd; i += nt) vrow[i] = krow[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float ss = 0.0f;
+        for (uint i = tid; i < prm.hd; i += nt) ss += krow[i] * krow[i];
+        float sg = simd_sum(ss);
+        if (tid % 32 == 0) red[tid / 32] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = bc[0];
+        for (uint i = tid; i < prm.hd; i += nt) krow[i] = krow[i] * inv * nk[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint hf = prm.hd / 2;
+        for (uint i = tid; i < hf; i += nt) {
+            float ang = float(prm.pos) * fr[i];
+            float sn = sin(ang), cs = cos(ang);
+            float a = krow[i], b = krow[i + hf];
+            krow[i] = a * cs - b * sn;
+            krow[i + hf] = a * sn + b * cs;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device half* kslot = kc + ulong(prm.pos) * prm.qkv_dim + ulong(r) * prm.hd;
+        for (uint i = tid; i < prm.hd; i += nt) kslot[i] = half(krow[i]);
+        float ss2 = 0.0f;
+        for (uint i = tid; i < prm.hd; i += nt) ss2 += vrow[i] * vrow[i];
+        float sg2 = simd_sum(ss2);
+        if (tid % 32 == 0) red[tid / 32] = sg2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv2 = bc[0];
+        device half* vslot = vc + ulong(prm.pos) * prm.qkv_dim + ulong(r) * prm.hd;
+        for (uint i = tid; i < prm.hd; i += nt) vslot[i] = half(vrow[i] * inv2);
+    }
+}
+kernel void attn_g_v2_f16(
+    device const float* q [[buffer(0)]],
+    device const half* kc [[buffer(1)]],
+    device const half* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AttnF16P& prm [[buffer(4)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    threadgroup float qsh[512];
+    threadgroup float scores[2048];
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint kvh_i = head / prm.group;
+    device const float* qs = q + head * prm.hd;
+    for (uint d = tid; d < prm.hd; d += nt) qsh[d] = qs[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint hd4 = prm.hd / 4u;
+    const uint kvh_off = kvh_i * prm.hd;
+    for (uint p = sg; p < prm.npos; p += 8u) {
+        if (prm.win != 0 && p + prm.win <= prm.pos) {
+            if (lane == 0u) scores[p] = -1e30f;
+            continue;
+        }
+        device const half4* ks4 = (device const half4*)(kc + ulong(p) * prm.qkv_dim + kvh_off);
+        threadgroup const float4* qs4 = (threadgroup const float4*)qsh;
+        float s = 0.0f;
+        for (uint i = lane; i < hd4; i += 32u) {
+            s += dot(qs4[i], float4(ks4[i]));
+        }
+        float tot = simd_sum(s);
+        if (lane == 0u) scores[p] = tot * prm.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = -1e30f;
+    for (uint p = tid; p < prm.npos; p += nt) mx = max(mx, scores[p]);
+    float mg = simd_max(mx);
+    if (lane == 0u) red[sg] = mg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) { float m = -1e30f; for (uint i = 0; i < 8; i++) m = max(m, red[i]); bc[0] = m; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = bc[0];
+    float sm = 0.0f;
+    for (uint p = tid; p < prm.npos; p += nt) {
+        float wgt = (scores[p] <= -1e29f) ? 0.0f : exp(scores[p] - mx);
+        scores[p] = wgt;
+        sm += wgt;
+    }
+    float sg_s = simd_sum(sm);
+    if (lane == 0u) red[sg] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_sum = 1.0f / bc[0];
+    device float* os = out + head * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    for (uint d = tid; d < prm.hd; d += nt) {
+        device const half* vp = vc + kvh_off + d;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        uint p = 0u;
+        for (; p + 3u < prm.npos; p += 4u) {
+            a0 += scores[p]      * float(vp[ulong(p) * qstride]);
+            a1 += scores[p + 1u] * float(vp[ulong(p + 1u) * qstride]);
+            a2 += scores[p + 2u] * float(vp[ulong(p + 2u) * qstride]);
+            a3 += scores[p + 3u] * float(vp[ulong(p + 3u) * qstride]);
+        }
+        float acc = (a0 + a1) + (a2 + a3);
+        for (; p < prm.npos; p++) acc += scores[p] * float(vp[ulong(p) * qstride]);
+        os[d] = acc * inv_sum;
+    }
+}
+"#;
+
+// MLX affine 4-bit matvec (Qwen3.5-122B core work, 2026-11-29):
+// the Q4_0 v2 simdgroup structure ported to the MLX layout. A row
+// is inn/8 u32 words; element j = nibble (j % 8) of word j / 8.
+// Groups of 64 share one BF16 (scale, bias) pair, read via the
+// ushort<<16 bit trick (BF16 is NOT f16). Per group:
+// dot = scale * sum(q_j * x_j) + bias * sum(x_j), the bias sum
+// accumulated over the thread's half-group while loading x.
+#[cfg(target_os = "macos")]
+const MSL_MLXQ4: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct MlxP { ulong w_off; ulong s_off; ulong b_off; uint groups; uint out_rows; };
+inline float bf16_at(device const uchar* p, ulong i) {
+    uint v = uint(*(device const ushort*)(p + 2 * i));
+    return as_type<float>(v << 16);
+}
+kernel void matvec_mlx_q4(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant MlxP& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint first_row = (tg * 2 + sg) * 4;
+    const uint ix = lane / 2;          // 0..15: group stride index
+    const uint il = (lane % 2) * 32;   // half-group value offset
+    const ulong row_words = ulong(prm.groups) * 8ul;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint ib = ix; ib < prm.groups; ib += 16) {
+        uint base = ib * 64 + il;
+        float yl[32];
+        float sumy = 0.0f;
+        for (uint e = 0; e < 32; e++) { yl[e] = x[base + e]; sumy += yl[e]; }
+        device const uint* wp = (device const uint*)(w + prm.w_off) + ulong(ib) * 8ul + il / 8;
+        float qacc[4];
+        for (uint r = 0; r < 4; r++) {
+            if (first_row + r >= prm.out_rows) { qacc[r] = 0.0f; continue; }
+            device const uint* wr = wp + ulong(first_row + r) * row_words;
+            float a = 0.0f;
+            for (uint wd = 0; wd < 4; wd++) {
+                uint word = wr[wd];
+                a += float(word & 0xFu) * yl[wd * 8 + 0]
+                   + float((word >> 4) & 0xFu) * yl[wd * 8 + 1]
+                   + float((word >> 8) & 0xFu) * yl[wd * 8 + 2]
+                   + float((word >> 12) & 0xFu) * yl[wd * 8 + 3]
+                   + float((word >> 16) & 0xFu) * yl[wd * 8 + 4]
+                   + float((word >> 20) & 0xFu) * yl[wd * 8 + 5]
+                   + float((word >> 24) & 0xFu) * yl[wd * 8 + 6]
+                   + float((word >> 28) & 0xFu) * yl[wd * 8 + 7];
+            }
+            float sc = bf16_at(w + prm.s_off, ulong(first_row + r) * prm.groups + ib);
+            float bi = bf16_at(w + prm.b_off, ulong(first_row + r) * prm.groups + ib);
+            qacc[r] = sc * a + bi * sumy;
+        }
+        s0 += qacc[0]; s1 += qacc[1]; s2 += qacc[2]; s3 += qacc[3];
+    }
+    float t0 = simd_sum(s0);
+    float t1 = simd_sum(s1);
+    float t2 = simd_sum(s2);
+    float t3 = simd_sum(s3);
+    if (lane == 0) {
+        if (first_row     < prm.out_rows) y[first_row]     = t0;
+        if (first_row + 1 < prm.out_rows) y[first_row + 1] = t1;
+        if (first_row + 2 < prm.out_rows) y[first_row + 2] = t2;
+        if (first_row + 3 < prm.out_rows) y[first_row + 3] = t3;
+    }
+}
+"#;
+
+// MLX affine 2-bit matvec (Ternary-Bonsai-27B core work,
+// 2026-11-30): the matvec_mlx_q4 structure at 2 bits / group 128.
+// A row is inn/16 u32 words; element j = 2-bit field (j % 16) of
+// word j / 16. Groups of 128 share one F16 (scale, bias) pair —
+// this checkpoint ships its scales/biases as F16, NOT BF16 (the
+// safetensors header is the authority). Per group:
+// dot = scale * sum(q_j * x_j) + bias * sum(x_j); each lane pair
+// covers one full group (two 64-element halves).
+#[cfg(target_os = "macos")]
+const MSL_MLXQ2: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct MlxP2 { ulong w_off; ulong s_off; ulong b_off; uint groups; uint out_rows; };
+inline float f16_at(device const uchar* p, ulong i) {
+    ushort bits = *(device const ushort*)(p + 2 * i);
+    return float(as_type<half>(bits));
+}
+kernel void matvec_mlx_q2(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant MlxP2& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint first_row = (tg * 2 + sg) * 4;
+    const uint ix = lane / 2;          // 0..15: group stride index
+    const uint il = (lane % 2) * 64;   // half-group value offset (64 of 128)
+    const ulong row_words = ulong(prm.groups) * 8ul;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint ib = ix; ib < prm.groups; ib += 16) {
+        uint base = ib * 128 + il;
+        float yl[64];
+        float sumy = 0.0f;
+        for (uint e = 0; e < 64; e++) { yl[e] = x[base + e]; sumy += yl[e]; }
+        device const uint* wp = (device const uint*)(w + prm.w_off) + ulong(ib) * 8ul + il / 16;
+        float qacc[4];
+        for (uint r = 0; r < 4; r++) {
+            if (first_row + r >= prm.out_rows) { qacc[r] = 0.0f; continue; }
+            device const uint* wr = wp + ulong(first_row + r) * row_words;
+            float a = 0.0f;
+            for (uint wd = 0; wd < 4; wd++) {
+                uint word = wr[wd];
+                a += float(word & 3u) * yl[wd * 16 + 0]
+                   + float((word >> 2) & 3u) * yl[wd * 16 + 1]
+                   + float((word >> 4) & 3u) * yl[wd * 16 + 2]
+                   + float((word >> 6) & 3u) * yl[wd * 16 + 3]
+                   + float((word >> 8) & 3u) * yl[wd * 16 + 4]
+                   + float((word >> 10) & 3u) * yl[wd * 16 + 5]
+                   + float((word >> 12) & 3u) * yl[wd * 16 + 6]
+                   + float((word >> 14) & 3u) * yl[wd * 16 + 7]
+                   + float((word >> 16) & 3u) * yl[wd * 16 + 8]
+                   + float((word >> 18) & 3u) * yl[wd * 16 + 9]
+                   + float((word >> 20) & 3u) * yl[wd * 16 + 10]
+                   + float((word >> 22) & 3u) * yl[wd * 16 + 11]
+                   + float((word >> 24) & 3u) * yl[wd * 16 + 12]
+                   + float((word >> 26) & 3u) * yl[wd * 16 + 13]
+                   + float((word >> 28) & 3u) * yl[wd * 16 + 14]
+                   + float((word >> 30) & 3u) * yl[wd * 16 + 15];
+            }
+            float sc = f16_at(w + prm.s_off, ulong(first_row + r) * prm.groups + ib);
+            float bi = f16_at(w + prm.b_off, ulong(first_row + r) * prm.groups + ib);
+            qacc[r] = sc * a + bi * sumy;
+        }
+        s0 += qacc[0]; s1 += qacc[1]; s2 += qacc[2]; s3 += qacc[3];
+    }
+    float t0 = simd_sum(s0);
+    float t1 = simd_sum(s1);
+    float t2 = simd_sum(s2);
+    float t3 = simd_sum(s3);
+    if (lane == 0) {
+        if (first_row     < prm.out_rows) y[first_row]     = t0;
+        if (first_row + 1 < prm.out_rows) y[first_row + 1] = t1;
+        if (first_row + 2 < prm.out_rows) y[first_row + 2] = t2;
+        if (first_row + 3 < prm.out_rows) y[first_row + 3] = t3;
+    }
+}
+"#;
+
+// MLX affine 2-bit matvec v2 (Bonsai kernel round, 2026-11-30):
+// the simdgroup-cooperative restructure of matvec_mlx_q2, in the
+// spirit of matvec_q4_0_v2 — same RAW layout, no repacking. The
+// v1 kernel hands each lane a HALF group (64 elements, yl[64] in
+// registers — the register pressure caps occupancy) and walks a
+// single 64-deep FMA chain per row. v2 hands each lane a QUARTER
+// group (32 elements, yl[32]): lane>>2 strides groups by 8,
+// lane&3 picks the quarter. Weight loads are one uint2 per row
+// per group (the quarter group's 8 packed bytes), and each word's
+// 16 FMAs accumulate into its own accumulator (two independent
+// chains per row, four rows interleaved). Same grid geometry as
+// v1: threadgroup = 2 simdgroups x 4 rows. Selected by
+// BONSAI_Q2_V2 (see Runtime); v1 remains the fallback.
+#[cfg(target_os = "macos")]
+const MSL_MLXQ2V2: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct MlxP2v2 { ulong w_off; ulong s_off; ulong b_off; uint groups; uint out_rows; };
+inline float f16_at_v2(device const uchar* p, ulong i) {
+    ushort bits = *(device const ushort*)(p + 2 * i);
+    return float(as_type<half>(bits));
+}
+inline float q2v2_row(device const uint* wp, ulong row_words, uint row,
+                      uint groups, uint ib, device const uchar* w,
+                      ulong s_off, ulong b_off,
+                      thread const float* yl, float sumy) {
+    device const uint* wr = wp + ulong(row) * row_words;
+    uint2 ww = *(device const uint2*)wr;
+    uint word = ww.x;
+    float a0 = float(word & 3u) * yl[0]
+             + float((word >> 2) & 3u) * yl[1]
+             + float((word >> 4) & 3u) * yl[2]
+             + float((word >> 6) & 3u) * yl[3]
+             + float((word >> 8) & 3u) * yl[4]
+             + float((word >> 10) & 3u) * yl[5]
+             + float((word >> 12) & 3u) * yl[6]
+             + float((word >> 14) & 3u) * yl[7]
+             + float((word >> 16) & 3u) * yl[8]
+             + float((word >> 18) & 3u) * yl[9]
+             + float((word >> 20) & 3u) * yl[10]
+             + float((word >> 22) & 3u) * yl[11]
+             + float((word >> 24) & 3u) * yl[12]
+             + float((word >> 26) & 3u) * yl[13]
+             + float((word >> 28) & 3u) * yl[14]
+             + float((word >> 30) & 3u) * yl[15];
+    word = ww.y;
+    float a1 = float(word & 3u) * yl[16]
+             + float((word >> 2) & 3u) * yl[17]
+             + float((word >> 4) & 3u) * yl[18]
+             + float((word >> 6) & 3u) * yl[19]
+             + float((word >> 8) & 3u) * yl[20]
+             + float((word >> 10) & 3u) * yl[21]
+             + float((word >> 12) & 3u) * yl[22]
+             + float((word >> 14) & 3u) * yl[23]
+             + float((word >> 16) & 3u) * yl[24]
+             + float((word >> 18) & 3u) * yl[25]
+             + float((word >> 20) & 3u) * yl[26]
+             + float((word >> 22) & 3u) * yl[27]
+             + float((word >> 24) & 3u) * yl[28]
+             + float((word >> 26) & 3u) * yl[29]
+             + float((word >> 28) & 3u) * yl[30]
+             + float((word >> 30) & 3u) * yl[31];
+    float sc = f16_at_v2(w + s_off, ulong(row) * groups + ib);
+    float bi = f16_at_v2(w + b_off, ulong(row) * groups + ib);
+    return sc * (a0 + a1) + bi * sumy;
+}
+kernel void matvec_mlx_q2_v2(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant MlxP2v2& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint first_row = (tg * 2 + sg) * 4;
+    const uint ix = lane >> 2;            // 0..7: group stride index
+    const uint iq = (lane & 3u) * 32u;    // quarter-group element offset
+    const ulong row_words = ulong(prm.groups) * 8ul;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint ib = ix; ib < prm.groups; ib += 8) {
+        const uint base = ib * 128 + iq;
+        float yl[32];
+        float sumy = 0.0f;
+        for (uint e = 0; e < 32; e++) { yl[e] = x[base + e]; sumy += yl[e]; }
+        device const uint* wp = (device const uint*)(w + prm.w_off) + ulong(ib) * 8ul + iq / 16;
+        if (first_row     < prm.out_rows) s0 += q2v2_row(wp, row_words, first_row,     prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+        if (first_row + 1 < prm.out_rows) s1 += q2v2_row(wp, row_words, first_row + 1, prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+        if (first_row + 2 < prm.out_rows) s2 += q2v2_row(wp, row_words, first_row + 2, prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+        if (first_row + 3 < prm.out_rows) s3 += q2v2_row(wp, row_words, first_row + 3, prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+    }
+    float t0 = simd_sum(s0);
+    float t1 = simd_sum(s1);
+    float t2 = simd_sum(s2);
+    float t3 = simd_sum(s3);
+    if (lane == 0) {
+        if (first_row     < prm.out_rows) y[first_row]     = t0;
+        if (first_row + 1 < prm.out_rows) y[first_row + 1] = t1;
+        if (first_row + 2 < prm.out_rows) y[first_row + 2] = t2;
+        if (first_row + 3 < prm.out_rows) y[first_row + 3] = t3;
+    }
+}
+"#;
+
+// MLX affine 2-bit matvec v3 (Bonsai kernel round,
+// 2026-11-30): v2's quarter-group mapping plus the remaining
+// piece of the matvec_q4_0_v2 pattern — MASK extraction with
+// PRESCALED activations. v1/v2 pay shift+and+convert+FMA per
+// element (4 ops); here the 2-bit field of element p inside
+// its ushort sits at bit 2p, so float(u & (3<<2p)) * (x / 4^p)
+// == q * x exactly (4^p is a power of two, the prescale is
+// lossless), and the shift disappears: and+convert+FMA per
+// element (3 ops). The raw activation sum for the bias term
+// is accumulated before prescaling. Same RAW layout, same
+// grid geometry as v1/v2. Selected by BONSAI_Q2_V3.
+#[cfg(target_os = "macos")]
+const MSL_MLXQ2V3: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct MlxP2v3 { ulong w_off; ulong s_off; ulong b_off; uint groups; uint out_rows; };
+inline float f16_at_v3(device const uchar* p, ulong i) {
+    ushort bits = *(device const ushort*)(p + 2 * i);
+    return float(as_type<half>(bits));
+}
+inline float q2v3_row(device const uint* wp, ulong row_words, uint row,
+                      uint groups, uint ib, device const uchar* w,
+                      ulong s_off, ulong b_off,
+                      thread const float* yl, float sumy) {
+    device const uint* wr = wp + ulong(row) * row_words;
+    uint2 ww = *(device const uint2*)wr;
+    ushort4 us = as_type<ushort4>(ww);
+    uint u0 = us.x, u1 = us.y, u2 = us.z, u3 = us.w;
+    float a0 = float(u0 & 0x0003u) * yl[0]
+             + float(u0 & 0x000Cu) * yl[1]
+             + float(u0 & 0x0030u) * yl[2]
+             + float(u0 & 0x00C0u) * yl[3]
+             + float(u0 & 0x0300u) * yl[4]
+             + float(u0 & 0x0C00u) * yl[5]
+             + float(u0 & 0x3000u) * yl[6]
+             + float(u0 & 0xC000u) * yl[7];
+    float a1 = float(u1 & 0x0003u) * yl[8]
+             + float(u1 & 0x000Cu) * yl[9]
+             + float(u1 & 0x0030u) * yl[10]
+             + float(u1 & 0x00C0u) * yl[11]
+             + float(u1 & 0x0300u) * yl[12]
+             + float(u1 & 0x0C00u) * yl[13]
+             + float(u1 & 0x3000u) * yl[14]
+             + float(u1 & 0xC000u) * yl[15];
+    float a2 = float(u2 & 0x0003u) * yl[16]
+             + float(u2 & 0x000Cu) * yl[17]
+             + float(u2 & 0x0030u) * yl[18]
+             + float(u2 & 0x00C0u) * yl[19]
+             + float(u2 & 0x0300u) * yl[20]
+             + float(u2 & 0x0C00u) * yl[21]
+             + float(u2 & 0x3000u) * yl[22]
+             + float(u2 & 0xC000u) * yl[23];
+    float a3 = float(u3 & 0x0003u) * yl[24]
+             + float(u3 & 0x000Cu) * yl[25]
+             + float(u3 & 0x0030u) * yl[26]
+             + float(u3 & 0x00C0u) * yl[27]
+             + float(u3 & 0x0300u) * yl[28]
+             + float(u3 & 0x0C00u) * yl[29]
+             + float(u3 & 0x3000u) * yl[30]
+             + float(u3 & 0xC000u) * yl[31];
+    float sc = f16_at_v3(w + s_off, ulong(row) * groups + ib);
+    float bi = f16_at_v3(w + b_off, ulong(row) * groups + ib);
+    return sc * ((a0 + a1) + (a2 + a3)) + bi * sumy;
+}
+kernel void matvec_mlx_q2_v3(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant MlxP2v3& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint first_row = (tg * 2 + sg) * 4;
+    const uint ix = lane >> 2;            // 0..7: group stride index
+    const uint iq = (lane & 3u) * 32u;    // quarter-group element offset
+    const ulong row_words = ulong(prm.groups) * 8ul;
+    const float inv4[8] = { 1.0f, 0.25f, 0.0625f, 0.015625f,
+                            0.00390625f, 0.0009765625f,
+                            0.000244140625f, 0.00006103515625f };
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint ib = ix; ib < prm.groups; ib += 8) {
+        const uint base = ib * 128 + iq;
+        float yl[32];
+        float sumy = 0.0f;
+        for (uint e = 0; e < 32; e++) {
+            float xv = x[base + e];
+            sumy += xv;
+            yl[e] = xv * inv4[e & 7u];
+        }
+        device const uint* wp = (device const uint*)(w + prm.w_off) + ulong(ib) * 8ul + iq / 16;
+        if (first_row     < prm.out_rows) s0 += q2v3_row(wp, row_words, first_row,     prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+        if (first_row + 1 < prm.out_rows) s1 += q2v3_row(wp, row_words, first_row + 1, prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+        if (first_row + 2 < prm.out_rows) s2 += q2v3_row(wp, row_words, first_row + 2, prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+        if (first_row + 3 < prm.out_rows) s3 += q2v3_row(wp, row_words, first_row + 3, prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+    }
+    float t0 = simd_sum(s0);
+    float t1 = simd_sum(s1);
+    float t2 = simd_sum(s2);
+    float t3 = simd_sum(s3);
+    if (lane == 0) {
+        if (first_row     < prm.out_rows) y[first_row]     = t0;
+        if (first_row + 1 < prm.out_rows) y[first_row + 1] = t1;
+        if (first_row + 2 < prm.out_rows) y[first_row + 2] = t2;
+        if (first_row + 3 < prm.out_rows) y[first_row + 3] = t3;
+    }
+}
+"#;
+
+// MLX affine 2-bit matvec, BATCHED over k positions (spec-decode
+// Stage 3, 2026-11-30): matvec_mlx_q2_v3's quarter-group mapping
+// and mask+prescale extraction, with the per-(row, group) weight
+// tile (one uint2 + scale + bias per row) applied to all k input
+// vectors before moving on — DRAM weight traffic is paid once
+// per tile, activations are re-read per position from cache.
+// x holds k vectors of `inn` floats; y receives k vectors of
+// `out_rows` floats. Accumulators are a flat [4 rows x 8] array;
+// k <= 8 by construction (the driver builds k = 4 or 5).
+#[cfg(target_os = "macos")]
+const MSL_MLXQ2B: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct MlxP2b { ulong w_off; ulong s_off; ulong b_off; uint groups; uint out_rows; uint inn; uint k; };
+inline float f16_at_b(device const uchar* p, ulong i) {
+    ushort bits = *(device const ushort*)(p + 2 * i);
+    return float(as_type<half>(bits));
+}
+inline float q2b_row(device const uint* wp, ulong row_words, uint row,
+                     uint groups, uint ib, device const uchar* w,
+                     ulong s_off, ulong b_off,
+                     thread const float* yl, float sumy) {
+    device const uint* wr = wp + ulong(row) * row_words;
+    uint2 ww = *(device const uint2*)wr;
+    ushort4 us = as_type<ushort4>(ww);
+    uint u0 = us.x, u1 = us.y, u2 = us.z, u3 = us.w;
+    float a0 = float(u0 & 0x0003u) * yl[0]
+             + float(u0 & 0x000Cu) * yl[1]
+             + float(u0 & 0x0030u) * yl[2]
+             + float(u0 & 0x00C0u) * yl[3]
+             + float(u0 & 0x0300u) * yl[4]
+             + float(u0 & 0x0C00u) * yl[5]
+             + float(u0 & 0x3000u) * yl[6]
+             + float(u0 & 0xC000u) * yl[7];
+    float a1 = float(u1 & 0x0003u) * yl[8]
+             + float(u1 & 0x000Cu) * yl[9]
+             + float(u1 & 0x0030u) * yl[10]
+             + float(u1 & 0x00C0u) * yl[11]
+             + float(u1 & 0x0300u) * yl[12]
+             + float(u1 & 0x0C00u) * yl[13]
+             + float(u1 & 0x3000u) * yl[14]
+             + float(u1 & 0xC000u) * yl[15];
+    float a2 = float(u2 & 0x0003u) * yl[16]
+             + float(u2 & 0x000Cu) * yl[17]
+             + float(u2 & 0x0030u) * yl[18]
+             + float(u2 & 0x00C0u) * yl[19]
+             + float(u2 & 0x0300u) * yl[20]
+             + float(u2 & 0x0C00u) * yl[21]
+             + float(u2 & 0x3000u) * yl[22]
+             + float(u2 & 0xC000u) * yl[23];
+    float a3 = float(u3 & 0x0003u) * yl[24]
+             + float(u3 & 0x000Cu) * yl[25]
+             + float(u3 & 0x0030u) * yl[26]
+             + float(u3 & 0x00C0u) * yl[27]
+             + float(u3 & 0x0300u) * yl[28]
+             + float(u3 & 0x0C00u) * yl[29]
+             + float(u3 & 0x3000u) * yl[30]
+             + float(u3 & 0xC000u) * yl[31];
+    float sc = f16_at_b(w + s_off, ulong(row) * groups + ib);
+    float bi = f16_at_b(w + b_off, ulong(row) * groups + ib);
+    return sc * ((a0 + a1) + (a2 + a3)) + bi * sumy;
+}
+kernel void matvec_mlx_q2_b(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant MlxP2b& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint first_row = (tg * 2 + sg) * 4;
+    const uint ix = lane >> 2;            // 0..7: group stride index
+    const uint iq = (lane & 3u) * 32u;    // quarter-group element offset
+    const ulong row_words = ulong(prm.groups) * 8ul;
+    const float inv4[8] = { 1.0f, 0.25f, 0.0625f, 0.015625f,
+                            0.00390625f, 0.0009765625f,
+                            0.000244140625f, 0.00006103515625f };
+    float acc[32];
+    for (uint i = 0; i < 32; i++) acc[i] = 0.0f;
+    for (uint ib = ix; ib < prm.groups; ib += 8) {
+        const uint base = ib * 128 + iq;
+        device const uint* wp = (device const uint*)(w + prm.w_off) + ulong(ib) * 8ul + iq / 16;
+        for (uint p = 0; p < prm.k; p++) {
+            const uint xb = p * prm.inn + base;
+            float yl[32];
+            float sumy = 0.0f;
+            for (uint e = 0; e < 32; e++) {
+                float xv = x[xb + e];
+                sumy += xv;
+                yl[e] = xv * inv4[e & 7u];
+            }
+            if (first_row     < prm.out_rows) acc[p]      += q2b_row(wp, row_words, first_row,     prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+            if (first_row + 1 < prm.out_rows) acc[8 + p]  += q2b_row(wp, row_words, first_row + 1, prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+            if (first_row + 2 < prm.out_rows) acc[16 + p] += q2b_row(wp, row_words, first_row + 2, prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+            if (first_row + 3 < prm.out_rows) acc[24 + p] += q2b_row(wp, row_words, first_row + 3, prm.groups, ib, w, prm.s_off, prm.b_off, yl, sumy);
+        }
+    }
+    for (uint r = 0; r < 4; r++) {
+        const uint row = first_row + r;
+        for (uint p = 0; p < prm.k; p++) {
+            float t = simd_sum(acc[r * 8 + p]);
+            if (lane == 0 && row < prm.out_rows) y[p * prm.out_rows + row] = t;
+        }
+    }
+}
+"#;
+
+// Batched attention (spec-decode Stage 3): attn_g's math with a
+// (head, position) threadgroup grid — position j attends over
+// KV rows 0..=pos0+j, reading its q row from the per-position
+// q array. No window (Bonsai full-attention layers are unwindowed).
+#[cfg(target_os = "macos")]
+const MSL_ATTN_B: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct AttnBP { uint hd; uint qkv_dim; uint group; uint pos0; uint k; uint heads; float scale; };
+kernel void attn_g_b(
+    device const float* q [[buffer(0)]],
+    device const float* kc [[buffer(1)]],
+    device const float* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AttnBP& prm [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    const uint head = tg / prm.k;
+    const uint j = tg % prm.k;
+    const uint npos = prm.pos0 + j + 1;
+    threadgroup float scores[2048];
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint kvh_i = head / prm.group;
+    device const float* qs = q + (ulong(j) * prm.heads + head) * prm.hd;
+    for (uint p = tid; p < npos; p += nt) {
+        device const float* ks = kc + ulong(p) * prm.qkv_dim + kvh_i * prm.hd;
+        float s = 0.0f;
+        for (uint d = 0; d < prm.hd; d++) s += qs[d] * ks[d];
+        scores[p] = s * prm.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = -1e30f;
+    for (uint p = tid; p < npos; p += nt) mx = max(mx, scores[p]);
+    float mg = simd_max(mx);
+    if (tid % 32 == 0) red[tid / 32] = mg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { float m = -1e30f; for (uint i = 0; i < 8; i++) m = max(m, red[i]); bc[0] = m; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = bc[0];
+    float sm = 0.0f;
+    for (uint p = tid; p < npos; p += nt) {
+        float wgt = exp(scores[p] - mx);
+        scores[p] = wgt;
+        sm += wgt;
+    }
+    float sg = simd_sum(sm);
+    if (tid % 32 == 0) red[tid / 32] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = bc[0];
+    device float* os = out + (ulong(j) * prm.heads + head) * prm.hd;
+    for (uint d = tid; d < prm.hd; d += nt) {
+        float acc = 0.0f;
+        for (uint p = 0; p < npos; p++) acc += scores[p] * vc[ulong(p) * prm.qkv_dim + kvh_i * prm.hd + d];
+        os[d] = acc / sum;
+    }
+}
+"#;
+
+// Gated DeltaNet kernels (Qwen3.5-122B core work). Four dispatches
+// per DeltaStep op: conv+SiLU (in place on the qkv slot, conv
+// state shifted in the state buffer), normalize_qk, the
+// recurrence, the gated norm. All math mirrors qwen35.rs's
+// delta_block exactly (f32; reduction orders differ, the token
+// gate arbitrates).
+#[cfg(target_os = "macos")]
+const MSL_DELTA: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+inline float silu_f(float v) { return v / (1.0f + exp(-v)); }
+inline float softplus_f(float v) { return v > 20.0f ? v : log(1.0f + exp(v)); }
+struct DConvP { ulong conv_off; uint conv_dim; };  // conv state offset, in FLOATS
+kernel void delta_conv_g(
+    device float* qkv [[buffer(0)]],
+    device float* st [[buffer(1)]],
+    device const float* cw [[buffer(2)]],
+    constant DConvP& prm [[buffer(3)]],
+    uint j [[thread_position_in_grid]])
+{
+    if (j >= prm.conv_dim) return;
+    device float* s0 = st + prm.conv_off + j;
+    float v0 = s0[0];
+    float v1 = s0[prm.conv_dim];
+    float v2 = s0[2 * prm.conv_dim];
+    float cur = qkv[j];
+    float o = cw[j * 4] * v0 + cw[j * 4 + 1] * v1 + cw[j * 4 + 2] * v2 + cw[j * 4 + 3] * cur;
+    s0[0] = v1;
+    s0[prm.conv_dim] = v2;
+    s0[2 * prm.conv_dim] = cur;
+    qkv[j] = silu_f(o);
+}
+struct DNormP { uint k_heads; uint lin_dim; };
+kernel void delta_norm_qk_g(
+    device float* qkv [[buffer(0)]],
+    constant DNormP& prm [[buffer(1)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    // tg 0..k_heads-1: q heads (region 0); tg k_heads..2*k_heads-1:
+    // k heads (region k_heads * lin_dim). Threadgroup width is
+    // lin_dim (128 in both models: red[4] assumes 4 simdgroups).
+    bool is_q = tg < prm.k_heads;
+    uint head = is_q ? tg : tg - prm.k_heads;
+    ulong base = (is_q ? 0ul : ulong(prm.k_heads) * prm.lin_dim) + ulong(head) * prm.lin_dim;
+    float ss = qkv[base + tid] * qkv[base + tid];
+    ss = simd_sum(ss);
+    threadgroup float red[4];
+    threadgroup float bc[1];
+    if (tid % 32 == 0) red[tid / 32] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { bc[0] = red[0] + red[1] + red[2] + red[3]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = 1.0f / sqrt(bc[0] + 1e-6f);
+    float f = is_q ? inv / sqrt(float(prm.lin_dim)) : inv;  // q also gets 1/sqrt(lin_dim)
+    qkv[base + tid] *= f;
+}
+struct DStepP { ulong state_off; uint k_base; uint v_base; uint ratio; uint lin_dim; };  // state_off in FLOATS
+kernel void delta_step_g(
+    device const float* qkv [[buffer(0)]],
+    device const float* a [[buffer(1)]],
+    device const float* b [[buffer(2)]],
+    device float* st [[buffer(3)]],
+    device const float* a_log [[buffer(4)]],
+    device const float* dt_bias [[buffer(5)]],
+    device float* y [[buffer(6)]],
+    constant DStepP& prm [[buffer(7)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    uint hv = tg / prm.lin_dim;
+    uint dv = tg % prm.lin_dim;
+    uint kh = hv / prm.ratio;
+    float g = exp(-exp(a_log[hv]) * softplus_f(a[hv] + dt_bias[hv]));
+    float beta = 1.0f / (1.0f + exp(-b[hv]));
+    ulong sidx = prm.state_off + ulong(hv) * prm.lin_dim * prm.lin_dim + ulong(dv) * prm.lin_dim + tid;
+    float s = st[sidx] * g;
+    float kk = qkv[prm.k_base + kh * prm.lin_dim + tid];
+    float part = s * kk;
+    part = simd_sum(part);
+    threadgroup float red[4];
+    threadgroup float bc[1];
+    if (tid % 32 == 0) red[tid / 32] = part;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { bc[0] = red[0] + red[1] + red[2] + red[3]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float delta = (qkv[prm.v_base + hv * prm.lin_dim + dv] - bc[0]) * beta;
+    s += kk * delta;
+    st[sidx] = s;
+    float po = s * qkv[kh * prm.lin_dim + tid];
+    po = simd_sum(po);
+    if (tid % 32 == 0) red[tid / 32] = po;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        bc[0] = red[0] + red[1] + red[2] + red[3];
+        y[hv * prm.lin_dim + dv] = bc[0];
+    }
+}
+struct DGnormP { uint lin_dim; };
+kernel void delta_gnorm_g(
+    device float* y [[buffer(0)]],
+    device const float* z [[buffer(1)]],
+    device const float* nw [[buffer(2)]],
+    constant DGnormP& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    ulong base = ulong(tg) * prm.lin_dim;
+    float v = y[base + tid];
+    float ss = simd_sum(v * v);
+    threadgroup float red[4];
+    threadgroup float bc[1];
+    if (tid % 32 == 0) red[tid / 32] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { bc[0] = red[0] + red[1] + red[2] + red[3]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = 1.0f / sqrt(bc[0] / float(prm.lin_dim) + 1e-6f);
+    y[base + tid] = v * inv * nw[tid] * silu_f(z[base + tid]);
+}
+"#;
+
+// GQA head prep for gated full attention (Qwen3.5): see Op::HeadPrep.
+#[cfg(target_os = "macos")]
+const MSL_HEADPREP: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct HpP { uint pos; uint heads; uint kvh; uint hd; uint qkv_dim; float eps; };
+inline float hp_norm_rope(
+    device const float* src,
+    device const float* w,
+    device const float* fr,
+    float eps,
+    uint hd,
+    uint pos,
+    uint tid,
+    uint nt,
+    threadgroup float* red,
+    threadgroup float* bc,
+    threadgroup float* rowbuf)
+{
+    float ss = 0.0f;
+    for (uint i = tid; i < hd; i += nt) { float v = src[i]; rowbuf[i] = v; ss += v * v; }
+    float sg = simd_sum(ss);
+    if (tid % 32 == 0) red[tid / 32] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(hd) + eps); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = bc[0];
+    for (uint i = tid; i < hd; i += nt) rowbuf[i] *= inv * w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // RoPE on the first 64 dims, rotate-half pairs (i, i + 32).
+    if (tid < 32) {
+        float ang = float(pos) * fr[tid];
+        float sn = sin(ang), cs = cos(ang);
+        float a = rowbuf[tid], bb = rowbuf[tid + 32];
+        rowbuf[tid] = a * cs - bb * sn;
+        rowbuf[tid + 32] = a * sn + bb * cs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return 0.0f;
+}
+kernel void head_prep_g(
+    device const float* qp [[buffer(0)]],
+    device float* q [[buffer(1)]],
+    device float* gate [[buffer(2)]],
+    device const float* kk [[buffer(3)]],
+    device const float* vv [[buffer(4)]],
+    device float* kc [[buffer(5)]],
+    device float* vc [[buffer(6)]],
+    device const float* nq [[buffer(7)]],
+    device const float* nk [[buffer(8)]],
+    device const float* fr [[buffer(9)]],
+    constant HpP& prm [[buffer(10)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    threadgroup float rowbuf[256];
+    if (tg < prm.heads) {
+        device const float* src = qp + ulong(tg) * 2 * prm.hd;
+        hp_norm_rope(src, nq, fr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc, rowbuf);
+        for (uint i = tid; i < prm.hd; i += nt) q[ulong(tg) * prm.hd + i] = rowbuf[i];
+        for (uint i = tid; i < prm.hd; i += nt) gate[ulong(tg) * prm.hd + i] = src[prm.hd + i];
+    } else {
+        uint kvh = tg - prm.heads;
+        device const float* src = kk + ulong(kvh) * prm.hd;
+        hp_norm_rope(src, nk, fr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc, rowbuf);
+        ulong dst = ulong(prm.pos) * prm.qkv_dim + ulong(kvh) * prm.hd;
+        for (uint i = tid; i < prm.hd; i += nt) kc[dst + i] = rowbuf[i];
+        for (uint i = tid; i < prm.hd; i += nt) vc[dst + i] = vv[ulong(kvh) * prm.hd + i];
+    }
+}
+"#;
+
+// Small elementwise ops for the 122B graph (SwiGLU, gates, FMA, zero).
+#[cfg(target_os = "macos")]
+const MSL_SMALL2: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct N1P { uint n; };
+kernel void silu_mul_g(
+    device const float* g [[buffer(0)]],
+    device const float* u [[buffer(1)]],
+    device float* o [[buffer(2)]],
+    constant N1P& prm [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < prm.n) { float x = g[tid]; o[tid] = (x / (1.0f + exp(-x))) * u[tid]; }
+}
+kernel void gate_mul_g(
+    device float* x [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    constant N1P& prm [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < prm.n) x[tid] *= 1.0f / (1.0f + exp(-gate[tid]));
+}
+kernel void scale_sigmoid_g(
+    device float* x [[buffer(0)]],
+    device const float* logit [[buffer(1)]],
+    constant N1P& prm [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < prm.n) x[tid] *= 1.0f / (1.0f + exp(-logit[0]));
+}
+struct FmaP { uint n; float s; };
+kernel void fma_g(
+    device float* x [[buffer(0)]],
+    device const float* f [[buffer(1)]],
+    constant FmaP& prm [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < prm.n) x[tid] += prm.s * f[tid];
+}
+kernel void zero_g(
+    device float* x [[buffer(0)]],
+    constant N1P& prm [[buffer(1)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < prm.n) x[tid] = 0.0f;
+}
+"#;
+
+#[cfg(target_os = "macos")]
+struct Pipes {
+    q4v1: ComputePipelineState,
+    q4v2: Option<ComputePipelineState>,
+    q4v3: Option<ComputePipelineState>,
+    q4v2r: Option<ComputePipelineState>,
+    q4v2a: Option<ComputePipelineState>,
+    attn_prep: Option<ComputePipelineState>,
+    q6v1: ComputePipelineState,
+    q6v2: Option<ComputePipelineState>,
+    q6v2r: Option<ComputePipelineState>,
+    q6v3: Option<ComputePipelineState>,
+    q6v5: Option<ComputePipelineState>,
+    rms: ComputePipelineState,
+    rope: ComputePipelineState,
+    attn: ComputePipelineState,
+    add: ComputePipelineState,
+    adds: ComputePipelineState,
+    act: ComputePipelineState,
+    copy: ComputePipelineState,
+    cap: ComputePipelineState,
+    prep: ComputePipelineState,
+    chain: ComputePipelineState,
+    tail: ComputePipelineState,
+    mlxq4: Option<ComputePipelineState>,
+    mlxq2: Option<ComputePipelineState>,
+    mlxq2v2: Option<ComputePipelineState>,
+    mlxq2v3: Option<ComputePipelineState>,
+    mlxq2b: Option<ComputePipelineState>,
+    attnb: Option<ComputePipelineState>,
+    delta_conv: Option<ComputePipelineState>,
+    delta_norm_qk: Option<ComputePipelineState>,
+    delta_step: Option<ComputePipelineState>,
+    delta_gnorm: Option<ComputePipelineState>,
+    head_prep: Option<ComputePipelineState>,
+    silu_mul: Option<ComputePipelineState>,
+    gate_mul: Option<ComputePipelineState>,
+    scale_sigmoid: Option<ComputePipelineState>,
+    fma: Option<ComputePipelineState>,
+    zero: Option<ComputePipelineState>,
+    attn_f16: Option<ComputePipelineState>,
+    attn_prep_f16: Option<ComputePipelineState>,
+    copy_f16: Option<ComputePipelineState>,
+    argmax_p1: Option<ComputePipelineState>,
+    argmax_p2: Option<ComputePipelineState>,
+    argmax_p2_slot: Option<ComputePipelineState>,
+    embed_q6k: Option<ComputePipelineState>,
+    tail_norm: Option<ComputePipelineState>,
+    attn_v2: Option<ComputePipelineState>,
+    attn_v2_f16: Option<ComputePipelineState>,
+    prep_f16: Option<ComputePipelineState>,
+    rms_b: Option<ComputePipelineState>,
+    prep_b: Option<ComputePipelineState>,
+    attn_v2_b: Option<ComputePipelineState>,
+    chain_b: Option<ComputePipelineState>,
+    tail_norm_b: Option<ComputePipelineState>,
+    act_b: Option<ComputePipelineState>,
+    embed_q6k_b: Option<ComputePipelineState>,
+    embed_q4k: Option<ComputePipelineState>,
+    embed_q4k_b: Option<ComputePipelineState>,
+    embed_q5k: Option<ComputePipelineState>,
+    embed_q5k_b: Option<ComputePipelineState>,
+    embed_q8_0: Option<ComputePipelineState>,
+    embed_q8_0_b: Option<ComputePipelineState>,
+    embed_q4_0: Option<ComputePipelineState>,
+    embed_q4_0_b: Option<ComputePipelineState>,
+    embed_f16: Option<ComputePipelineState>,
+    embed_f16_b: Option<ComputePipelineState>,
+    embed_bf16: Option<ComputePipelineState>,
+    embed_bf16_b: Option<ComputePipelineState>,
+    argmax_p1_b: Option<ComputePipelineState>,
+    argmax_p2_b: Option<ComputePipelineState>,
+    std_prep: Option<ComputePipelineState>,
+    std_prep_b: Option<ComputePipelineState>,
+    std_prep_f16: Option<ComputePipelineState>,
+    std_prep_b_f16: Option<ComputePipelineState>,
+    std_prep_q8: Option<ComputePipelineState>,
+    std_prep_b_q8: Option<ComputePipelineState>,
+    res_norm: Option<ComputePipelineState>,
+    res_norm_b: Option<ComputePipelineState>,
+    add_bias: Option<ComputePipelineState>,
+    add_bias_b: Option<ComputePipelineState>,
+    silu_mul_b: Option<ComputePipelineState>,
+    attn_splitk_p1: Option<ComputePipelineState>,
+    attn_splitk_p1_f16: Option<ComputePipelineState>,
+    attn_splitk_p1_q8: Option<ComputePipelineState>,
+    attn_splitk_p2: Option<ComputePipelineState>,
+    attn_flash_b: Option<ComputePipelineState>,
+    attn_flash_b_f16: Option<ComputePipelineState>,
+    attn_flash_b_q8: Option<ComputePipelineState>,
+    attn_flash_qt_f32: Option<ComputePipelineState>,
+    attn_flash_qt_f16: Option<ComputePipelineState>,
+    attn_flash_qt_q8: Option<ComputePipelineState>,
+    attn_fa2_mma_f32_128: Option<ComputePipelineState>,
+    attn_fa2_mma_f16_128: Option<ComputePipelineState>,
+    attn_fa2_mma_q8_128: Option<ComputePipelineState>,
+    attn_fa2_mma_f32_64: Option<ComputePipelineState>,
+    attn_fa2_mma_f16_64: Option<ComputePipelineState>,
+    attn_fa2_mma_q8_64: Option<ComputePipelineState>,
+    f32_to_f16_t: Option<ComputePipelineState>,
+    kv_shift_rope_f32: Option<ComputePipelineState>,
+    kv_shift_rope_f16: Option<ComputePipelineState>,
+    kv_shift_rope_q8: Option<ComputePipelineState>,
+}
+
+const MSL_STD_LLM: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct StdPrepP {
+    uint hd;
+    uint heads;
+    uint kvh;
+    uint qkv_dim;
+    uint pos;
+    uint has_nq;
+    uint has_nk;
+    uint rope_neox;
+    float eps;
+    uint q_stride;
+    uint k_stride;
+    uint v_stride;
+    uint pos_offs; // 0 = sequential (pos + p); nonzero = 8x 4-bit offsets for tree-verify
+};
+
+kernel void std_prep_g(
+    device float* bq [[buffer(0)]],
+    device float* bk [[buffer(1)]],
+    device const float* bv [[buffer(2)]],
+    device float* kc [[buffer(3)]],
+    device float* vc [[buffer(4)]],
+    device const float* nq [[buffer(5)]],
+    device const float* nk [[buffer(6)]],
+    device const float* fr [[buffer(7)]],
+    constant StdPrepP& prm [[buffer(8)]],
+    uint grp [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint nsg = nt >> 5u;
+    uint hf = prm.hd >> 1u;
+    if (grp < prm.heads) {
+        device float* row = bq + ulong(grp) * prm.hd;
+        if (prm.has_nq) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += row[i] * row[i];
+            float sg = simd_sum(ss);
+            if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) row[i] = row[i] * inv * nq[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[i], b = row[i + hf];
+                row[i] = a * cs - b * sn;
+                row[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[2u * i], b = row[2u * i + 1u];
+                row[2u * i] = a * cs - b * sn;
+                row[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+    } else {
+        uint r = grp - prm.heads;
+        device float* krow = bk + ulong(r) * prm.hd;
+        device const float* vrow = bv + ulong(r) * prm.hd;
+        if (prm.has_nk) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += krow[i] * krow[i];
+            float sg = simd_sum(ss);
+            if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) krow[i] = krow[i] * inv * nk[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[i], b = krow[i + hf];
+                krow[i] = a * cs - b * sn;
+                krow[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[2u * i], b = krow[2u * i + 1u];
+                krow[2u * i] = a * cs - b * sn;
+                krow[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ulong kv_off = ulong(prm.pos) * ulong(prm.qkv_dim) + ulong(r) * prm.hd;
+        device float* kslot = kc + kv_off;
+        device float* vslot = vc + kv_off;
+        for (uint i = tid; i < prm.hd; i += nt) {
+            kslot[i] = krow[i];
+            vslot[i] = vrow[i];
+        }
+    }
+}
+
+kernel void std_prep_g_b(
+    device float* bq [[buffer(0)]],
+    device float* bk [[buffer(1)]],
+    device const float* bv [[buffer(2)]],
+    device float* kc [[buffer(3)]],
+    device float* vc [[buffer(4)]],
+    device const float* nq [[buffer(5)]],
+    device const float* nk [[buffer(6)]],
+    device const float* fr [[buffer(7)]],
+    constant StdPrepP& prm [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 nt2 [[threads_per_threadgroup]])
+{
+    uint grp = tg.x;
+    uint p = tg.y;
+    uint tid = tid2.x, nt = nt2.x;
+    uint rope_pos = prm.pos + ((prm.pos_offs == 0u) ? p : ((prm.pos_offs >> (p * 4u)) & 0xFu));
+    uint kv_pos = prm.pos + p;
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint nsg = nt >> 5u;
+    uint hf = prm.hd >> 1u;
+    if (grp < prm.heads) {
+        device float* row = bq + ulong(p) * ulong(prm.q_stride) + ulong(grp) * prm.hd;
+        if (prm.has_nq) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += row[i] * row[i];
+            float sg = simd_sum(ss);
+            if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) row[i] = row[i] * inv * nq[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[i], b = row[i + hf];
+                row[i] = a * cs - b * sn;
+                row[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[2u * i], b = row[2u * i + 1u];
+                row[2u * i] = a * cs - b * sn;
+                row[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+    } else {
+        uint r = grp - prm.heads;
+        device float* krow = bk + ulong(p) * ulong(prm.k_stride) + ulong(r) * prm.hd;
+        device const float* vrow = bv + ulong(p) * ulong(prm.v_stride) + ulong(r) * prm.hd;
+        if (prm.has_nk) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += krow[i] * krow[i];
+            float sg = simd_sum(ss);
+            if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) krow[i] = krow[i] * inv * nk[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[i], b = krow[i + hf];
+                krow[i] = a * cs - b * sn;
+                krow[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[2u * i], b = krow[2u * i + 1u];
+                krow[2u * i] = a * cs - b * sn;
+                krow[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ulong kv_off = ulong(kv_pos) * ulong(prm.qkv_dim) + ulong(r) * prm.hd;
+        device float* kslot = kc + kv_off;
+        device float* vslot = vc + kv_off;
+        for (uint i = tid; i < prm.hd; i += nt) {
+            kslot[i] = krow[i];
+            vslot[i] = vrow[i];
+        }
+    }
+}
+
+kernel void std_prep_g_f16(
+    device float* bq [[buffer(0)]],
+    device float* bk [[buffer(1)]],
+    device const float* bv [[buffer(2)]],
+    device half* kc [[buffer(3)]],
+    device half* vc [[buffer(4)]],
+    device const float* nq [[buffer(5)]],
+    device const float* nk [[buffer(6)]],
+    device const float* fr [[buffer(7)]],
+    constant StdPrepP& prm [[buffer(8)]],
+    uint grp [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint nsg = nt >> 5u;
+    uint hf = prm.hd >> 1u;
+    if (grp < prm.heads) {
+        device float* row = bq + ulong(grp) * prm.hd;
+        if (prm.has_nq) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += row[i] * row[i];
+            float sg = simd_sum(ss);
+            if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) row[i] = row[i] * inv * nq[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[i], b = row[i + hf];
+                row[i] = a * cs - b * sn;
+                row[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[2u * i], b = row[2u * i + 1u];
+                row[2u * i] = a * cs - b * sn;
+                row[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+    } else {
+        uint r = grp - prm.heads;
+        device float* krow = bk + ulong(r) * prm.hd;
+        device const float* vrow = bv + ulong(r) * prm.hd;
+        if (prm.has_nk) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += krow[i] * krow[i];
+            float sg = simd_sum(ss);
+            if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) krow[i] = krow[i] * inv * nk[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[i], b = krow[i + hf];
+                krow[i] = a * cs - b * sn;
+                krow[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[2u * i], b = krow[2u * i + 1u];
+                krow[2u * i] = a * cs - b * sn;
+                krow[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ulong kv_off = ulong(prm.pos) * ulong(prm.qkv_dim) + ulong(r) * prm.hd;
+        device half* kslot = kc + kv_off;
+        device half* vslot = vc + kv_off;
+        for (uint i = tid; i < prm.hd; i += nt) {
+            kslot[i] = half(krow[i]);
+            vslot[i] = half(vrow[i]);
+        }
+    }
+}
+
+kernel void std_prep_g_b_f16(
+    device float* bq [[buffer(0)]],
+    device float* bk [[buffer(1)]],
+    device const float* bv [[buffer(2)]],
+    device half* kc [[buffer(3)]],
+    device half* vc [[buffer(4)]],
+    device const float* nq [[buffer(5)]],
+    device const float* nk [[buffer(6)]],
+    device const float* fr [[buffer(7)]],
+    constant StdPrepP& prm [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 nt2 [[threads_per_threadgroup]])
+{
+    uint grp = tg.x;
+    uint p = tg.y;
+    uint tid = tid2.x, nt = nt2.x;
+    uint rope_pos = prm.pos + ((prm.pos_offs == 0u) ? p : ((prm.pos_offs >> (p * 4u)) & 0xFu));
+    uint kv_pos = prm.pos + p;
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint nsg = nt >> 5u;
+    uint hf = prm.hd >> 1u;
+    if (grp < prm.heads) {
+        device float* row = bq + ulong(p) * ulong(prm.q_stride) + ulong(grp) * prm.hd;
+        if (prm.has_nq) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += row[i] * row[i];
+            float sg = simd_sum(ss);
+            if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) row[i] = row[i] * inv * nq[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[i], b = row[i + hf];
+                row[i] = a * cs - b * sn;
+                row[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[2u * i], b = row[2u * i + 1u];
+                row[2u * i] = a * cs - b * sn;
+                row[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+    } else {
+        uint r = grp - prm.heads;
+        device float* krow = bk + ulong(p) * ulong(prm.k_stride) + ulong(r) * prm.hd;
+        device const float* vrow = bv + ulong(p) * ulong(prm.v_stride) + ulong(r) * prm.hd;
+        if (prm.has_nk) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += krow[i] * krow[i];
+            float sg = simd_sum(ss);
+            if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) krow[i] = krow[i] * inv * nk[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[i], b = krow[i + hf];
+                krow[i] = a * cs - b * sn;
+                krow[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[2u * i], b = krow[2u * i + 1u];
+                krow[2u * i] = a * cs - b * sn;
+                krow[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ulong kv_off = ulong(kv_pos) * ulong(prm.qkv_dim) + ulong(r) * prm.hd;
+        device half* kslot = kc + kv_off;
+        device half* vslot = vc + kv_off;
+        for (uint i = tid; i < prm.hd; i += nt) {
+            kslot[i] = half(krow[i]);
+            vslot[i] = half(vrow[i]);
+        }
+    }
+}
+
+kernel void std_prep_g_q8(
+    device float* bq [[buffer(0)]],
+    device float* bk [[buffer(1)]],
+    device const float* bv [[buffer(2)]],
+    device uchar* kc [[buffer(3)]],
+    device uchar* vc [[buffer(4)]],
+    device const float* nq [[buffer(5)]],
+    device const float* nk [[buffer(6)]],
+    device const float* fr [[buffer(7)]],
+    constant StdPrepP& prm [[buffer(8)]],
+    uint grp [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint nsg = nt >> 5u;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint hf = prm.hd >> 1u;
+    if (grp < prm.heads) {
+        device float* row = bq + ulong(grp) * prm.hd;
+        if (prm.has_nq) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += row[i] * row[i];
+            float sgs = simd_sum(ss);
+            if (lane == 0u) red[sg] = sgs;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) row[i] = row[i] * inv * nq[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[i], b = row[i + hf];
+                row[i] = a * cs - b * sn;
+                row[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[2u * i], b = row[2u * i + 1u];
+                row[2u * i] = a * cs - b * sn;
+                row[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+    } else {
+        uint r = grp - prm.heads;
+        device float* krow = bk + ulong(r) * prm.hd;
+        device const float* vrow = bv + ulong(r) * prm.hd;
+        if (prm.has_nk) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += krow[i] * krow[i];
+            float sgs = simd_sum(ss);
+            if (lane == 0u) red[sg] = sgs;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) krow[i] = krow[i] * inv * nk[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[i], b = krow[i + hf];
+                krow[i] = a * cs - b * sn;
+                krow[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(prm.pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[2u * i], b = krow[2u * i + 1u];
+                krow[2u * i] = a * cs - b * sn;
+                krow[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint nblk = prm.hd >> 5u;
+        ulong row_bytes = ulong(prm.qkv_dim >> 5u) * 36ul;
+        ulong head_bytes = ulong(nblk) * 36ul;
+        ulong kv_byte_off = ulong(prm.pos) * row_bytes + ulong(r) * head_bytes;
+        for (uint b = sg; b < nblk; b += nsg) {
+            float kv = krow[b * 32u + lane];
+            float amax_k = simd_max(fabs(kv));
+            float dk = amax_k / 127.0f;
+            float idk = (amax_k > 0.0f) ? (127.0f / amax_k) : 0.0f;
+            device uchar* kb = kc + kv_byte_off + ulong(b) * 36ul;
+            if (lane == 0u) *(device float*)kb = dk;
+            ((device char*)(kb + 4u))[lane] = char(clamp(rint(kv * idk), -127.0f, 127.0f));
+
+            float vv = vrow[b * 32u + lane];
+            float amax_v = simd_max(fabs(vv));
+            float dv = amax_v / 127.0f;
+            float idv = (amax_v > 0.0f) ? (127.0f / amax_v) : 0.0f;
+            device uchar* vb = vc + kv_byte_off + ulong(b) * 36ul;
+            if (lane == 0u) *(device float*)vb = dv;
+            ((device char*)(vb + 4u))[lane] = char(clamp(rint(vv * idv), -127.0f, 127.0f));
+        }
+    }
+}
+
+kernel void std_prep_g_b_q8(
+    device float* bq [[buffer(0)]],
+    device float* bk [[buffer(1)]],
+    device const float* bv [[buffer(2)]],
+    device uchar* kc [[buffer(3)]],
+    device uchar* vc [[buffer(4)]],
+    device const float* nq [[buffer(5)]],
+    device const float* nk [[buffer(6)]],
+    device const float* fr [[buffer(7)]],
+    constant StdPrepP& prm [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 nt2 [[threads_per_threadgroup]])
+{
+    uint grp = tg.x;
+    uint p = tg.y;
+    uint tid = tid2.x, nt = nt2.x;
+    uint rope_pos = prm.pos + ((prm.pos_offs == 0u) ? p : ((prm.pos_offs >> (p * 4u)) & 0xFu));
+    uint kv_pos = prm.pos + p;
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint nsg = nt >> 5u;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint hf = prm.hd >> 1u;
+    if (grp < prm.heads) {
+        device float* row = bq + ulong(p) * ulong(prm.q_stride) + ulong(grp) * prm.hd;
+        if (prm.has_nq) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += row[i] * row[i];
+            float sgs = simd_sum(ss);
+            if (lane == 0u) red[sg] = sgs;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) row[i] = row[i] * inv * nq[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[i], b = row[i + hf];
+                row[i] = a * cs - b * sn;
+                row[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = row[2u * i], b = row[2u * i + 1u];
+                row[2u * i] = a * cs - b * sn;
+                row[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+    } else {
+        uint r = grp - prm.heads;
+        device float* krow = bk + ulong(p) * ulong(prm.k_stride) + ulong(r) * prm.hd;
+        device const float* vrow = bv + ulong(p) * ulong(prm.v_stride) + ulong(r) * prm.hd;
+        if (prm.has_nk) {
+            float ss = 0.0f;
+            for (uint i = tid; i < prm.hd; i += nt) ss += krow[i] * krow[i];
+            float sgs = simd_sum(ss);
+            if (lane == 0u) red[sg] = sgs;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < nsg; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.hd) + prm.eps); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = bc[0];
+            for (uint i = tid; i < prm.hd; i += nt) krow[i] = krow[i] * inv * nk[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (prm.rope_neox) {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[i], b = krow[i + hf];
+                krow[i] = a * cs - b * sn;
+                krow[i + hf] = a * sn + b * cs;
+            }
+        } else {
+            for (uint i = tid; i < hf; i += nt) {
+                float ang = float(rope_pos) * fr[i];
+                float sn = sin(ang), cs = cos(ang);
+                float a = krow[2u * i], b = krow[2u * i + 1u];
+                krow[2u * i] = a * cs - b * sn;
+                krow[2u * i + 1u] = a * sn + b * cs;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint nblk = prm.hd >> 5u;
+        ulong row_bytes = ulong(prm.qkv_dim >> 5u) * 36ul;
+        ulong head_bytes = ulong(nblk) * 36ul;
+        ulong kv_byte_off = ulong(kv_pos) * row_bytes + ulong(r) * head_bytes;
+        for (uint b = sg; b < nblk; b += nsg) {
+            float kv = krow[b * 32u + lane];
+            float amax_k = simd_max(fabs(kv));
+            float dk = amax_k / 127.0f;
+            float idk = (amax_k > 0.0f) ? (127.0f / amax_k) : 0.0f;
+            device uchar* kb = kc + kv_byte_off + ulong(b) * 36ul;
+            if (lane == 0u) *(device float*)kb = dk;
+            ((device char*)(kb + 4u))[lane] = char(clamp(rint(kv * idk), -127.0f, 127.0f));
+
+            float vv = vrow[b * 32u + lane];
+            float amax_v = simd_max(fabs(vv));
+            float dv = amax_v / 127.0f;
+            float idv = (amax_v > 0.0f) ? (127.0f / amax_v) : 0.0f;
+            device uchar* vb = vc + kv_byte_off + ulong(b) * 36ul;
+            if (lane == 0u) *(device float*)vb = dv;
+            ((device char*)(vb + 4u))[lane] = char(clamp(rint(vv * idv), -127.0f, 127.0f));
+        }
+    }
+}
+
+struct ResNormP { uint n; float eps; };
+
+kernel void res_norm_g(
+    device const float* bf [[buffer(0)]],
+    device float* bx [[buffer(1)]],
+    device float* bh [[buffer(2)]],
+    device const float* wn [[buffer(3)]],
+    constant ResNormP& prm [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint n4 = prm.n >> 2u;
+    if ((prm.n & 3u) == 0u && n4 <= 4096u) {
+        device const float4* bf4 = (device const float4*)bf;
+        device float4* bx4 = (device float4*)bx;
+        device float4* bh4 = (device float4*)bh;
+        device const float4* wn4 = (device const float4*)wn;
+        float4 reg[16];
+        float ss = 0.0f;
+        uint k = 0u;
+        for (uint i = tid; i < n4; i += nt, k++) {
+            float4 v = bx4[i] + bf4[i];
+            bx4[i] = v;
+            reg[k] = v;
+            ss += dot(v, v);
+        }
+        float sg = simd_sum(ss);
+        if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.n) + prm.eps); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = bc[0];
+        k = 0u;
+        for (uint i = tid; i < n4; i += nt, k++) {
+            bh4[i] = reg[k] * inv * wn4[i];
+        }
+    } else {
+        float ss = 0.0f;
+        for (uint i = tid; i < prm.n; i += nt) {
+            float v = bx[i] + bf[i];
+            bx[i] = v;
+            ss += v * v;
+        }
+        float sg = simd_sum(ss);
+        if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.n) + prm.eps); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = bc[0];
+        for (uint i = tid; i < prm.n; i += nt) bh[i] = bx[i] * inv * wn[i];
+    }
+}
+
+kernel void res_norm_g_b(
+    device const float* bf [[buffer(0)]],
+    device float* bx [[buffer(1)]],
+    device float* bh [[buffer(2)]],
+    device const float* wn [[buffer(3)]],
+    constant ResNormP& prm [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 nt2 [[threads_per_threadgroup]])
+{
+    uint tid = tid2.x, nt = nt2.x;
+    ulong off = ulong(tg.y) * ulong(prm.n);
+    device const float* bfp = bf + off;
+    device float* bxp = bx + off;
+    device float* bhp = bh + off;
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    uint n4 = prm.n >> 2u;
+    if ((prm.n & 3u) == 0u && n4 <= 4096u) {
+        device const float4* bf4 = (device const float4*)bfp;
+        device float4* bx4 = (device float4*)bxp;
+        device float4* bh4 = (device float4*)bhp;
+        device const float4* wn4 = (device const float4*)wn;
+        float4 reg[16];
+        float ss = 0.0f;
+        uint k = 0u;
+        for (uint i = tid; i < n4; i += nt, k++) {
+            float4 v = bx4[i] + bf4[i];
+            bx4[i] = v;
+            reg[k] = v;
+            ss += dot(v, v);
+        }
+        float sg = simd_sum(ss);
+        if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.n) + prm.eps); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = bc[0];
+        k = 0u;
+        for (uint i = tid; i < n4; i += nt, k++) {
+            bh4[i] = reg[k] * inv * wn4[i];
+        }
+    } else {
+        float ss = 0.0f;
+        for (uint i = tid; i < prm.n; i += nt) {
+            float v = bxp[i] + bfp[i];
+            bxp[i] = v;
+            ss += v * v;
+        }
+        float sg = simd_sum(ss);
+        if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.n) + prm.eps); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = bc[0];
+        for (uint i = tid; i < prm.n; i += nt) bhp[i] = bxp[i] * inv * wn[i];
+    }
+}
+
+struct BiasP { uint n; };
+kernel void add_bias_g(
+    device float* v [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    constant BiasP& prm [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < prm.n) v[tid] += b[tid];
+}
+
+kernel void add_bias_g_b(
+    device float* v [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    constant BiasP& prm [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x < prm.n) v[ulong(gid.y) * ulong(prm.n) + gid.x] += b[gid.x];
+}
+
+struct SiluBP {
+    uint n;
+    uint gu_stride;
+};
+
+kernel void silu_mul_g_b(
+    device const float* g [[buffer(0)]],
+    device const float* u [[buffer(1)]],
+    device float* o [[buffer(2)]],
+    constant SiluBP& prm [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.x * 4u;
+    ulong in_base = ulong(gid.y) * ulong(prm.gu_stride);
+    ulong out_base = ulong(gid.y) * ulong(prm.n);
+    if (i + 3u < prm.n) {
+        float4 x = *(device const float4*)(g + in_base + i);
+        float4 uv = *(device const float4*)(u + in_base + i);
+        *(device float4*)(o + out_base + i) = (x / (1.0f + exp(-x))) * uv;
+    } else {
+        for (uint j = i; j < prm.n && j < i + 4u; j++) {
+            float x = g[in_base + j];
+            o[out_base + j] = (x / (1.0f + exp(-x))) * u[in_base + j];
+        }
+    }
+}
+"#;
+
+const MSL_FLASH_ATTN: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct SplitKP {
+    uint hd;
+    uint qkv_dim;
+    uint group;
+    uint npos;
+    uint pos;
+    uint win;
+    float scale;
+    uint n_splits;
+};
+
+struct AttnFlashBP {
+    uint hd;
+    uint qkv_dim;
+    uint group;
+    uint start_pos;
+    uint win;
+    float scale;
+    uint q_stride;
+    uint out_stride;
+    uint k_batch;
+    uint tree_mask_lo;
+    uint tree_mask_hi;
+    uint _pad;
+};
+
+kernel void attn_splitk_p1(
+    device const float* q [[buffer(0)]],
+    device const float* kc [[buffer(1)]],
+    device const float* vc [[buffer(2)]],
+    device float2* ml_out [[buffer(3)]],
+    device float* o_out [[buffer(4)]],
+    constant SplitKP& prm [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, sp = tg.y, tid = tid2.x;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint total_len = prm.npos - win_start;
+    uint chunk = (total_len + prm.n_splits - 1u) / prm.n_splits;
+    uint p_beg = win_start + sp * chunk;
+    uint p_end = min(p_beg + chunk, prm.npos);
+    uint slot = head * prm.n_splits + sp;
+    if (p_beg >= p_end) {
+        if (tid == 0u) ml_out[slot] = float2(-1e30f, 0.0f);
+        if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = 0.0f;
+        if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = 0.0f;
+        return;
+    }
+    threadgroup float qsh[512];
+    threadgroup float scores[64];
+    threadgroup float red[2];
+    uint kvh_i = head / prm.group;
+    device const float* qs = q + ulong(head) * prm.hd;
+    if (tid < prm.hd) qsh[tid] = qs[tid];
+    if (tid + 256u < prm.hd) qsh[tid + 256u] = qs[tid + 256u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint hd4 = prm.hd >> 2u;
+    const uint kvh_off = kvh_i * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    float cur_m = -1e30f, cur_l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    for (uint base = p_beg; base < p_end; base += 64u) {
+        uint tlen = min(64u, p_end - base);
+        for (uint t = sg; t < tlen; t += 8u) {
+            device const float4* ks4 = (device const float4*)(kc + ulong(base + t) * qstride + kvh_off);
+            threadgroup const float4* qs4 = (threadgroup const float4*)qsh;
+            float s = 0.0f;
+            for (uint i = lane; i < hd4; i += 32u) s += dot(qs4[i], ks4[i]);
+            float tot = simd_sum(s);
+            if (lane == 0u) scores[t] = tot * prm.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float tv = (tid < tlen) ? scores[tid] : -1e30f;
+        float sm = simd_max(tv);
+        if (lane == 0u && sg < 2u) red[sg] = sm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_m = max(red[0], red[1]);
+        float new_m = max(cur_m, tile_m);
+        float alpha = (cur_l > 0.0f) ? exp(cur_m - new_m) : 0.0f;
+
+        float wv = (tid < tlen) ? exp(scores[tid] - new_m) : 0.0f;
+        if (tid < tlen) scores[tid] = wv;
+        float sl = simd_sum(wv);
+        if (lane == 0u && sg < 2u) red[sg] = sl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_l = red[0] + red[1];
+        cur_l = cur_l * alpha + tile_l;
+        cur_m = new_m;
+
+        if (tid < prm.hd) {
+            device const float* vp = vc + ulong(base) * qstride + kvh_off + tid;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            uint t = 0u;
+            for (; t + 3u < tlen; t += 4u) {
+                a0 += scores[t]      * vp[ulong(t) * qstride];
+                a1 += scores[t + 1u] * vp[ulong(t + 1u) * qstride];
+                a2 += scores[t + 2u] * vp[ulong(t + 2u) * qstride];
+                a3 += scores[t + 3u] * vp[ulong(t + 3u) * qstride];
+            }
+            float sumv = (a0 + a1) + (a2 + a3);
+            for (; t < tlen; t++) sumv += scores[t] * vp[ulong(t) * qstride];
+            acc0 = acc0 * alpha + sumv;
+        }
+        if (tid + 256u < prm.hd) {
+            device const float* vp = vc + ulong(base) * qstride + kvh_off + tid + 256u;
+            float sumv = 0.0f;
+            for (uint t = 0u; t < tlen; t++) sumv += scores[t] * vp[ulong(t) * qstride];
+            acc1 = acc1 * alpha + sumv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) ml_out[slot] = float2(cur_m, cur_l);
+    if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = acc0;
+    if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = acc1;
+}
+
+kernel void attn_splitk_p1_f16(
+    device const float* q [[buffer(0)]],
+    device const half* kc [[buffer(1)]],
+    device const half* vc [[buffer(2)]],
+    device float2* ml_out [[buffer(3)]],
+    device float* o_out [[buffer(4)]],
+    constant SplitKP& prm [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, sp = tg.y, tid = tid2.x;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint total_len = prm.npos - win_start;
+    uint chunk = (total_len + prm.n_splits - 1u) / prm.n_splits;
+    uint p_beg = win_start + sp * chunk;
+    uint p_end = min(p_beg + chunk, prm.npos);
+    uint slot = head * prm.n_splits + sp;
+    if (p_beg >= p_end) {
+        if (tid == 0u) ml_out[slot] = float2(-1e30f, 0.0f);
+        if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = 0.0f;
+        if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = 0.0f;
+        return;
+    }
+    threadgroup float qsh[512];
+    threadgroup float scores[64];
+    threadgroup float red[2];
+    uint kvh_i = head / prm.group;
+    device const float* qs = q + ulong(head) * prm.hd;
+    if (tid < prm.hd) qsh[tid] = qs[tid];
+    if (tid + 256u < prm.hd) qsh[tid + 256u] = qs[tid + 256u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint hd4 = prm.hd >> 2u;
+    const uint kvh_off = kvh_i * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    float cur_m = -1e30f, cur_l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    for (uint base = p_beg; base < p_end; base += 64u) {
+        uint tlen = min(64u, p_end - base);
+        for (uint t = sg; t < tlen; t += 8u) {
+            device const half4* ks4 = (device const half4*)(kc + ulong(base + t) * qstride + kvh_off);
+            threadgroup const float4* qs4 = (threadgroup const float4*)qsh;
+            float s = 0.0f;
+            for (uint i = lane; i < hd4; i += 32u) s += dot(qs4[i], float4(ks4[i]));
+            float tot = simd_sum(s);
+            if (lane == 0u) scores[t] = tot * prm.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float tv = (tid < tlen) ? scores[tid] : -1e30f;
+        float sm = simd_max(tv);
+        if (lane == 0u && sg < 2u) red[sg] = sm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_m = max(red[0], red[1]);
+        float new_m = max(cur_m, tile_m);
+        float alpha = (cur_l > 0.0f) ? exp(cur_m - new_m) : 0.0f;
+
+        float wv = (tid < tlen) ? exp(scores[tid] - new_m) : 0.0f;
+        if (tid < tlen) scores[tid] = wv;
+        float sl = simd_sum(wv);
+        if (lane == 0u && sg < 2u) red[sg] = sl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_l = red[0] + red[1];
+        cur_l = cur_l * alpha + tile_l;
+        cur_m = new_m;
+
+        if (tid < prm.hd) {
+            device const half* vp = vc + ulong(base) * qstride + kvh_off + tid;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            uint t = 0u;
+            for (; t + 3u < tlen; t += 4u) {
+                a0 += scores[t]      * float(vp[ulong(t) * qstride]);
+                a1 += scores[t + 1u] * float(vp[ulong(t + 1u) * qstride]);
+                a2 += scores[t + 2u] * float(vp[ulong(t + 2u) * qstride]);
+                a3 += scores[t + 3u] * float(vp[ulong(t + 3u) * qstride]);
+            }
+            float sumv = (a0 + a1) + (a2 + a3);
+            for (; t < tlen; t++) sumv += scores[t] * float(vp[ulong(t) * qstride]);
+            acc0 = acc0 * alpha + sumv;
+        }
+        if (tid + 256u < prm.hd) {
+            device const half* vp = vc + ulong(base) * qstride + kvh_off + tid + 256u;
+            float sumv = 0.0f;
+            for (uint t = 0u; t < tlen; t++) sumv += scores[t] * float(vp[ulong(t) * qstride]);
+            acc1 = acc1 * alpha + sumv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) ml_out[slot] = float2(cur_m, cur_l);
+    if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = acc0;
+    if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = acc1;
+}
+
+kernel void attn_splitk_p2(
+    device const float2* ml_in [[buffer(0)]],
+    device const float* o_in [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant SplitKP& prm [[buffer(3)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup float ws[16];
+    threadgroup float inv_l[1];
+    uint base_slot = head * prm.n_splits;
+    if (tid == 0u) {
+        float mg = -1e30f;
+        for (uint s = 0u; s < prm.n_splits; s++) {
+            float2 ml = ml_in[base_slot + s];
+            if (ml.y > 0.0f) mg = max(mg, ml.x);
+        }
+        float lg = 0.0f;
+        for (uint s = 0u; s < prm.n_splits; s++) {
+            float2 ml = ml_in[base_slot + s];
+            float w = (ml.y > 0.0f) ? exp(ml.x - mg) : 0.0f;
+            ws[s] = w;
+            lg += ml.y * w;
+        }
+        inv_l[0] = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float il = inv_l[0];
+    for (uint d = tid; d < prm.hd; d += 256u) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < prm.n_splits; s++) {
+            float w = ws[s];
+            if (w > 0.0f) acc += o_in[ulong(base_slot + s) * prm.hd + d] * w;
+        }
+        out[ulong(head) * prm.hd + d] = acc * il;
+    }
+}
+
+kernel void attn_flash_b(
+    device const float* q [[buffer(0)]],
+    device const float* kc [[buffer(1)]],
+    device const float* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AttnFlashBP& prm [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, bp = tg.y, tid = tid2.x;
+    ulong tmask_all = ulong(prm.tree_mask_lo) | (ulong(prm.tree_mask_hi) << 32ul);
+    bool use_tree = (tmask_all != 0ul);
+    uint bp_mask = use_tree ? uint((tmask_all >> (bp * 8u)) & 0xFFul) : 0u;
+    uint cur_pos = prm.start_pos + bp;
+    uint npos = use_tree ? (prm.start_pos + prm.k_batch) : (cur_pos + 1u);
+    uint win_start = (prm.win != 0u && cur_pos + 1u > prm.win) ? (cur_pos + 1u - prm.win) : 0u;
+
+    threadgroup float qsh[512];
+    threadgroup float scores[64];
+    threadgroup float red[2];
+    uint kvh_i = head / prm.group;
+    device const float* qs = q + ulong(bp) * prm.q_stride + ulong(head) * prm.hd;
+    if (tid < prm.hd) qsh[tid] = qs[tid];
+    if (tid + 256u < prm.hd) qsh[tid + 256u] = qs[tid + 256u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint hd4 = prm.hd >> 2u;
+    const uint kvh_off = kvh_i * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    float cur_m = -1e30f, cur_l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    for (uint base = win_start; base < npos; base += 64u) {
+        uint tlen = min(64u, npos - base);
+        for (uint t = sg; t < tlen; t += 8u) {
+            uint p = base + t;
+            bool ok = true;
+            if (use_tree && p >= prm.start_pos) {
+                uint rel = p - prm.start_pos;
+                ok = ((bp_mask >> rel) & 1u) != 0u;
+            }
+            if (!ok) {
+                if (lane == 0u) scores[t] = -1e30f;
+                continue;
+            }
+            device const float4* ks4 = (device const float4*)(kc + ulong(p) * qstride + kvh_off);
+            threadgroup const float4* qs4 = (threadgroup const float4*)qsh;
+            float s = 0.0f;
+            for (uint i = lane; i < hd4; i += 32u) s += dot(qs4[i], ks4[i]);
+            float tot = simd_sum(s);
+            if (lane == 0u) scores[t] = tot * prm.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float tv = (tid < tlen) ? scores[tid] : -1e30f;
+        float sm = simd_max(tv);
+        if (lane == 0u && sg < 2u) red[sg] = sm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_m = max(red[0], red[1]);
+        float new_m = max(cur_m, tile_m);
+        float alpha = (cur_l > 0.0f) ? exp(cur_m - new_m) : 0.0f;
+
+        float wv = (tid < tlen && scores[tid] > -1e29f) ? exp(scores[tid] - new_m) : 0.0f;
+        if (tid < tlen) scores[tid] = wv;
+        float sl = simd_sum(wv);
+        if (lane == 0u && sg < 2u) red[sg] = sl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_l = red[0] + red[1];
+        cur_l = cur_l * alpha + tile_l;
+        cur_m = new_m;
+
+        if (tid < prm.hd) {
+            device const float* vp = vc + ulong(base) * qstride + kvh_off + tid;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            uint t = 0u;
+            for (; t + 3u < tlen; t += 4u) {
+                a0 += scores[t]      * vp[ulong(t) * qstride];
+                a1 += scores[t + 1u] * vp[ulong(t + 1u) * qstride];
+                a2 += scores[t + 2u] * vp[ulong(t + 2u) * qstride];
+                a3 += scores[t + 3u] * vp[ulong(t + 3u) * qstride];
+            }
+            float sumv = (a0 + a1) + (a2 + a3);
+            for (; t < tlen; t++) sumv += scores[t] * vp[ulong(t) * qstride];
+            acc0 = acc0 * alpha + sumv;
+        }
+        if (tid + 256u < prm.hd) {
+            device const float* vp = vc + ulong(base) * qstride + kvh_off + tid + 256u;
+            float sumv = 0.0f;
+            for (uint t = 0u; t < tlen; t++) sumv += scores[t] * vp[ulong(t) * qstride];
+            acc1 = acc1 * alpha + sumv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_l = (cur_l > 0.0f) ? (1.0f / cur_l) : 0.0f;
+    device float* os = out + ulong(bp) * prm.out_stride + ulong(head) * prm.hd;
+    if (tid < prm.hd) os[tid] = acc0 * inv_l;
+    if (tid + 256u < prm.hd) os[tid + 256u] = acc1 * inv_l;
+}
+
+kernel void attn_flash_b_f16(
+    device const float* q [[buffer(0)]],
+    device const half* kc [[buffer(1)]],
+    device const half* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AttnFlashBP& prm [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, bp = tg.y, tid = tid2.x;
+    ulong tmask_all = ulong(prm.tree_mask_lo) | (ulong(prm.tree_mask_hi) << 32ul);
+    bool use_tree = (tmask_all != 0ul);
+    uint bp_mask = use_tree ? uint((tmask_all >> (bp * 8u)) & 0xFFul) : 0u;
+    uint cur_pos = prm.start_pos + bp;
+    uint npos = use_tree ? (prm.start_pos + prm.k_batch) : (cur_pos + 1u);
+    uint win_start = (prm.win != 0u && cur_pos + 1u > prm.win) ? (cur_pos + 1u - prm.win) : 0u;
+
+    threadgroup float qsh[512];
+    threadgroup float scores[64];
+    threadgroup float red[2];
+    uint kvh_i = head / prm.group;
+    device const float* qs = q + ulong(bp) * prm.q_stride + ulong(head) * prm.hd;
+    if (tid < prm.hd) qsh[tid] = qs[tid];
+    if (tid + 256u < prm.hd) qsh[tid + 256u] = qs[tid + 256u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint hd4 = prm.hd >> 2u;
+    const uint kvh_off = kvh_i * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    float cur_m = -1e30f, cur_l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    for (uint base = win_start; base < npos; base += 64u) {
+        uint tlen = min(64u, npos - base);
+        for (uint t = sg; t < tlen; t += 8u) {
+            uint p = base + t;
+            bool ok = true;
+            if (use_tree && p >= prm.start_pos) {
+                uint rel = p - prm.start_pos;
+                ok = ((bp_mask >> rel) & 1u) != 0u;
+            }
+            if (!ok) {
+                if (lane == 0u) scores[t] = -1e30f;
+                continue;
+            }
+            device const half4* ks4 = (device const half4*)(kc + ulong(p) * qstride + kvh_off);
+            threadgroup const float4* qs4 = (threadgroup const float4*)qsh;
+            float s = 0.0f;
+            for (uint i = lane; i < hd4; i += 32u) s += dot(qs4[i], float4(ks4[i]));
+            float tot = simd_sum(s);
+            if (lane == 0u) scores[t] = tot * prm.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float tv = (tid < tlen) ? scores[tid] : -1e30f;
+        float sm = simd_max(tv);
+        if (lane == 0u && sg < 2u) red[sg] = sm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_m = max(red[0], red[1]);
+        float new_m = max(cur_m, tile_m);
+        float alpha = (cur_l > 0.0f) ? exp(cur_m - new_m) : 0.0f;
+
+        float wv = (tid < tlen && scores[tid] > -1e29f) ? exp(scores[tid] - new_m) : 0.0f;
+        if (tid < tlen) scores[tid] = wv;
+        float sl = simd_sum(wv);
+        if (lane == 0u && sg < 2u) red[sg] = sl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_l = red[0] + red[1];
+        cur_l = cur_l * alpha + tile_l;
+        cur_m = new_m;
+
+        if (tid < prm.hd) {
+            device const half* vp = vc + ulong(base) * qstride + kvh_off + tid;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            uint t = 0u;
+            for (; t + 3u < tlen; t += 4u) {
+                a0 += scores[t]      * float(vp[ulong(t) * qstride]);
+                a1 += scores[t + 1u] * float(vp[ulong(t + 1u) * qstride]);
+                a2 += scores[t + 2u] * float(vp[ulong(t + 2u) * qstride]);
+                a3 += scores[t + 3u] * float(vp[ulong(t + 3u) * qstride]);
+            }
+            float sumv = (a0 + a1) + (a2 + a3);
+            for (; t < tlen; t++) sumv += scores[t] * float(vp[ulong(t) * qstride]);
+            acc0 = acc0 * alpha + sumv;
+        }
+        if (tid + 256u < prm.hd) {
+            device const half* vp = vc + ulong(base) * qstride + kvh_off + tid + 256u;
+            float sumv = 0.0f;
+            for (uint t = 0u; t < tlen; t++) sumv += scores[t] * float(vp[ulong(t) * qstride]);
+            acc1 = acc1 * alpha + sumv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_l = (cur_l > 0.0f) ? (1.0f / cur_l) : 0.0f;
+    device float* os = out + ulong(bp) * prm.out_stride + ulong(head) * prm.hd;
+    if (tid < prm.hd) os[tid] = acc0 * inv_l;
+    if (tid + 256u < prm.hd) os[tid + 256u] = acc1 * inv_l;
+}
+
+kernel void attn_splitk_p1_q8(
+    device const float* q [[buffer(0)]],
+    device const uchar* kc [[buffer(1)]],
+    device const uchar* vc [[buffer(2)]],
+    device float2* ml_out [[buffer(3)]],
+    device float* o_out [[buffer(4)]],
+    constant SplitKP& prm [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, sp = tg.y, tid = tid2.x;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint total_len = prm.npos - win_start;
+    uint chunk = (total_len + prm.n_splits - 1u) / prm.n_splits;
+    uint p_beg = win_start + sp * chunk;
+    uint p_end = min(p_beg + chunk, prm.npos);
+    uint slot = head * prm.n_splits + sp;
+    if (p_beg >= p_end) {
+        if (tid == 0u) ml_out[slot] = float2(-1e30f, 0.0f);
+        if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = 0.0f;
+        if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = 0.0f;
+        return;
+    }
+    threadgroup float qsh[512];
+    threadgroup float scores[64];
+    threadgroup float red[2];
+    uint kvh_i = head / prm.group;
+    device const float* qs = q + ulong(head) * prm.hd;
+    if (tid < prm.hd) qsh[tid] = qs[tid];
+    if (tid + 256u < prm.hd) qsh[tid + 256u] = qs[tid + 256u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint nblk = prm.hd >> 5u;
+    const ulong row_bytes = ulong(prm.qkv_dim >> 5u) * 36ul;
+    const ulong head_off = ulong(kvh_i) * ulong(nblk) * 36ul;
+    float cur_m = -1e30f, cur_l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    for (uint base = p_beg; base < p_end; base += 64u) {
+        uint tlen = min(64u, p_end - base);
+        for (uint t = sg; t < tlen; t += 8u) {
+            device const uchar* khead = kc + ulong(base + t) * row_bytes + head_off;
+            float s = 0.0f;
+            for (uint b = 0u; b < nblk; b++) {
+                device const uchar* kb = khead + ulong(b) * 36ul;
+                float d = *(device const float*)kb;
+                char qv = ((device const char*)(kb + 4u))[lane];
+                s += (d * float(qv)) * qsh[b * 32u + lane];
+            }
+            float tot = simd_sum(s);
+            if (lane == 0u) scores[t] = tot * prm.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float tv = (tid < tlen) ? scores[tid] : -1e30f;
+        float sm = simd_max(tv);
+        if (lane == 0u && sg < 2u) red[sg] = sm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_m = max(red[0], red[1]);
+        float new_m = max(cur_m, tile_m);
+        float alpha = (cur_l > 0.0f) ? exp(cur_m - new_m) : 0.0f;
+
+        float wv = (tid < tlen) ? exp(scores[tid] - new_m) : 0.0f;
+        if (tid < tlen) scores[tid] = wv;
+        float sl = simd_sum(wv);
+        if (lane == 0u && sg < 2u) red[sg] = sl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_l = red[0] + red[1];
+        cur_l = cur_l * alpha + tile_l;
+        cur_m = new_m;
+
+        if (tid < prm.hd) {
+            uint blk_i = tid >> 5u, in_b = tid & 31u;
+            device const uchar* vp = vc + ulong(base) * row_bytes + head_off + ulong(blk_i) * 36ul;
+            float sumv = 0.0f;
+            for (uint t = 0u; t < tlen; t++) {
+                device const uchar* vb = vp + ulong(t) * row_bytes;
+                float dv = *(device const float*)vb;
+                sumv += scores[t] * (dv * float(((device const char*)(vb + 4u))[in_b]));
+            }
+            acc0 = acc0 * alpha + sumv;
+        }
+        if (tid + 256u < prm.hd) {
+            uint d2 = tid + 256u;
+            uint blk_i = d2 >> 5u, in_b = d2 & 31u;
+            device const uchar* vp = vc + ulong(base) * row_bytes + head_off + ulong(blk_i) * 36ul;
+            float sumv = 0.0f;
+            for (uint t = 0u; t < tlen; t++) {
+                device const uchar* vb = vp + ulong(t) * row_bytes;
+                float dv = *(device const float*)vb;
+                sumv += scores[t] * (dv * float(((device const char*)(vb + 4u))[in_b]));
+            }
+            acc1 = acc1 * alpha + sumv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) ml_out[slot] = float2(cur_m, cur_l);
+    if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = acc0;
+    if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = acc1;
+}
+
+kernel void attn_flash_b_q8(
+    device const float* q [[buffer(0)]],
+    device const uchar* kc [[buffer(1)]],
+    device const uchar* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AttnFlashBP& prm [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, bp = tg.y, tid = tid2.x;
+    ulong tmask_all = ulong(prm.tree_mask_lo) | (ulong(prm.tree_mask_hi) << 32ul);
+    bool use_tree = (tmask_all != 0ul);
+    uint bp_mask = use_tree ? uint((tmask_all >> (bp * 8u)) & 0xFFul) : 0u;
+    uint cur_pos = prm.start_pos + bp;
+    uint npos = use_tree ? (prm.start_pos + prm.k_batch) : (cur_pos + 1u);
+    uint win_start = (prm.win != 0u && cur_pos + 1u > prm.win) ? (cur_pos + 1u - prm.win) : 0u;
+
+    threadgroup float qsh[512];
+    threadgroup float scores[64];
+    threadgroup float red[2];
+    uint kvh_i = head / prm.group;
+    device const float* qs = q + ulong(bp) * prm.q_stride + ulong(head) * prm.hd;
+    if (tid < prm.hd) qsh[tid] = qs[tid];
+    if (tid + 256u < prm.hd) qsh[tid + 256u] = qs[tid + 256u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint nblk = prm.hd >> 5u;
+    const ulong row_bytes = ulong(prm.qkv_dim >> 5u) * 36ul;
+    const ulong head_off = ulong(kvh_i) * ulong(nblk) * 36ul;
+    float cur_m = -1e30f, cur_l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    for (uint base = win_start; base < npos; base += 64u) {
+        uint tlen = min(64u, npos - base);
+        for (uint t = sg; t < tlen; t += 8u) {
+            uint p = base + t;
+            bool ok = true;
+            if (use_tree && p >= prm.start_pos) {
+                uint rel = p - prm.start_pos;
+                ok = ((bp_mask >> rel) & 1u) != 0u;
+            }
+            if (!ok) {
+                if (lane == 0u) scores[t] = -1e30f;
+                continue;
+            }
+            device const uchar* khead = kc + ulong(p) * row_bytes + head_off;
+            float s = 0.0f;
+            for (uint b = 0u; b < nblk; b++) {
+                device const uchar* kb = khead + ulong(b) * 36ul;
+                float d = *(device const float*)kb;
+                char qv = ((device const char*)(kb + 4u))[lane];
+                s += (d * float(qv)) * qsh[b * 32u + lane];
+            }
+            float tot = simd_sum(s);
+            if (lane == 0u) scores[t] = tot * prm.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float tv = (tid < tlen) ? scores[tid] : -1e30f;
+        float sm = simd_max(tv);
+        if (lane == 0u && sg < 2u) red[sg] = sm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_m = max(red[0], red[1]);
+        float new_m = max(cur_m, tile_m);
+        float alpha = (cur_l > 0.0f) ? exp(cur_m - new_m) : 0.0f;
+
+        float wv = (tid < tlen && scores[tid] > -1e29f) ? exp(scores[tid] - new_m) : 0.0f;
+        if (tid < tlen) scores[tid] = wv;
+        float sl = simd_sum(wv);
+        if (lane == 0u && sg < 2u) red[sg] = sl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tile_l = red[0] + red[1];
+        cur_l = cur_l * alpha + tile_l;
+        cur_m = new_m;
+
+        if (tid < prm.hd) {
+            uint blk_i = tid >> 5u, in_b = tid & 31u;
+            device const uchar* vp = vc + ulong(base) * row_bytes + head_off + ulong(blk_i) * 36ul;
+            float sumv = 0.0f;
+            for (uint t = 0u; t < tlen; t++) {
+                device const uchar* vb = vp + ulong(t) * row_bytes;
+                float dv = *(device const float*)vb;
+                sumv += scores[t] * (dv * float(((device const char*)(vb + 4u))[in_b]));
+            }
+            acc0 = acc0 * alpha + sumv;
+        }
+        if (tid + 256u < prm.hd) {
+            uint d2 = tid + 256u;
+            uint blk_i = d2 >> 5u, in_b = d2 & 31u;
+            device const uchar* vp = vc + ulong(base) * row_bytes + head_off + ulong(blk_i) * 36ul;
+            float sumv = 0.0f;
+            for (uint t = 0u; t < tlen; t++) {
+                device const uchar* vb = vp + ulong(t) * row_bytes;
+                float dv = *(device const float*)vb;
+                sumv += scores[t] * (dv * float(((device const char*)(vb + 4u))[in_b]));
+            }
+            acc1 = acc1 * alpha + sumv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_l = (cur_l > 0.0f) ? (1.0f / cur_l) : 0.0f;
+    device float* os = out + ulong(bp) * prm.out_stride + ulong(head) * prm.hd;
+    if (tid < prm.hd) os[tid] = acc0 * inv_l;
+    if (tid + 256u < prm.hd) os[tid + 256u] = acc1 * inv_l;
+}
+
+// Q-tiled FlashAttention-2 (BQ=8 queries/TG, BK=32 KV tile in 16KB SRAM, pure FP32 math):
+// Cuts DRAM KV bandwidth by 8x and replaces strided scalar V loads with 100% coalesced
+// 32-lane loads into bank-conflict-free threadgroup SRAM. Supports hd == 64 or 128.
+#define DEFINE_ATTN_QT(NAME, KV_TYPE, LOAD_K, LOAD_V) \
+kernel void NAME( \
+    device const float* q [[buffer(0)]], \
+    device const KV_TYPE* kc [[buffer(1)]], \
+    device const KV_TYPE* vc [[buffer(2)]], \
+    device float* out [[buffer(3)]], \
+    constant AttnFlashBP& prm [[buffer(4)]], \
+    uint2 tg [[threadgroup_position_in_grid]], \
+    uint sg [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    const uint head = tg.x; \
+    const uint bp_base = tg.y * 8u; \
+    const uint bp = bp_base + sg; \
+    const bool active = (bp < prm.k_batch); \
+    const uint cur_pos = prm.start_pos + min(bp, prm.k_batch - 1u); \
+    const uint max_pos_tg = prm.start_pos + min(bp_base + 7u, prm.k_batch - 1u); \
+    const uint min_pos_tg = prm.start_pos + bp_base; \
+    const uint win_start_tg = (prm.win != 0u && min_pos_tg + 1u > prm.win) ? (min_pos_tg + 1u - prm.win) : 0u; \
+    const uint win_start_me = (prm.win != 0u && cur_pos + 1u > prm.win) ? (cur_pos + 1u - prm.win) : 0u; \
+    const uint npos_tg = max_pos_tg + 1u; \
+    const uint kvh_i = head / prm.group; \
+    const uint nblk = prm.hd >> 5u; \
+    float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f}; \
+    float ov[4] = {0.0f, 0.0f, 0.0f, 0.0f}; \
+    if (active) { \
+        device const float* qs = q + ulong(bp) * prm.q_stride + ulong(head) * prm.hd; \
+        for (uint b = 0u; b < nblk; b++) qv[b] = qs[b * 32u + lane]; \
+    } \
+    threadgroup float kv_sh[32 * 128]; \
+    threadgroup float scores[8][32]; \
+    float cur_m = -1e30f, cur_l = 0.0f; \
+    for (uint base = win_start_tg; base < npos_tg; base += 32u) { \
+        uint tlen = min(32u, npos_tg - base); \
+        LOAD_K; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        float alpha = 0.0f; \
+        if (active) { \
+            float my_s = -1e30f; \
+            for (uint t = 0u; t < tlen; t++) { \
+                uint p = base + t; \
+                float sc = -1e30f; \
+                if (p >= win_start_me && p <= cur_pos) { \
+                    float s = qv[0] * kv_sh[t * 128u + lane] \
+                            + qv[1] * kv_sh[t * 128u + 32u + lane]; \
+                    if (nblk == 4u) { \
+                        s += qv[2] * kv_sh[t * 128u + 64u + lane] \
+                           + qv[3] * kv_sh[t * 128u + 96u + lane]; \
+                    } \
+                    sc = simd_sum(s) * prm.scale; \
+                } \
+                if (lane == t) my_s = sc; \
+            } \
+            float tile_m = simd_max(my_s); \
+            float new_m = max(cur_m, tile_m); \
+            alpha = (cur_l > 0.0f) ? exp(cur_m - new_m) : 0.0f; \
+            float my_w = (lane < tlen && my_s > -1e29f) ? exp(my_s - new_m) : 0.0f; \
+            scores[sg][lane] = my_w; \
+            float tile_l = simd_sum(my_w); \
+            cur_l = cur_l * alpha + tile_l; \
+            cur_m = new_m; \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        LOAD_V; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        if (active) { \
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+            for (uint t = 0u; t < tlen; t++) { \
+                float w = scores[sg][t]; \
+                uint off = t * 128u + lane; \
+                a0 += w * kv_sh[off]; \
+                a1 += w * kv_sh[off + 32u]; \
+                if (nblk == 4u) { \
+                    a2 += w * kv_sh[off + 64u]; \
+                    a3 += w * kv_sh[off + 96u]; \
+                } \
+            } \
+            ov[0] = ov[0] * alpha + a0; \
+            ov[1] = ov[1] * alpha + a1; \
+            if (nblk == 4u) { \
+                ov[2] = ov[2] * alpha + a2; \
+                ov[3] = ov[3] * alpha + a3; \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    if (active) { \
+        float inv_l = (cur_l > 0.0f) ? (1.0f / cur_l) : 0.0f; \
+        device float* os = out + ulong(bp) * prm.out_stride + ulong(head) * prm.hd; \
+        for (uint b = 0u; b < nblk; b++) os[b * 32u + lane] = ov[b] * inv_l; \
+    } \
+}
+
+DEFINE_ATTN_QT(
+    attn_flash_qt_f32, float,
+    {
+        for (uint t = sg; t < tlen; t += 8u) {
+            device const float* kp = kc + ulong(base + t) * prm.qkv_dim + ulong(kvh_i) * prm.hd;
+            for (uint b = 0u; b < nblk; b++) kv_sh[t * 128u + b * 32u + lane] = kp[b * 32u + lane];
+        }
+    },
+    {
+        for (uint t = sg; t < tlen; t += 8u) {
+            device const float* vp = vc + ulong(base + t) * prm.qkv_dim + ulong(kvh_i) * prm.hd;
+            for (uint b = 0u; b < nblk; b++) kv_sh[t * 128u + b * 32u + lane] = vp[b * 32u + lane];
+        }
+    }
+)
+
+DEFINE_ATTN_QT(
+    attn_flash_qt_f16, half,
+    {
+        for (uint t = sg; t < tlen; t += 8u) {
+            device const half* kp = kc + ulong(base + t) * prm.qkv_dim + ulong(kvh_i) * prm.hd;
+            for (uint b = 0u; b < nblk; b++) kv_sh[t * 128u + b * 32u + lane] = float(kp[b * 32u + lane]);
+        }
+    },
+    {
+        for (uint t = sg; t < tlen; t += 8u) {
+            device const half* vp = vc + ulong(base + t) * prm.qkv_dim + ulong(kvh_i) * prm.hd;
+            for (uint b = 0u; b < nblk; b++) kv_sh[t * 128u + b * 32u + lane] = float(vp[b * 32u + lane]);
+        }
+    }
+)
+
+DEFINE_ATTN_QT(
+    attn_flash_qt_q8, uchar,
+    {
+        const ulong row_bytes = ulong(prm.qkv_dim >> 5u) * 36ul;
+        const ulong head_off = ulong(kvh_i) * ulong(nblk) * 36ul;
+        for (uint t = sg; t < tlen; t += 8u) {
+            device const uchar* kp = kc + ulong(base + t) * row_bytes + head_off;
+            for (uint b = 0u; b < nblk; b++) {
+                device const uchar* kb = kp + ulong(b) * 36ul;
+                float d = *(device const float*)kb;
+                char qx = ((device const char*)(kb + 4u))[lane];
+                kv_sh[t * 128u + b * 32u + lane] = d * float(qx);
+            }
+        }
+    },
+    {
+        const ulong row_bytes = ulong(prm.qkv_dim >> 5u) * 36ul;
+        const ulong head_off = ulong(kvh_i) * ulong(nblk) * 36ul;
+        for (uint t = sg; t < tlen; t += 8u) {
+            device const uchar* vp = vc + ulong(base + t) * row_bytes + head_off;
+            for (uint b = 0u; b < nblk; b++) {
+                device const uchar* vb = vp + ulong(b) * 36ul;
+                float d = *(device const float*)vb;
+                char qx = ((device const char*)(vb + 4u))[lane];
+                kv_sh[t * 128u + b * 32u + lane] = d * float(qx);
+            }
+        }
+    }
+)
+
+// Hardware simdgroup_half8x8 -> simdgroup_float8x8 FlashAttention-2 (BQ=32, BK=32, NSG=4):
+// - 14 KB (hd=128) / 10 KB (hd=64) threadgroup SRAM via skv/s_s aliasing -> 2-3 TGs/core!
+// - Reverse tg.y dispatch schedules longest causal rows first to eliminate tail load imbalance.
+// - 4-wide (8x32) rescaling and 128B coalesced output writes with Apple7-safe simdgroup barriers.
+// - Full sliding-window (prm.win) and F32 / F16 / Q8_0 (36B block) KV cache support.
+#define FA2_MMA_RESCALE_4(O0, O1, O2, O3) \
+    simdgroup_store(O0, so_sg + 0u,  32u); \
+    simdgroup_store(O1, so_sg + 8u,  32u); \
+    simdgroup_store(O2, so_sg + 16u, 32u); \
+    simdgroup_store(O3, so_sg + 24u, 32u); \
+    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup); \
+    for (uint r = 0u; r < 8u; r++) { so_sg[r * 32u + lane] *= alpha[r]; } \
+    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup); \
+    simdgroup_load(O0, so_sg + 0u,  32u); \
+    simdgroup_load(O1, so_sg + 8u,  32u); \
+    simdgroup_load(O2, so_sg + 16u, 32u); \
+    simdgroup_load(O3, so_sg + 24u, 32u);
+
+#define FA2_MMA_FINALIZE_4(O0, O1, O2, O3, HD_U, DOFF) \
+    simdgroup_store(O0, so_sg + 0u,  32u); \
+    simdgroup_store(O1, so_sg + 8u,  32u); \
+    simdgroup_store(O2, so_sg + 16u, 32u); \
+    simdgroup_store(O3, so_sg + 24u, 32u); \
+    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup); \
+    for (uint r = 0u; r < 8u; r++) { \
+        uint qp = q_sg_base + r; \
+        if (qp < k_batch) out[ulong(qp) * prm.out_stride + ulong(head) * HD_U + (DOFF) + lane] = so_sg[r * 32u + lane] * row_l[r]; \
+    } \
+    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+#define FA2_MMA_QK_CHUNK(HD_U, DBASE) \
+    if (sg_active && tile_active) { \
+        for (uint d = 0u; d < 64u; d += 8u) { \
+            simdgroup_half8x8 mq, mk; \
+            simdgroup_load(mq, sq + (sg * 8u) * HD_U + (DBASE) + d, HD_U); \
+            simdgroup_load(mk, skv + 0u  * 64u + d, 64u, ulong2(0), true); simdgroup_multiply_accumulate(s0, mq, mk, s0); \
+            simdgroup_load(mk, skv + 8u  * 64u + d, 64u, ulong2(0), true); simdgroup_multiply_accumulate(s1, mq, mk, s1); \
+            simdgroup_load(mk, skv + 16u * 64u + d, 64u, ulong2(0), true); simdgroup_multiply_accumulate(s2, mq, mk, s2); \
+            simdgroup_load(mk, skv + 24u * 64u + d, 64u, ulong2(0), true); simdgroup_multiply_accumulate(s3, mq, mk, s3); \
+        } \
+    }
+
+#define FA2_MMA_PV_CHUNK(O0, O1, O2, O3, O4, O5, O6, O7) \
+    if (sg_active && tile_active) { \
+        for (uint k8 = 0u; k8 < 32u; k8 += 8u) { \
+            simdgroup_half8x8 mp, mv; \
+            simdgroup_load(mp, sp_sg + k8, 32u); \
+            simdgroup_load(mv, skv + k8 * 64u + 0u,  64u); simdgroup_multiply_accumulate(O0, mp, mv, O0); \
+            simdgroup_load(mv, skv + k8 * 64u + 8u,  64u); simdgroup_multiply_accumulate(O1, mp, mv, O1); \
+            simdgroup_load(mv, skv + k8 * 64u + 16u, 64u); simdgroup_multiply_accumulate(O2, mp, mv, O2); \
+            simdgroup_load(mv, skv + k8 * 64u + 24u, 64u); simdgroup_multiply_accumulate(O3, mp, mv, O3); \
+            simdgroup_load(mv, skv + k8 * 64u + 32u, 64u); simdgroup_multiply_accumulate(O4, mp, mv, O4); \
+            simdgroup_load(mv, skv + k8 * 64u + 40u, 64u); simdgroup_multiply_accumulate(O5, mp, mv, O5); \
+            simdgroup_load(mv, skv + k8 * 64u + 48u, 64u); simdgroup_multiply_accumulate(O6, mp, mv, O6); \
+            simdgroup_load(mv, skv + k8 * 64u + 56u, 64u); simdgroup_multiply_accumulate(O7, mp, mv, O7); \
+        } \
+    }
+
+#define DEFINE_ATTN_FA2_MMA_128(NAME, KV_TYPE, LOAD_K_CH, LOAD_V_CH) \
+kernel void NAME( \
+    device const float* q [[buffer(0)]], \
+    device const KV_TYPE* kc [[buffer(1)]], \
+    device const KV_TYPE* vc [[buffer(2)]], \
+    device float* out [[buffer(3)]], \
+    constant AttnFlashBP& prm [[buffer(4)]], \
+    uint2 tg [[threadgroup_position_in_grid]], \
+    uint2 ntg [[threadgroups_per_grid]], \
+    uint sg [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]], \
+    uint2 tid2 [[thread_position_in_threadgroup]]) \
+{ \
+    const uint tid = tid2.x; \
+    const uint head = tg.x; \
+    const uint q_blk = (ntg.y - 1u) - tg.y; \
+    const uint q_base = q_blk * 32u; \
+    const uint k_batch = prm.k_batch; \
+    if (q_base >= k_batch) return; \
+    const uint kvh_i = head / prm.group; \
+    const uint q_sg_base = q_base + sg * 8u; \
+    const bool sg_active = q_sg_base < k_batch; \
+    const uint min_pos_tg = prm.start_pos + q_base; \
+    const uint max_pos_tg = prm.start_pos + min(q_base + 31u, k_batch - 1u); \
+    const uint win_start_tg = (prm.win != 0u && min_pos_tg + 1u > prm.win) ? (min_pos_tg + 1u - prm.win) : 0u; \
+    const uint k_lim = max_pos_tg + 1u; \
+    threadgroup half sq[32 * 128]; \
+    threadgroup float4 shared4k[256]; \
+    threadgroup half s_p[4 * 256]; \
+    threadgroup half* skv = (threadgroup half*)shared4k; \
+    threadgroup float* ss_sg = ((threadgroup float*)shared4k) + sg * 256u; \
+    threadgroup float* so_sg = ss_sg; \
+    threadgroup half* sp_sg = s_p + sg * 256u; \
+    for (uint it = 0u; it < 8u; it++) { \
+        uint idx = tid + it * 128u; \
+        uint qr = idx >> 5u, d4 = (idx & 31u) << 2u; \
+        uint qp = q_base + qr; \
+        *(threadgroup half4*)(sq + qr * 128u + d4) = (qp < k_batch) \
+            ? half4(*(device const float4*)(q + ulong(qp) * prm.q_stride + ulong(head) * 128ul + d4)) \
+            : half4(0.0h); \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    float row_m[8], row_l[8]; \
+    for (uint r = 0u; r < 8u; r++) { row_m[r] = -1e30f; row_l[r] = 0.0f; } \
+    simdgroup_float8x8 o0(0.0f), o1(0.0f), o2(0.0f), o3(0.0f); \
+    simdgroup_float8x8 o4(0.0f), o5(0.0f), o6(0.0f), o7(0.0f); \
+    simdgroup_float8x8 o8(0.0f), o9(0.0f), o10(0.0f), o11(0.0f); \
+    simdgroup_float8x8 o12(0.0f), o13(0.0f), o14(0.0f), o15(0.0f); \
+    for (uint k_tile = win_start_tg; k_tile < k_lim; k_tile += 32u) { \
+        bool tile_active = k_tile <= (prm.start_pos + q_sg_base + 7u); \
+        simdgroup_float8x8 s0(0.0f), s1(0.0f), s2(0.0f), s3(0.0f); \
+        { const uint d_base = 0u; LOAD_K_CH; } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        FA2_MMA_QK_CHUNK(128u, 0u); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        { const uint d_base = 64u; LOAD_K_CH; } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        FA2_MMA_QK_CHUNK(128u, 64u); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        if (sg_active && tile_active) { \
+            simdgroup_store(s0, ss_sg + 0u,  32u); \
+            simdgroup_store(s1, ss_sg + 8u,  32u); \
+            simdgroup_store(s2, ss_sg + 16u, 32u); \
+            simdgroup_store(s3, ss_sg + 24u, 32u); \
+            simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup); \
+            bool full_unmasked = (prm.win == 0u) && ((k_tile + 31u) <= (prm.start_pos + q_sg_base)); \
+            float alpha[8]; \
+            bool need_rescale = false; \
+            for (uint r = 0u; r < 8u; r++) { \
+                uint q_abs = prm.start_pos + q_sg_base + r; \
+                uint ws_r = (prm.win != 0u && q_abs + 1u > prm.win) ? (q_abs + 1u - prm.win) : 0u; \
+                uint kp = k_tile + lane; \
+                bool valid = full_unmasked || (kp >= ws_r && kp <= q_abs); \
+                float s = valid ? (ss_sg[r * 32u + lane] * prm.scale) : -1e30f; \
+                float m_tile = simd_max(s); \
+                float m_old = row_m[r]; \
+                if (m_tile > -1e29f) { \
+                    float m_new = max(m_old, m_tile); \
+                    float a = (m_new > m_old) ? exp(m_old - m_new) : 1.0f; \
+                    if (m_new > m_old && m_old > -1e29f) need_rescale = true; \
+                    alpha[r] = a; \
+                    float p = valid ? exp(s - m_new) : 0.0f; \
+                    float l_tile = simd_sum(p); \
+                    row_m[r] = m_new; \
+                    row_l[r] = row_l[r] * a + l_tile; \
+                    sp_sg[r * 32u + lane] = half(p); \
+                } else { \
+                    alpha[r] = 1.0f; \
+                    sp_sg[r * 32u + lane] = 0.0h; \
+                } \
+            } \
+            simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup); \
+            if (need_rescale) { \
+                FA2_MMA_RESCALE_4(o0, o1, o2, o3); \
+                FA2_MMA_RESCALE_4(o4, o5, o6, o7); \
+                FA2_MMA_RESCALE_4(o8, o9, o10, o11); \
+                FA2_MMA_RESCALE_4(o12, o13, o14, o15); \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        { const uint d_base = 0u; LOAD_V_CH; } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        FA2_MMA_PV_CHUNK(o0, o1, o2, o3, o4, o5, o6, o7); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        { const uint d_base = 64u; LOAD_V_CH; } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        FA2_MMA_PV_CHUNK(o8, o9, o10, o11, o12, o13, o14, o15); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    if (sg_active) { \
+        for (uint r = 0u; r < 8u; r++) { row_l[r] = (row_l[r] > 0.0f) ? (1.0f / row_l[r]) : 0.0f; } \
+        FA2_MMA_FINALIZE_4(o0, o1, o2, o3, 128ul, 0u); \
+        FA2_MMA_FINALIZE_4(o4, o5, o6, o7, 128ul, 32u); \
+        FA2_MMA_FINALIZE_4(o8, o9, o10, o11, 128ul, 64u); \
+        FA2_MMA_FINALIZE_4(o12, o13, o14, o15, 128ul, 96u); \
+    } \
+}
+
+#define DEFINE_ATTN_FA2_MMA_64(NAME, KV_TYPE, LOAD_K_CH, LOAD_V_CH) \
+kernel void NAME( \
+    device const float* q [[buffer(0)]], \
+    device const KV_TYPE* kc [[buffer(1)]], \
+    device const KV_TYPE* vc [[buffer(2)]], \
+    device float* out [[buffer(3)]], \
+    constant AttnFlashBP& prm [[buffer(4)]], \
+    uint2 tg [[threadgroup_position_in_grid]], \
+    uint2 ntg [[threadgroups_per_grid]], \
+    uint sg [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]], \
+    uint2 tid2 [[thread_position_in_threadgroup]]) \
+{ \
+    const uint tid = tid2.x; \
+    const uint head = tg.x; \
+    const uint q_blk = (ntg.y - 1u) - tg.y; \
+    const uint q_base = q_blk * 32u; \
+    const uint k_batch = prm.k_batch; \
+    if (q_base >= k_batch) return; \
+    const uint kvh_i = head / prm.group; \
+    const uint q_sg_base = q_base + sg * 8u; \
+    const bool sg_active = q_sg_base < k_batch; \
+    const uint min_pos_tg = prm.start_pos + q_base; \
+    const uint max_pos_tg = prm.start_pos + min(q_base + 31u, k_batch - 1u); \
+    const uint win_start_tg = (prm.win != 0u && min_pos_tg + 1u > prm.win) ? (min_pos_tg + 1u - prm.win) : 0u; \
+    const uint k_lim = max_pos_tg + 1u; \
+    threadgroup half sq[32 * 64]; \
+    threadgroup float4 shared4k[256]; \
+    threadgroup half s_p[4 * 256]; \
+    threadgroup half* skv = (threadgroup half*)shared4k; \
+    threadgroup float* ss_sg = ((threadgroup float*)shared4k) + sg * 256u; \
+    threadgroup float* so_sg = ss_sg; \
+    threadgroup half* sp_sg = s_p + sg * 256u; \
+    for (uint it = 0u; it < 4u; it++) { \
+        uint idx = tid + it * 128u; \
+        uint qr = idx >> 4u, d4 = (idx & 15u) << 2u; \
+        uint qp = q_base + qr; \
+        *(threadgroup half4*)(sq + qr * 64u + d4) = (qp < k_batch) \
+            ? half4(*(device const float4*)(q + ulong(qp) * prm.q_stride + ulong(head) * 64ul + d4)) \
+            : half4(0.0h); \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    float row_m[8], row_l[8]; \
+    for (uint r = 0u; r < 8u; r++) { row_m[r] = -1e30f; row_l[r] = 0.0f; } \
+    simdgroup_float8x8 o0(0.0f), o1(0.0f), o2(0.0f), o3(0.0f); \
+    simdgroup_float8x8 o4(0.0f), o5(0.0f), o6(0.0f), o7(0.0f); \
+    for (uint k_tile = win_start_tg; k_tile < k_lim; k_tile += 32u) { \
+        bool tile_active = k_tile <= (prm.start_pos + q_sg_base + 7u); \
+        simdgroup_float8x8 s0(0.0f), s1(0.0f), s2(0.0f), s3(0.0f); \
+        { const uint d_base = 0u; LOAD_K_CH; } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        FA2_MMA_QK_CHUNK(64u, 0u); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        if (sg_active && tile_active) { \
+            simdgroup_store(s0, ss_sg + 0u,  32u); \
+            simdgroup_store(s1, ss_sg + 8u,  32u); \
+            simdgroup_store(s2, ss_sg + 16u, 32u); \
+            simdgroup_store(s3, ss_sg + 24u, 32u); \
+            simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup); \
+            bool full_unmasked = (prm.win == 0u) && ((k_tile + 31u) <= (prm.start_pos + q_sg_base)); \
+            float alpha[8]; \
+            bool need_rescale = false; \
+            for (uint r = 0u; r < 8u; r++) { \
+                uint q_abs = prm.start_pos + q_sg_base + r; \
+                uint ws_r = (prm.win != 0u && q_abs + 1u > prm.win) ? (q_abs + 1u - prm.win) : 0u; \
+                uint kp = k_tile + lane; \
+                bool valid = full_unmasked || (kp >= ws_r && kp <= q_abs); \
+                float s = valid ? (ss_sg[r * 32u + lane] * prm.scale) : -1e30f; \
+                float m_tile = simd_max(s); \
+                float m_old = row_m[r]; \
+                if (m_tile > -1e29f) { \
+                    float m_new = max(m_old, m_tile); \
+                    float a = (m_new > m_old) ? exp(m_old - m_new) : 1.0f; \
+                    if (m_new > m_old && m_old > -1e29f) need_rescale = true; \
+                    alpha[r] = a; \
+                    float p = valid ? exp(s - m_new) : 0.0f; \
+                    float l_tile = simd_sum(p); \
+                    row_m[r] = m_new; \
+                    row_l[r] = row_l[r] * a + l_tile; \
+                    sp_sg[r * 32u + lane] = half(p); \
+                } else { \
+                    alpha[r] = 1.0f; \
+                    sp_sg[r * 32u + lane] = 0.0h; \
+                } \
+            } \
+            simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup); \
+            if (need_rescale) { \
+                FA2_MMA_RESCALE_4(o0, o1, o2, o3); \
+                FA2_MMA_RESCALE_4(o4, o5, o6, o7); \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        { const uint d_base = 0u; LOAD_V_CH; } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        FA2_MMA_PV_CHUNK(o0, o1, o2, o3, o4, o5, o6, o7); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    if (sg_active) { \
+        for (uint r = 0u; r < 8u; r++) { row_l[r] = (row_l[r] > 0.0f) ? (1.0f / row_l[r]) : 0.0f; } \
+        FA2_MMA_FINALIZE_4(o0, o1, o2, o3, 64ul, 0u); \
+        FA2_MMA_FINALIZE_4(o4, o5, o6, o7, 64ul, 32u); \
+    } \
+}
+
+#define FA2_LOAD_KV_F32(BUF, HD_UL) \
+    for (uint it = 0u; it < 4u; it++) { \
+        uint idx = tid + it * 128u; \
+        uint kr = idx >> 4u, d4 = (idx & 15u) << 2u; \
+        uint kv_pos = k_tile + kr; \
+        *(threadgroup half4*)(skv + kr * 64u + d4) = (kv_pos < k_lim) \
+            ? half4(*(device const float4*)(BUF + ulong(kv_pos) * prm.qkv_dim + ulong(kvh_i) * HD_UL + d_base + d4)) \
+            : half4(0.0h); \
+    }
+
+#define FA2_LOAD_KV_F16(BUF, HD_UL) \
+    for (uint it = 0u; it < 4u; it++) { \
+        uint idx = tid + it * 128u; \
+        uint kr = idx >> 4u, d4 = (idx & 15u) << 2u; \
+        uint kv_pos = k_tile + kr; \
+        *(threadgroup half4*)(skv + kr * 64u + d4) = (kv_pos < k_lim) \
+            ? *(device const half4*)(BUF + ulong(kv_pos) * prm.qkv_dim + ulong(kvh_i) * HD_UL + d_base + d4) \
+            : half4(0.0h); \
+    }
+
+#define FA2_LOAD_KV_Q8(BUF, NBLK_UL) \
+    { \
+        const ulong row_bytes = ulong(prm.qkv_dim >> 5u) * 36ul; \
+        const ulong head_off = ulong(kvh_i) * NBLK_UL * 36ul; \
+        for (uint it = 0u; it < 4u; it++) { \
+            uint idx = tid + it * 128u; \
+            uint kr = idx >> 4u, d4 = (idx & 15u) << 2u; \
+            uint kv_pos = k_tile + kr; \
+            if (kv_pos < k_lim) { \
+                uint d_abs = d_base + d4; \
+                device const uchar* kb = BUF + ulong(kv_pos) * row_bytes + head_off + ulong(d_abs >> 5u) * 36ul; \
+                half dsc = half(*(device const float*)kb); \
+                char4 q4 = *(device const char4*)(kb + 4u + (d_abs & 31u)); \
+                *(threadgroup half4*)(skv + kr * 64u + d4) = half4(q4) * dsc; \
+            } else { \
+                *(threadgroup half4*)(skv + kr * 64u + d4) = half4(0.0h); \
+            } \
+        } \
+    }
+
+DEFINE_ATTN_FA2_MMA_128(attn_fa2_mma_f32_128, float, FA2_LOAD_KV_F32(kc, 128ul), FA2_LOAD_KV_F32(vc, 128ul))
+DEFINE_ATTN_FA2_MMA_128(attn_fa2_mma_f16_128, half,  FA2_LOAD_KV_F16(kc, 128ul), FA2_LOAD_KV_F16(vc, 128ul))
+DEFINE_ATTN_FA2_MMA_128(attn_fa2_mma_q8_128,  uchar, FA2_LOAD_KV_Q8(kc, 4ul),    FA2_LOAD_KV_Q8(vc, 4ul))
+DEFINE_ATTN_FA2_MMA_64(attn_fa2_mma_f32_64,   float, FA2_LOAD_KV_F32(kc, 64ul),  FA2_LOAD_KV_F32(vc, 64ul))
+DEFINE_ATTN_FA2_MMA_64(attn_fa2_mma_f16_64,   half,  FA2_LOAD_KV_F16(kc, 64ul),  FA2_LOAD_KV_F16(vc, 64ul))
+DEFINE_ATTN_FA2_MMA_64(attn_fa2_mma_q8_64,    uchar, FA2_LOAD_KV_Q8(kc, 2ul),    FA2_LOAD_KV_Q8(vc, 2ul))
+"#;
+
+const MSL_KV_SHIFT: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct KvShiftP {
+    uint kvh;
+    uint hd;
+    uint src_base;
+    uint dst_base;
+    uint delta;
+    uint rope_neox;
+};
+
+kernel void kv_shift_rope_f32(
+    device float* kc [[buffer(0)]],
+    device float* vc [[buffer(1)]],
+    device const float* fr [[buffer(2)]],
+    constant KvShiftP& prm [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 nt2 [[threads_per_threadgroup]])
+{
+    uint r = tg.x, j = tg.y, tid = tid2.x, nt = nt2.x;
+    uint qkv_dim = prm.kvh * prm.hd;
+    ulong src_off = ulong(prm.src_base + j) * ulong(qkv_dim) + ulong(r) * prm.hd;
+    ulong dst_off = ulong(prm.dst_base + j) * ulong(qkv_dim) + ulong(r) * prm.hd;
+    for (uint i = tid; i < prm.hd; i += nt) {
+        vc[dst_off + i] = vc[src_off + i];
+    }
+    uint hf = prm.hd >> 1u;
+    if (prm.rope_neox) {
+        for (uint i = tid; i < hf; i += nt) {
+            float ang = -float(prm.delta) * fr[i];
+            float sn = sin(ang), cs = cos(ang);
+            float a = kc[src_off + i], b = kc[src_off + i + hf];
+            kc[dst_off + i]      = a * cs - b * sn;
+            kc[dst_off + i + hf] = a * sn + b * cs;
+        }
+    } else {
+        for (uint i = tid; i < hf; i += nt) {
+            float ang = -float(prm.delta) * fr[i];
+            float sn = sin(ang), cs = cos(ang);
+            float a = kc[src_off + 2u * i], b = kc[src_off + 2u * i + 1u];
+            kc[dst_off + 2u * i]      = a * cs - b * sn;
+            kc[dst_off + 2u * i + 1u] = a * sn + b * cs;
+        }
+    }
+}
+
+kernel void kv_shift_rope_f16(
+    device half* kc [[buffer(0)]],
+    device half* vc [[buffer(1)]],
+    device const float* fr [[buffer(2)]],
+    constant KvShiftP& prm [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 nt2 [[threads_per_threadgroup]])
+{
+    uint r = tg.x, j = tg.y, tid = tid2.x, nt = nt2.x;
+    uint qkv_dim = prm.kvh * prm.hd;
+    ulong src_off = ulong(prm.src_base + j) * ulong(qkv_dim) + ulong(r) * prm.hd;
+    ulong dst_off = ulong(prm.dst_base + j) * ulong(qkv_dim) + ulong(r) * prm.hd;
+    for (uint i = tid; i < prm.hd; i += nt) {
+        vc[dst_off + i] = vc[src_off + i];
+    }
+    uint hf = prm.hd >> 1u;
+    if (prm.rope_neox) {
+        for (uint i = tid; i < hf; i += nt) {
+            float ang = -float(prm.delta) * fr[i];
+            float sn = sin(ang), cs = cos(ang);
+            float a = float(kc[src_off + i]), b = float(kc[src_off + i + hf]);
+            kc[dst_off + i]      = half(a * cs - b * sn);
+            kc[dst_off + i + hf] = half(a * sn + b * cs);
+        }
+    } else {
+        for (uint i = tid; i < hf; i += nt) {
+            float ang = -float(prm.delta) * fr[i];
+            float sn = sin(ang), cs = cos(ang);
+            float a = float(kc[src_off + 2u * i]), b = float(kc[src_off + 2u * i + 1u]);
+            kc[dst_off + 2u * i]      = half(a * cs - b * sn);
+            kc[dst_off + 2u * i + 1u] = half(a * sn + b * cs);
+        }
+    }
+}
+
+kernel void kv_shift_rope_q8(
+    device uchar* kc [[buffer(0)]],
+    device uchar* vc [[buffer(1)]],
+    device const float* fr [[buffer(2)]],
+    constant KvShiftP& prm [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 nt2 [[threads_per_threadgroup]])
+{
+    uint r = tg.x, j = tg.y, tid = tid2.x, nt = nt2.x;
+    uint nblk = prm.hd >> 5u;
+    ulong head_bytes = ulong(nblk) * 36ul;
+    ulong row_bytes = ulong(prm.kvh) * head_bytes;
+    ulong src_off = ulong(prm.src_base + j) * row_bytes + ulong(r) * head_bytes;
+    ulong dst_off = ulong(prm.dst_base + j) * row_bytes + ulong(r) * head_bytes;
+
+    // Copy V blocks directly (4-byte aligned).
+    uint v_u32 = uint(head_bytes >> 2u);
+    device const uint* vs = (device const uint*)(vc + src_off);
+    device uint* vd = (device uint*)(vc + dst_off);
+    for (uint i = tid; i < v_u32; i += nt) vd[i] = vs[i];
+
+    // Dequantize K -> apply inverse delta-RoPE -> re-quantize Q8_0 into dst_off.
+    threadgroup float kbuf[512];
+    for (uint i = tid; i < prm.hd; i += nt) {
+        uint bi = i >> 5u, ib = i & 31u;
+        device const uchar* kb = kc + src_off + ulong(bi) * 36ul;
+        float d = *(device const float*)kb;
+        kbuf[i] = d * float(((device const char*)(kb + 4u))[ib]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint hf = prm.hd >> 1u;
+    if (prm.rope_neox) {
+        for (uint i = tid; i < hf; i += nt) {
+            float ang = -float(prm.delta) * fr[i];
+            float sn = sin(ang), cs = cos(ang);
+            float a = kbuf[i], b = kbuf[i + hf];
+            kbuf[i] = a * cs - b * sn;
+            kbuf[i + hf] = a * sn + b * cs;
+        }
+    } else {
+        for (uint i = tid; i < hf; i += nt) {
+            float ang = -float(prm.delta) * fr[i];
+            float sn = sin(ang), cs = cos(ang);
+            float a = kbuf[2u * i], b = kbuf[2u * i + 1u];
+            kbuf[2u * i] = a * cs - b * sn;
+            kbuf[2u * i + 1u] = a * sn + b * cs;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint nsg = nt >> 5u;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    for (uint b = sg; b < nblk; b += nsg) {
+        float kv = kbuf[b * 32u + lane];
+        float amax = simd_max(fabs(kv));
+        float d = amax / 127.0f;
+        float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        device uchar* dst_kb = kc + dst_off + ulong(b) * 36ul;
+        if (lane == 0u) *(device float*)dst_kb = d;
+        ((device char*)(dst_kb + 4u))[lane] = char(clamp(rint(kv * id), -127.0f, 127.0f));
+    }
+}
+"#;
+
+const MSL_ARGMAX: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct ArgmaxP { uint n; };
+kernel void argmax_p1(
+    device const float* x [[buffer(0)]],
+    device float* pv [[buffer(1)]],
+    device uint* pi [[buffer(2)]],
+    constant ArgmaxP& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint ntg [[threadgroups_per_grid]],
+    uint nt [[threads_per_threadgroup]])
+{
+    float bv = -INFINITY;
+    uint bi = 0u;
+    const uint stride = ntg * nt;
+    for (uint i = tg * nt + tid; i < prm.n; i += stride) {
+        float v = x[i];
+        if (v > bv) { bv = v; bi = i; }
+    }
+    threadgroup float sv[256];
+    threadgroup uint si[256];
+    sv[tid] = bv;
+    si[tid] = bi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = sv[tid + s];
+            uint oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi > si[tid])) {
+                sv[tid] = ov;
+                si[tid] = oi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        pv[tg] = sv[0];
+        pi[tg] = si[0];
+    }
+}
+kernel void argmax_p2(
+    device const float* pv [[buffer(0)]],
+    device const uint* pi [[buffer(1)]],
+    device uint* out_id [[buffer(2)]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup float sv[256];
+    threadgroup uint si[256];
+    sv[tid] = pv[tid];
+    si[tid] = pi[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = sv[tid + s];
+            uint oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi > si[tid])) {
+                sv[tid] = ov;
+                si[tid] = oi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        out_id[0] = si[0];
+    }
+}
+struct SlotP { uint slot; };
+kernel void argmax_p2_slot(
+    device const float* pv [[buffer(0)]],
+    device const uint* pi [[buffer(1)]],
+    device uint* cur_id [[buffer(2)]],
+    device uint* out_ids [[buffer(3)]],
+    constant SlotP& prm [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup float sv[256];
+    threadgroup uint si[256];
+    float my_v = pv[tid];
+    uint my_i = pi[tid];
+    sv[tid] = my_v;
+    si[tid] = my_i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = sv[tid + s];
+            uint oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi > si[tid])) {
+                sv[tid] = ov;
+                si[tid] = oi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint best = si[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sv[tid] = (my_i == best) ? -INFINITY : my_v;
+    si[tid] = my_i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = sv[tid + s];
+            uint oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi > si[tid])) {
+                sv[tid] = ov;
+                si[tid] = oi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        cur_id[0] = best;
+        out_ids[prm.slot] = best;
+        out_ids[512u + prm.slot] = si[0];
+    }
+}
+struct EmbedQ6P { ulong base_off; uint blocks; float scale; };
+kernel void embed_q6k_g(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    uint tok = tok_buf[0];
+    ulong row_bytes = ulong(prm.blocks) * 210ul;
+    device const uchar* blk = w + prm.base_off + ulong(tok) * row_bytes + ulong(tg) * 210ul;
+    uint half_idx = tid >> 5u;
+    uint l = tid & 31u;
+    device const uchar* ql = blk + half_idx * 64u;
+    device const uchar* qh = blk + 128u + half_idx * 32u;
+    device const char* sc = (device const char*)(blk + 192u + half_idx * 8u);
+    float d = float(*(device const half*)(blk + 208u)) * prm.scale;
+    uint is = l >> 4u;
+    float d1 = d * float(sc[is]);
+    float d2 = d * float(sc[is + 2u]);
+    float d3 = d * float(sc[is + 4u]);
+    float d4 = d * float(sc[is + 6u]);
+    uint ql0 = ql[l];
+    uint ql32 = ql[l + 32u];
+    uint qhl = qh[l];
+    float q1 = float(int((ql0 & 0x0Fu) | ((qhl & 0x03u) << 4)) - 32);
+    float q2 = float(int((ql32 & 0x0Fu) | (((qhl >> 2u) & 0x03u) << 4)) - 32);
+    float q3 = float(int((ql0 >> 4u) | (((qhl >> 4u) & 0x03u) << 4)) - 32);
+    float q4 = float(int((ql32 >> 4u) | (((qhl >> 6u) & 0x03u) << 4)) - 32);
+    uint base = tg * 256u + half_idx * 128u + l;
+    out[base]       = d1 * q1;
+    out[base + 32u] = d2 * q2;
+    out[base + 64u] = d3 * q3;
+    out[base + 96u] = d4 * q4;
+}
+kernel void embed_q6k_b(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    uint tid = tid2.x;
+    uint p = tg.y;
+    uint tok = tok_buf[p];
+    ulong row_bytes = ulong(prm.blocks) * 210ul;
+    device const uchar* blk = w + prm.base_off + ulong(tok) * row_bytes + ulong(tg.x) * 210ul;
+    uint half_idx = tid >> 5u;
+    uint l = tid & 31u;
+    device const uchar* ql = blk + half_idx * 64u;
+    device const uchar* qh = blk + 128u + half_idx * 32u;
+    device const char* sc = (device const char*)(blk + 192u + half_idx * 8u);
+    float d = float(*(device const half*)(blk + 208u)) * prm.scale;
+    uint is = l >> 4u;
+    float d1 = d * float(sc[is]);
+    float d2 = d * float(sc[is + 2u]);
+    float d3 = d * float(sc[is + 4u]);
+    float d4 = d * float(sc[is + 6u]);
+    uint ql0 = ql[l];
+    uint ql32 = ql[l + 32u];
+    uint qhl = qh[l];
+    float q1 = float(int((ql0 & 0x0Fu) | ((qhl & 0x03u) << 4)) - 32);
+    float q2 = float(int((ql32 & 0x0Fu) | (((qhl >> 2u) & 0x03u) << 4)) - 32);
+    float q3 = float(int((ql0 >> 4u) | (((qhl >> 4u) & 0x03u) << 4)) - 32);
+    float q4 = float(int((ql32 >> 4u) | (((qhl >> 6u) & 0x03u) << 4)) - 32);
+    ulong base = ulong(p) * ulong(prm.blocks * 256u) + ulong(tg.x) * 256u + half_idx * 128u + l;
+    out[base]       = d1 * q1;
+    out[base + 32u] = d2 * q2;
+    out[base + 64u] = d3 * q3;
+    out[base + 96u] = d4 * q4;
+}
+kernel void embed_q4k_g(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    uint tok = tok_buf[0];
+    ulong row_bytes = ulong(prm.blocks) * 144ul;
+    device const uchar* blk = w + prm.base_off + ulong(tok) * row_bytes + ulong(tg) * 144ul;
+    half2 dm = *(device const half2*)blk;
+    float d = float(dm.x) * prm.scale;
+    float dmin = float(dm.y) * prm.scale;
+    uint c = tid >> 5u;
+    uint l = tid & 31u;
+    device const uchar* sc = blk + 4u;
+    uint is0 = 2u * c, is1 = is0 + 1u;
+    uint sc0, m0, sc1, m1;
+    if (is0 < 4u) {
+        sc0 = sc[is0] & 63u; m0 = sc[is0 + 4u] & 63u;
+        sc1 = sc[is1] & 63u; m1 = sc[is1 + 4u] & 63u;
+    } else {
+        sc0 = (sc[is0 + 4u] & 0x0Fu) | ((sc[is0 - 4u] >> 6u) << 4u);
+        m0  = (sc[is0 + 4u] >> 4u)   | ((sc[is0] >> 6u) << 4u);
+        sc1 = (sc[is1 + 4u] & 0x0Fu) | ((sc[is1 - 4u] >> 6u) << 4u);
+        m1  = (sc[is1 + 4u] >> 4u)   | ((sc[is1] >> 6u) << 4u);
+    }
+    uint qb = blk[16u + c * 32u + l];
+    uint base = tg * 256u + c * 64u + l;
+    out[base]       = d * float(sc0) * float(qb & 0x0Fu) - dmin * float(m0);
+    out[base + 32u] = d * float(sc1) * float(qb >> 4u)   - dmin * float(m1);
+}
+kernel void embed_q4k_b(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    uint tid = tid2.x;
+    uint p = tg.y;
+    uint tok = tok_buf[p];
+    ulong row_bytes = ulong(prm.blocks) * 144ul;
+    device const uchar* blk = w + prm.base_off + ulong(tok) * row_bytes + ulong(tg.x) * 144ul;
+    half2 dm = *(device const half2*)blk;
+    float d = float(dm.x) * prm.scale;
+    float dmin = float(dm.y) * prm.scale;
+    uint c = tid >> 5u;
+    uint l = tid & 31u;
+    device const uchar* sc = blk + 4u;
+    uint is0 = 2u * c, is1 = is0 + 1u;
+    uint sc0, m0, sc1, m1;
+    if (is0 < 4u) {
+        sc0 = sc[is0] & 63u; m0 = sc[is0 + 4u] & 63u;
+        sc1 = sc[is1] & 63u; m1 = sc[is1 + 4u] & 63u;
+    } else {
+        sc0 = (sc[is0 + 4u] & 0x0Fu) | ((sc[is0 - 4u] >> 6u) << 4u);
+        m0  = (sc[is0 + 4u] >> 4u)   | ((sc[is0] >> 6u) << 4u);
+        sc1 = (sc[is1 + 4u] & 0x0Fu) | ((sc[is1 - 4u] >> 6u) << 4u);
+        m1  = (sc[is1 + 4u] >> 4u)   | ((sc[is1] >> 6u) << 4u);
+    }
+    uint qb = blk[16u + c * 32u + l];
+    ulong base = ulong(p) * ulong(prm.blocks * 256u) + ulong(tg.x) * 256u + c * 64u + l;
+    out[base]       = d * float(sc0) * float(qb & 0x0Fu) - dmin * float(m0);
+    out[base + 32u] = d * float(sc1) * float(qb >> 4u)   - dmin * float(m1);
+}
+kernel void embed_q8_0_g(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    uint tok = tok_buf[0];
+    ulong row_bytes = ulong(prm.blocks) * 34ul;
+    device const uchar* blk = w + prm.base_off + ulong(tok) * row_bytes + ulong(tg) * 34ul;
+    float d = float(*(device const half*)blk) * prm.scale;
+    out[tg * 32u + tid] = d * float(char(blk[2u + tid]));
+}
+kernel void embed_q8_0_b(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    uint tid = tid2.x;
+    uint p = tg.y;
+    uint tok = tok_buf[p];
+    ulong row_bytes = ulong(prm.blocks) * 34ul;
+    device const uchar* blk = w + prm.base_off + ulong(tok) * row_bytes + ulong(tg.x) * 34ul;
+    float d = float(*(device const half*)blk) * prm.scale;
+    out[ulong(p) * ulong(prm.blocks * 32u) + ulong(tg.x) * 32u + tid] = d * float(char(blk[2u + tid]));
+}
+kernel void embed_q4_0_g(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    uint tok = tok_buf[0];
+    ulong row_bytes = ulong(prm.blocks) * 18ul;
+    device const uchar* blk = w + prm.base_off + ulong(tok) * row_bytes + ulong(tg) * 18ul;
+    float d = float(*(device const half*)blk) * prm.scale;
+    uint byte = blk[2u + tid];
+    uint base = tg * 32u + tid;
+    out[base]       = d * float(int(byte & 0x0Fu) - 8);
+    out[base + 16u] = d * float(int(byte >> 4u) - 8);
+}
+kernel void embed_q4_0_b(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    uint tid = tid2.x;
+    uint p = tg.y;
+    uint tok = tok_buf[p];
+    ulong row_bytes = ulong(prm.blocks) * 18ul;
+    device const uchar* blk = w + prm.base_off + ulong(tok) * row_bytes + ulong(tg.x) * 18ul;
+    float d = float(*(device const half*)blk) * prm.scale;
+    uint byte = blk[2u + tid];
+    ulong base = ulong(p) * ulong(prm.blocks * 32u) + ulong(tg.x) * 32u + tid;
+    out[base]       = d * float(int(byte & 0x0Fu) - 8);
+    out[base + 16u] = d * float(int(byte >> 4u) - 8);
+}
+kernel void embed_q5k_g(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    uint tok = tok_buf[0];
+    ulong row_bytes = ulong(prm.blocks) * 176ul;
+    device const uchar* blk = w + prm.base_off + ulong(tok) * row_bytes + ulong(tg) * 176ul;
+    half2 dm = *(device const half2*)blk;
+    float d = float(dm.x) * prm.scale;
+    float dmin = float(dm.y) * prm.scale;
+    uint c = tid >> 5u;
+    uint l = tid & 31u;
+    device const uchar* sc = blk + 4u;
+    uint is0 = 2u * c, is1 = is0 + 1u;
+    uint sc0, m0, sc1, m1;
+    if (is0 < 4u) {
+        sc0 = sc[is0] & 63u; m0 = sc[is0 + 4u] & 63u;
+        sc1 = sc[is1] & 63u; m1 = sc[is1 + 4u] & 63u;
+    } else {
+        sc0 = (sc[is0 + 4u] & 0x0Fu) | ((sc[is0 - 4u] >> 6u) << 4u);
+        m0  = (sc[is0 + 4u] >> 4u)   | ((sc[is0] >> 6u) << 4u);
+        sc1 = (sc[is1 + 4u] & 0x0Fu) | ((sc[is1 - 4u] >> 6u) << 4u);
+        m1  = (sc[is1 + 4u] >> 4u)   | ((sc[is1] >> 6u) << 4u);
+    }
+    uint hb = blk[16u + l];
+    uint qb = blk[48u + c * 32u + l];
+    uint q0 = (qb & 0x0Fu) + (((hb >> (2u * c)) & 1u) << 4u);
+    uint q1 = (qb >> 4u)   + (((hb >> (2u * c + 1u)) & 1u) << 4u);
+    uint base = tg * 256u + c * 64u + l;
+    out[base]       = d * float(sc0) * float(q0) - dmin * float(m0);
+    out[base + 32u] = d * float(sc1) * float(q1) - dmin * float(m1);
+}
+kernel void embed_q5k_b(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    uint tid = tid2.x;
+    uint p = tg.y;
+    uint tok = tok_buf[p];
+    ulong row_bytes = ulong(prm.blocks) * 176ul;
+    device const uchar* blk = w + prm.base_off + ulong(tok) * row_bytes + ulong(tg.x) * 176ul;
+    half2 dm = *(device const half2*)blk;
+    float d = float(dm.x) * prm.scale;
+    float dmin = float(dm.y) * prm.scale;
+    uint c = tid >> 5u;
+    uint l = tid & 31u;
+    device const uchar* sc = blk + 4u;
+    uint is0 = 2u * c, is1 = is0 + 1u;
+    uint sc0, m0, sc1, m1;
+    if (is0 < 4u) {
+        sc0 = sc[is0] & 63u; m0 = sc[is0 + 4u] & 63u;
+        sc1 = sc[is1] & 63u; m1 = sc[is1 + 4u] & 63u;
+    } else {
+        sc0 = (sc[is0 + 4u] & 0x0Fu) | ((sc[is0 - 4u] >> 6u) << 4u);
+        m0  = (sc[is0 + 4u] >> 4u)   | ((sc[is0] >> 6u) << 4u);
+        sc1 = (sc[is1 + 4u] & 0x0Fu) | ((sc[is1 - 4u] >> 6u) << 4u);
+        m1  = (sc[is1 + 4u] >> 4u)   | ((sc[is1] >> 6u) << 4u);
+    }
+    uint hb = blk[16u + l];
+    uint qb = blk[48u + c * 32u + l];
+    uint q0 = (qb & 0x0Fu) + (((hb >> (2u * c)) & 1u) << 4u);
+    uint q1 = (qb >> 4u)   + (((hb >> (2u * c + 1u)) & 1u) << 4u);
+    ulong base = ulong(p) * ulong(prm.blocks * 256u) + ulong(tg.x) * 256u + c * 64u + l;
+    out[base]       = d * float(sc0) * float(q0) - dmin * float(m0);
+    out[base + 32u] = d * float(sc1) * float(q1) - dmin * float(m1);
+}
+kernel void embed_f16_g(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    uint tok = tok_buf[0];
+    ulong row_bytes = ulong(prm.blocks) * 64ul;
+    device const half* row = (device const half*)(w + prm.base_off + ulong(tok) * row_bytes);
+    uint idx = tg * 32u + tid;
+    out[idx] = float(row[idx]) * prm.scale;
+}
+kernel void embed_f16_b(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    uint tid = tid2.x;
+    uint p = tg.y;
+    uint tok = tok_buf[p];
+    ulong row_bytes = ulong(prm.blocks) * 64ul;
+    device const half* row = (device const half*)(w + prm.base_off + ulong(tok) * row_bytes);
+    uint idx = tg.x * 32u + tid;
+    out[ulong(p) * ulong(prm.blocks * 32u) + ulong(idx)] = float(row[idx]) * prm.scale;
+}
+kernel void embed_bf16_g(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    uint tok = tok_buf[0];
+    ulong row_bytes = ulong(prm.blocks) * 64ul;
+    device const ushort* row = (device const ushort*)(w + prm.base_off + ulong(tok) * row_bytes);
+    uint idx = tg * 32u + tid;
+    out[idx] = as_type<float>(uint(row[idx]) << 16u) * prm.scale;
+}
+kernel void embed_bf16_b(
+    device const uchar* w [[buffer(0)]],
+    device const uint* tok_buf [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedQ6P& prm [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    uint tid = tid2.x;
+    uint p = tg.y;
+    uint tok = tok_buf[p];
+    ulong row_bytes = ulong(prm.blocks) * 64ul;
+    device const ushort* row = (device const ushort*)(w + prm.base_off + ulong(tok) * row_bytes);
+    uint idx = tg.x * 32u + tid;
+    out[ulong(p) * ulong(prm.blocks * 32u) + ulong(idx)] = as_type<float>(uint(row[idx]) << 16u) * prm.scale;
+}
+kernel void argmax_p1_b(
+    device const float* x [[buffer(0)]],
+    device float* pv [[buffer(1)]],
+    device uint* pi [[buffer(2)]],
+    constant ArgmaxP& prm [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 ntg [[threadgroups_per_grid]],
+    uint2 nt2 [[threads_per_threadgroup]])
+{
+    uint tid = tid2.x, nt = nt2.x;
+    uint bp = tg.y;
+    device const float* xp = x + ulong(bp) * ulong(prm.n);
+    float bv = -INFINITY;
+    uint bi = 0u;
+    const uint stride = ntg.x * nt;
+    for (uint i = tg.x * nt + tid; i < prm.n; i += stride) {
+        float v = xp[i];
+        if (v > bv) { bv = v; bi = i; }
+    }
+    threadgroup float sv[256];
+    threadgroup uint si[256];
+    sv[tid] = bv;
+    si[tid] = bi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = sv[tid + s];
+            uint oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi > si[tid])) {
+                sv[tid] = ov;
+                si[tid] = oi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        pv[bp * 256u + tg.x] = sv[0];
+        pi[bp * 256u + tg.x] = si[0];
+    }
+}
+kernel void argmax_p2_b(
+    device const float* pv [[buffer(0)]],
+    device const uint* pi [[buffer(1)]],
+    device uint* out_ids [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    uint tid = tid2.x;
+    uint bp = tg.y;
+    threadgroup float sv[256];
+    threadgroup uint si[256];
+    sv[tid] = pv[bp * 256u + tid];
+    si[tid] = pi[bp * 256u + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = sv[tid + s];
+            uint oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi > si[tid])) {
+                sv[tid] = ov;
+                si[tid] = oi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        out_ids[bp] = si[0];
+    }
+}
+"#;
+
+#[cfg(target_os = "macos")]
+pub struct Runtime {
+    device: Device,
+    queue: CommandQueue,
+    pipes: Pipes,
+    q4v2_on: bool,
+    q4v3_on: bool,
+    q6v2_on: bool,
+    q6v3_on: bool,
+    q6v5_on: bool,
+    q2v2_on: bool,
+    q2v3_on: bool,
+    keel_pipe: std::cell::RefCell<Option<(ComputePipelineState, usize)>>,     // (pipeline, rows_per_tg) for Op::KeelMlp
+    keel_dual_pipe: std::cell::RefCell<Option<ComputePipelineState>>, // lazy pipeline for Op::KeelDual
+    keel_q4_on: bool, // GEMMA_KEEL_Q4: Keel-generated Q4_0 kernel for plain Gemma matvecs
+    keel_q4_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>, // lazy per-(out,inn) Keel Q4 pipelines
+    keel_q6k_on: bool, // GEMMA_KEEL_Q6K: Keel-generated Q6_K kernel for lm_head
+    keel_q6k_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u32), ComputePipelineState>>, // lazy per-(out,inn,cap_bits) Keel Q6_K pipelines
+    keel_q4_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
+    keel_q6k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u32, usize, bool, bool), ComputePipelineState>>,
+    keel_q4k_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q4k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
+    keel_q5k_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q5k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
+    keel_q8_0_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q8_0_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
+    keel_f16_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_f16_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
+    keel_bf16_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_bf16_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
+    pub prefill_fp16_mma: bool, // UNDERKEEL_PREFILL_FP32=1 disables FP16-MMA prefill for k>=9
+    keel_attn_on: bool, // GEMMA_KEEL_ATTN: coalesced attn_g_v2 (f32 + f16)
+    arena_private_on: bool, // GEMMA_ARENA_PRIVATE: StorageModePrivate weight arena via blit staging
+    arena_stage: Option<Buffer>, // temporary 64 MiB staging buffer during private arena load
+    embed_q6k: Option<(TensorRef, usize, f32)>, // (wemb, hidden, embed_scale) for GPU embed
+    argmax_buf: Buffer, // 256*f32 + 256*u32 + cur_id + out_ids[1024] scratch for GPU argmax
+    batch_buf: Buffer,  // 72 KiB scratch for batched embed (k<=512) + argmax_b
+    x_ht_buf: Option<Buffer>, // lazy private scratch for DIRECT_B transposed-half activations x_ht[cols][k_pad]
+    splitk_buf: Buffer, // 2 MiB scratch for Split-K FlashDecoding (ml + partial O)
+    splitk_on: bool,    // LLM_SPLITK: Split-K FlashDecoding at npos >= 256 (default ON)
+    untracked_on: bool,
+    concurrent_on: bool,
+    arena: Option<Buffer>,
+    arena_cap: u64,
+    arena_cur: u64,
+    act: Option<Buffer>,
+    act_cap: u64,
+    act_cur: u64,
+    /// Bounded expert staging buffer (Qwen3.5-122B): the current
+    /// layer's selected experts, pread per token by the driver.
+    stage_buf: Option<Buffer>,
+    /// Recurrent-state buffer (DeltaNet state + conv state),
+    /// zeroed by the driver at cache creation.
+    state_buf: Option<Buffer>,
+    /// Snapshot copy of the recurrent-state buffer (spec-decode
+    /// Stage 4): blit-copied to/from `state_buf` by
+    /// snapshot_state/restore_state.
+    state_snap: Option<Buffer>,
+    /// Model key the current arena + graph were built for.
+    pub graph_key: usize,
+    pub graph: Option<Graph>,
+    pub stat_enc: f64,
+    pub stat_wall: f64,
+    pub stat_n: u64,
+}
+
+#[cfg(target_os = "macos")]
+fn pipe(device: &Device, lib_src: &str, func: &str) -> Result<ComputePipelineState, String> {
+    let lib = device
+        .new_library_with_source(lib_src, &CompileOptions::new())
+        .map_err(|e| format!("library for {func}: {e:?}"))?;
+    let f = lib.get_function(func, None).map_err(|e| format!("{func}: {e:?}"))?;
+    device
+        .new_compute_pipeline_state_with_function(&f)
+        .map_err(|e| format!("pipeline {func}: {e:?}"))
+}
+
+#[cfg(target_os = "macos")]
+fn pipe_opt(device: &Device, lib_src: &str, func: &str) -> Option<ComputePipelineState> {
+    match pipe(device, lib_src, func) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("CORE pipeline {func} unavailable ({e}); fallback kernel stands");
+            None
+        }
+    }
+}
+
+/// One resource interval touched by an op (dependency leveling for
+/// the concurrent encoder). Spaces: 0 = activation arena (byte
+/// intervals), 1/2 = per-layer KV K/V regions (interval [l, l+1)),
+/// 3 = expert staging buffer (whole). In-place ops are modeled as
+/// writes only: a write conflicts with earlier reads AND writes and
+/// with later reads AND writes, which covers the read side exactly.
+#[cfg(target_os = "macos")]
+struct Acc {
+    space: u8,
+    lo: u64,
+    hi: u64,
+    write: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn acc_act(v: &mut Vec<Acc>, off: u64, bytes: u64, write: bool) {
+    v.push(Acc { space: 0, lo: off, hi: off + bytes, write });
+}
+
+/// Fill `v` with the op's resource accesses. Returns true when the
+/// op must act as a full barrier: its accesses are not modeled
+/// exactly (DeltaStep / HeadPrep state machinery, prologue matvecs),
+/// so nothing may overlap it in a concurrent dispatch stream.
+#[cfg(target_os = "macos")]
+fn op_access(op: &Op, pos: usize, v: &mut Vec<Acc>) -> bool {
+    match op {
+        Op::Matvec { x, y, inn, out, pro, .. } => {
+            if !matches!(pro, Prologue::None) {
+                return true;
+            }
+            acc_act(v, *x, (inn * 4) as u64, false);
+            acc_act(v, *y, (out * 4) as u64, true);
+            false
+        }
+        Op::KeelDual { x, o, inn, out, .. } => {
+            acc_act(v, *x, (inn * 4) as u64, false);
+            acc_act(v, *o, (out * 4) as u64, true);
+            false
+        }
+        Op::KeelMlp { x, o, inn, out, .. } => {
+            acc_act(v, *x, (inn * 4) as u64, false);
+            acc_act(v, *o, (out * 4) as u64, true);
+            false
+        }
+        Op::MatvecMlx { x, y, inn, out, buf, .. } => {
+            acc_act(v, *x, (inn * 4) as u64, false);
+            acc_act(v, *y, (out * 4) as u64, true);
+            if *buf == WBuf::Stage {
+                v.push(Acc { space: 3, lo: 0, hi: u64::MAX, write: false });
+            }
+            false
+        }
+        Op::RmsNorm { x, y, rows, n, .. } => {
+            let bytes = (rows * n * 4) as u64;
+            acc_act(v, *x, bytes, false);
+            acc_act(v, *y, bytes, true);
+            false
+        }
+        Op::Rope { v: slot, heads, hd, .. } => {
+            acc_act(v, *slot, (heads * hd * 4) as u64, true);
+            false
+        }
+        Op::Attn { q, k, v: vv, layer, out, heads, hd, kvh, prep, .. } => {
+            let qbytes = (heads * hd * 4) as u64;
+            acc_act(v, *q, qbytes, false);
+            acc_act(v, *out, qbytes, true);
+            let kw = prep.is_some();
+            v.push(Acc { space: 1, lo: *layer as u64, hi: *layer as u64 + 1, write: kw });
+            v.push(Acc { space: 2, lo: *layer as u64, hi: *layer as u64 + 1, write: kw });
+            if prep.is_some() {
+                let kvbytes = (kvh * hd * 4) as u64;
+                acc_act(v, *k, kvbytes, true);
+                acc_act(v, *vv, kvbytes, true);
+            }
+            false
+        }
+        Op::Chain { ba, bx, bh, n, .. } => {
+            let bytes = (*n * 4) as u64;
+            acc_act(v, *ba, bytes, true);
+            acc_act(v, *bx, bytes, false);
+            acc_act(v, *bh, bytes, true);
+            false
+        }
+        Op::Tail { bf, bx, n, .. } => {
+            let bytes = (*n * 4) as u64;
+            acc_act(v, *bf, bytes, true);
+            acc_act(v, *bx, bytes, true);
+            false
+        }
+        Op::TailNorm { bf, bx, bh, n, .. } => {
+            let bytes = (*n * 4) as u64;
+            acc_act(v, *bf, bytes, true);
+            acc_act(v, *bx, bytes, true);
+            acc_act(v, *bh, bytes, true);
+            false
+        }
+        Op::Prep { .. } | Op::StdPrep { .. } => true,
+        Op::ResNorm { bf, bx, bh, n, .. } => {
+            let bytes = (*n * 4) as u64;
+            acc_act(v, *bf, bytes, false);
+            acc_act(v, *bx, bytes, true);
+            acc_act(v, *bh, bytes, true);
+            false
+        }
+        Op::AddBias { v: slot, n, .. } => {
+            acc_act(v, *slot, (*n * 4) as u64, true);
+            false
+        }
+        Op::Act { g, u, o, n } | Op::SiluMul { g, u, o, n } => {
+            let bytes = (*n * 4) as u64;
+            acc_act(v, *g, bytes, false);
+            acc_act(v, *u, bytes, false);
+            acc_act(v, *o, bytes, true);
+            false
+        }
+        Op::Add { x, a, n } => {
+            let bytes = (*n * 4) as u64;
+            acc_act(v, *x, bytes, true);
+            acc_act(v, *a, bytes, false);
+            false
+        }
+        Op::Adds { x, f, n, .. } | Op::Fma { x, f, n, .. } => {
+            let bytes = (*n * 4) as u64;
+            acc_act(v, *x, bytes, true);
+            acc_act(v, *f, bytes, false);
+            false
+        }
+        Op::Copy { src, dst, n, dst_per_pos } => {
+            let nbytes = (*n * 4) as u64;
+            match src {
+                Addr::Act(a) => acc_act(v, *a, nbytes, false),
+                Addr::KvK(l) => v.push(Acc { space: 1, lo: *l as u64, hi: *l as u64 + 1, write: false }),
+                Addr::KvV(l) => v.push(Acc { space: 2, lo: *l as u64, hi: *l as u64 + 1, write: false }),
+            }
+            let dbytes = ((*n + dst_per_pos * pos) * 4) as u64;
+            match dst {
+                Addr::Act(a) => acc_act(v, *a, dbytes, true),
+                Addr::KvK(l) => v.push(Acc { space: 1, lo: *l as u64, hi: *l as u64 + 1, write: true }),
+                Addr::KvV(l) => v.push(Acc { space: 2, lo: *l as u64, hi: *l as u64 + 1, write: true }),
+            }
+            false
+        }
+        Op::Softcap { v: slot, n, .. } => {
+            acc_act(v, *slot, (*n * 4) as u64, true);
+            false
+        }
+        Op::GateMul { x, gate, n } => {
+            let bytes = (*n * 4) as u64;
+            acc_act(v, *x, bytes, true);
+            acc_act(v, *gate, bytes, false);
+            false
+        }
+        Op::ScaleSigmoid { x, logit, n } => {
+            acc_act(v, *x, (*n * 4) as u64, true);
+            acc_act(v, *logit, 4, false);
+            false
+        }
+        Op::Zero { x, n } => {
+            acc_act(v, *x, (*n * 4) as u64, true);
+            false
+        }
+        Op::MatvecMlxB { x, y, inn, out, k, buf, .. } => {
+            acc_act(v, *x, (inn * k * 4) as u64, false);
+            acc_act(v, *y, (out * k * 4) as u64, true);
+            if *buf == WBuf::Stage {
+                v.push(Acc { space: 3, lo: 0, hi: u64::MAX, write: false });
+            }
+            false
+        }
+        Op::AttnB { q, out, layer, heads, hd, k, .. } => {
+            let qbytes = (heads * hd * k * 4) as u64;
+            acc_act(v, *q, qbytes, false);
+            acc_act(v, *out, qbytes, true);
+            v.push(Acc { space: 1, lo: *layer as u64, hi: *layer as u64 + 1, write: false });
+            v.push(Acc { space: 2, lo: *layer as u64, hi: *layer as u64 + 1, write: false });
+            false
+        }
+        Op::DeltaStep { .. } | Op::HeadPrep { .. } | Op::DeltaStepB { .. } | Op::HeadPrepB { .. } => true,
+    }
+}
+
+/// Dependency levels for one segment: level(op) = 1 + max level of
+/// any earlier op it conflicts with (RAW / WAR / WAW over resource
+/// intervals), tracked with a small merged region table (the same
+/// slots recur every layer, so the table stays tiny). Barrier ops
+/// take a level above everything before them and raise the floor
+/// for everything after. Ops sharing a level have no conflicts and
+/// may execute concurrently; the encoder separates levels with
+/// explicit buffer barriers.
+#[cfg(target_os = "macos")]
+fn op_levels(ops: &[Op], pos: usize) -> Vec<u32> {
+    // (space, lo, hi, last write level, last read level)
+    let mut regions: Vec<(u8, u64, u64, i64, i64)> = Vec::new();
+    let mut levels: Vec<u32> = Vec::with_capacity(ops.len());
+    let mut acc: Vec<Acc> = Vec::new();
+    let mut max_level: i64 = -1;
+    let mut floor: i64 = 0;
+    for op in ops {
+        acc.clear();
+        let barrier = op_access(op, pos, &mut acc);
+        let level: i64 = if barrier {
+            max_level + 1
+        } else {
+            let mut dep: i64 = -1;
+            for a in &acc {
+                for r in &regions {
+                    if r.0 == a.space && a.lo < r.2 && r.1 < a.hi {
+                        dep = dep.max(r.3);
+                        if a.write {
+                            dep = dep.max(r.4);
+                        }
+                    }
+                }
+            }
+            (dep + 1).max(floor)
+        };
+        for a in &acc {
+            if a.write {
+                let mut lo = a.lo;
+                let mut hi = a.hi;
+                let mut i = 0;
+                while i < regions.len() {
+                    let r = regions[i];
+                    if r.0 == a.space && lo < r.2 && r.1 < hi {
+                        lo = lo.min(r.1);
+                        hi = hi.max(r.2);
+                        regions.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                regions.push((a.space, lo, hi, level, -1));
+            } else {
+                let mut hit = false;
+                for r in regions.iter_mut() {
+                    if r.0 == a.space && a.lo < r.2 && r.1 < a.hi {
+                        r.4 = r.4.max(level);
+                        hit = true;
+                    }
+                }
+                if !hit {
+                    regions.push((a.space, a.lo, a.hi, -1, level));
+                }
+            }
+        }
+        if barrier {
+            floor = level + 1;
+            regions.clear();
+        }
+        max_level = max_level.max(level);
+        levels.push(level as u32);
+    }
+    levels
+}
+
+#[cfg(target_os = "macos")]
+impl Runtime {
+    pub fn new() -> Option<Runtime> {
+        use crate::gemma::metal_q4::{MSL, MSL_GPU, MSL_Q4V2, MSL_Q4V3, MSL_Q6K, MSL_Q6KV2, MSL_Q6KV3, MSL_Q6KV5};
+        let device = match Device::system_default() {
+            Some(d) => d,
+            None => {
+                eprintln!("CORE init failed: no system default Metal device");
+                return None;
+            }
+        };
+        let queue = device.new_command_queue();
+        let build = |device: &Device| -> Result<Pipes, String> {
+            Ok(Pipes {
+                q4v1: pipe(device, MSL, "matvec_q4_0")?,
+                q4v2: pipe_opt(device, MSL_Q4V2, "matvec_q4_0_v2"),
+                q4v3: pipe_opt(device, MSL_Q4V3, "matvec_q4_0_v3"),
+                q4v2r: pipe_opt(device, MSL_Q4V2R, "matvec_q4_0_v2r"),
+                q4v2a: pipe_opt(device, MSL_Q4V2A, "matvec_q4_0_v2a"),
+                attn_prep: pipe_opt(device, MSL_ATTN_PREP, "attn_prep_g"),
+                q6v1: pipe(device, MSL_Q6K, "matvec_q6_k")?,
+                q6v2: pipe_opt(device, MSL_Q6KV2, "matvec_q6_k_v2"),
+                q6v2r: pipe_opt(device, MSL_Q6KV2R, "matvec_q6_k_v2r"),
+                q6v3: pipe_opt(device, MSL_Q6KV3, "matvec_q6_k_v3"),
+                q6v5: pipe_opt(device, MSL_Q6KV5, "matvec_q6_k_v5"),
+                rms: pipe(device, MSL_GPU, "rms_norm_g")?,
+                rope: pipe(device, MSL_GPU, "rope_g")?,
+                attn: pipe(device, MSL_GPU, "attn_g")?,
+                add: pipe(device, MSL_GPU, "add_g")?,
+                adds: pipe(device, MSL_GPU, "adds_g")?,
+                act: pipe(device, MSL_GPU, "act_g")?,
+                copy: pipe(device, MSL_GPU, "copy_g")?,
+                cap: pipe(device, MSL_GPU, "softcap_g")?,
+                prep: pipe(device, MSL_GPU, "prep_g")?,
+                chain: pipe(device, MSL_GPU, "chain_g")?,
+                tail: pipe(device, MSL_GPU, "tail_g")?,
+                mlxq4: pipe_opt(device, MSL_MLXQ4, "matvec_mlx_q4"),
+                mlxq2: pipe_opt(device, MSL_MLXQ2, "matvec_mlx_q2"),
+                mlxq2v2: pipe_opt(device, MSL_MLXQ2V2, "matvec_mlx_q2_v2"),
+                mlxq2v3: pipe_opt(device, MSL_MLXQ2V3, "matvec_mlx_q2_v3"),
+                mlxq2b: pipe_opt(device, MSL_MLXQ2B, "matvec_mlx_q2_b"),
+                attnb: pipe_opt(device, MSL_ATTN_B, "attn_g_b"),
+                delta_conv: pipe_opt(device, MSL_DELTA, "delta_conv_g"),
+                delta_norm_qk: pipe_opt(device, MSL_DELTA, "delta_norm_qk_g"),
+                delta_step: pipe_opt(device, MSL_DELTA, "delta_step_g"),
+                delta_gnorm: pipe_opt(device, MSL_DELTA, "delta_gnorm_g"),
+                head_prep: pipe_opt(device, MSL_HEADPREP, "head_prep_g"),
+                silu_mul: pipe_opt(device, MSL_SMALL2, "silu_mul_g"),
+                gate_mul: pipe_opt(device, MSL_SMALL2, "gate_mul_g"),
+                scale_sigmoid: pipe_opt(device, MSL_SMALL2, "scale_sigmoid_g"),
+                fma: pipe_opt(device, MSL_SMALL2, "fma_g"),
+                zero: pipe_opt(device, MSL_SMALL2, "zero_g"),
+                attn_f16: pipe_opt(device, MSL_KVF16, "attn_g_f16"),
+                attn_prep_f16: pipe_opt(device, MSL_KVF16, "attn_prep_g_f16"),
+                copy_f16: pipe_opt(device, MSL_KVF16, "copy_f16_g"),
+                argmax_p1: pipe_opt(device, MSL_ARGMAX, "argmax_p1"),
+                argmax_p2: pipe_opt(device, MSL_ARGMAX, "argmax_p2"),
+                argmax_p2_slot: pipe_opt(device, MSL_ARGMAX, "argmax_p2_slot"),
+                embed_q6k: pipe_opt(device, MSL_ARGMAX, "embed_q6k_g"),
+                tail_norm: pipe_opt(device, MSL_GPU, "tail_norm_g"),
+                attn_v2: pipe_opt(device, MSL_GPU, "attn_g_v2"),
+                attn_v2_f16: pipe_opt(device, MSL_KVF16, "attn_g_v2_f16"),
+                prep_f16: pipe_opt(device, MSL_KVF16, "prep_g_f16"),
+                rms_b: pipe_opt(device, MSL_GPU, "rms_norm_g_b"),
+                prep_b: pipe_opt(device, MSL_GPU, "prep_g_b"),
+                attn_v2_b: pipe_opt(device, MSL_GPU, "attn_g_v2_b"),
+                chain_b: pipe_opt(device, MSL_GPU, "chain_g_b"),
+                tail_norm_b: pipe_opt(device, MSL_GPU, "tail_norm_g_b"),
+                act_b: pipe_opt(device, MSL_GPU, "act_g_b"),
+                embed_q6k_b: pipe_opt(device, MSL_ARGMAX, "embed_q6k_b"),
+                embed_q4k: pipe_opt(device, MSL_ARGMAX, "embed_q4k_g"),
+                embed_q4k_b: pipe_opt(device, MSL_ARGMAX, "embed_q4k_b"),
+                embed_q5k: pipe_opt(device, MSL_ARGMAX, "embed_q5k_g"),
+                embed_q5k_b: pipe_opt(device, MSL_ARGMAX, "embed_q5k_b"),
+                embed_q8_0: pipe_opt(device, MSL_ARGMAX, "embed_q8_0_g"),
+                embed_q8_0_b: pipe_opt(device, MSL_ARGMAX, "embed_q8_0_b"),
+                embed_q4_0: pipe_opt(device, MSL_ARGMAX, "embed_q4_0_g"),
+                embed_q4_0_b: pipe_opt(device, MSL_ARGMAX, "embed_q4_0_b"),
+                embed_f16: pipe_opt(device, MSL_ARGMAX, "embed_f16_g"),
+                embed_f16_b: pipe_opt(device, MSL_ARGMAX, "embed_f16_b"),
+                embed_bf16: pipe_opt(device, MSL_ARGMAX, "embed_bf16_g"),
+                embed_bf16_b: pipe_opt(device, MSL_ARGMAX, "embed_bf16_b"),
+                argmax_p1_b: pipe_opt(device, MSL_ARGMAX, "argmax_p1_b"),
+                argmax_p2_b: pipe_opt(device, MSL_ARGMAX, "argmax_p2_b"),
+                std_prep: pipe_opt(device, MSL_STD_LLM, "std_prep_g"),
+                std_prep_b: pipe_opt(device, MSL_STD_LLM, "std_prep_g_b"),
+                std_prep_f16: pipe_opt(device, MSL_STD_LLM, "std_prep_g_f16"),
+                std_prep_b_f16: pipe_opt(device, MSL_STD_LLM, "std_prep_g_b_f16"),
+                std_prep_q8: pipe_opt(device, MSL_STD_LLM, "std_prep_g_q8"),
+                std_prep_b_q8: pipe_opt(device, MSL_STD_LLM, "std_prep_g_b_q8"),
+                res_norm: pipe_opt(device, MSL_STD_LLM, "res_norm_g"),
+                res_norm_b: pipe_opt(device, MSL_STD_LLM, "res_norm_g_b"),
+                add_bias: pipe_opt(device, MSL_STD_LLM, "add_bias_g"),
+                add_bias_b: pipe_opt(device, MSL_STD_LLM, "add_bias_g_b"),
+                silu_mul_b: pipe_opt(device, MSL_STD_LLM, "silu_mul_g_b"),
+                attn_splitk_p1: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p1"),
+                attn_splitk_p1_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p1_f16"),
+                attn_splitk_p1_q8: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p1_q8"),
+                attn_splitk_p2: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p2"),
+                attn_flash_b: pipe_opt(device, MSL_FLASH_ATTN, "attn_flash_b"),
+                attn_flash_b_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_flash_b_f16"),
+                attn_flash_b_q8: pipe_opt(device, MSL_FLASH_ATTN, "attn_flash_b_q8"),
+                attn_flash_qt_f32: pipe_opt(device, MSL_FLASH_ATTN, "attn_flash_qt_f32"),
+                attn_flash_qt_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_flash_qt_f16"),
+                attn_flash_qt_q8: pipe_opt(device, MSL_FLASH_ATTN, "attn_flash_qt_q8"),
+                attn_fa2_mma_f32_128: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa2_mma_f32_128"),
+                attn_fa2_mma_f16_128: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa2_mma_f16_128"),
+                attn_fa2_mma_q8_128: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa2_mma_q8_128"),
+                attn_fa2_mma_f32_64: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa2_mma_f32_64"),
+                attn_fa2_mma_f16_64: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa2_mma_f16_64"),
+                attn_fa2_mma_q8_64: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa2_mma_q8_64"),
+                f32_to_f16_t: pipe_opt(device, crate::keel::MSL_F32_TO_F16_T, "keel_f32_to_f16_t"),
+                kv_shift_rope_f32: pipe_opt(device, MSL_KV_SHIFT, "kv_shift_rope_f32"),
+                kv_shift_rope_f16: pipe_opt(device, MSL_KV_SHIFT, "kv_shift_rope_f16"),
+                kv_shift_rope_q8: pipe_opt(device, MSL_KV_SHIFT, "kv_shift_rope_q8"),
+            })
+        };
+        let pipes = match build(&device) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("CORE init failed: {e}");
+                return None;
+            }
+        };
+        // Same env contract as the hand-rolled path (SPEED phases 4/5):
+        // v2 kernels are the compiled-in defaults; =off/0 forces v1.
+        let q4v2_on = match std::env::var("GEMMA_Q4_V2") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => true,
+        };
+        // SPEED round 4: Q4_0 v3 kernel (current-ggml re-port,
+        // 4-accumulator dot). Default OFF until it wins the bench
+        // gate AND the in-stream gate; GEMMA_Q4_V3=1 selects it
+        // over v2.
+        let q4v3_on = match std::env::var("GEMMA_Q4_V3") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => false,
+        };
+        // KEEL Q4 v1: Keel-generated GGUF Q4_0 kernel
+        // (Stage::Q4MatVec, v1 tiling — prescaled-activation mask
+        // dot, shapes baked in). It won the isolated bench gate
+        // against q4v2/q4v3 (EXPERIMENT log, KEEL Q4 OPT lane);
+        // default OFF until the in-stream gate arbitrates;
+        // GEMMA_KEEL_Q4=1 selects it over v3/v2 for plain
+        // (no-prologue) Q4_0 matvecs.
+        // KEEL Q4 v3 + Keel Q6_K v2 + coalesced Attn + Private arena:
+        // Proven +22% over v2 baseline and +9.4% over LM Studio (22.63 tok/s F64,
+        // 23.92 tok/s BOS, 31/31 tests, BOS/F64/F256 EXACT) -> compiled-in DEFAULT;
+        // set =0 or =off to revert any lever independently for A/B checks.
+        let keel_q4_on = match std::env::var("GEMMA_KEEL_Q4") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => true,
+        };
+        let keel_q6k_on = match std::env::var("GEMMA_KEEL_Q6K") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => keel_q4_on,
+        };
+        let keel_attn_on = match std::env::var("GEMMA_KEEL_ATTN") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => keel_q4_on,
+        };
+        let arena_private_on = match std::env::var("GEMMA_ARENA_PRIVATE") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => true,
+        };
+        let q6v2_on = match std::env::var("GEMMA_Q6K_V2") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => true,
+        };
+        // GEMMA GAP phase, step 3: Q6_K v3 kernel (ushort-load
+        // mapping). Default OFF until it wins the microbench AND the
+        // in-stream gate; GEMMA_Q6K_V3=1 selects it over v2.
+        let q6v3_on = match std::env::var("GEMMA_Q6K_V3") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => false,
+        };
+        // SPEED round 4: Q6_K v5 kernel (ggml mul_mv load-structure
+        // port). It won the bench gate (152.2 GB/s at the head
+        // shape) AND the in-stream gate (+2.03 ms/token, gates
+        // EXACT), so it is the compiled-in DEFAULT;
+        // GEMMA_Q6K_V5=0 (or =off) falls back to v2/v3.
+        let q6v5_on = match std::env::var("GEMMA_Q6K_V5") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => true,
+        };
+        // Bonsai kernel round (2026-11-30): matvec_mlx_q2_v2,
+        // the simdgroup-cooperative quarter-group restructure of
+        // the 2-bit MLX matvec. Default OFF until it passes the
+        // Mac gate + bench; BONSAI_Q2_V2=1 selects it over v1.
+        let q2v2_on = match std::env::var("BONSAI_Q2_V2") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => false,
+        };
+        // Bonsai kernel round (2026-11-30): matvec_mlx_q2_v3 —
+        // v2's mapping plus mask extraction with prescaled
+        // activations (the rest of the matvec_q4_0_v2 pattern).
+        // It won the Mac A/B decisively (10.767 vs v2 9.004 vs
+        // v1 7.847 tok/s interleaved means, gate-exact), so it
+        // is the compiled-in DEFAULT; BONSAI_Q2_V3=0 (or =off)
+        // opts out to v2 (if BONSAI_Q2_V2=1) or v1.
+        let q2v3_on = match std::env::var("BONSAI_Q2_V3") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => true,
+        };
+        // GEMMA GAP phase, step 2: hazard-tracking experiment. When on,
+        // every core buffer is created with
+        // MTLHazardTrackingModeUntracked (the ggml-metal
+        // configuration): the driver then inserts no per-resource
+        // dependency barriers between dispatches, and ordering rests
+        // on in-encoder dispatch order — the token gates are the
+        // judge. Measured 2026-11-30: gate-clean in every window
+        // (BOS + France + France-256 exact) and non-negative on
+        // speed in all three windows (+0.19 in the batch-A A/B), so
+        // it is now the compiled-in DEFAULT; GEMMA_CORE_UNTRACKED=0
+        // (or =off) restores the tracked historical behavior.
+        let untracked_on = match std::env::var("GEMMA_CORE_UNTRACKED") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => true,
+        };
+        // DIAGNOSTIC sequence (2026-11-30): concurrent dispatch type
+        // for the token encoder (the ggml-metal configuration whose
+        // A/B cost llama.cpp ~0.46 tok/s in step A1). The scheduler
+        // computes dependency LEVELS from the ops' arena intervals
+        // and inserts explicit buffer barriers between levels; ops
+        // whose accesses are not modeled exactly (DeltaStep,
+        // HeadPrep, prologue matvecs) act as full barriers. Default
+        // OFF; GEMMA_CORE_CONCURRENT=1 enables.
+        let concurrent_on = match std::env::var("GEMMA_CORE_CONCURRENT") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => false,
+        };
+        let splitk_on = match std::env::var("LLM_SPLITK") {
+            Ok(v) => v != "off" && v != "0",
+            Err(_) => true,
+        };
+        let prefill_fp16_mma = match std::env::var("UNDERKEEL_PREFILL_FP32") {
+            Ok(v) => v == "0" || v == "off" || v == "false",
+            Err(_) => true,
+        };
+        if std::env::var("UNDERKEEL_DEBUG").is_ok() {
+            eprintln!("CORE runtime active (device: {})", device.name());
+        }
+        let argmax_buf = device.new_buffer(8192, MTLResourceOptions::StorageModeShared);
+        let batch_buf = device.new_buffer(73728, MTLResourceOptions::StorageModeShared);
+        let splitk_buf = device.new_buffer(
+            2_105_344,
+            MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeUntracked,
+        );
+        Some(Runtime {
+            device,
+            queue,
+            pipes,
+            q4v2_on,
+            q4v3_on,
+            q6v2_on,
+            q6v3_on,
+            q6v5_on,
+            q2v2_on,
+            q2v3_on,
+            keel_pipe: std::cell::RefCell::new(None),  // lazy: (pipeline, rpt)
+            keel_dual_pipe: std::cell::RefCell::new(None),
+            keel_q4_on,
+            keel_q4_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_on,
+            keel_q6k_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q5k_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q5k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q8_0_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q8_0_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_f16_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_f16_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_bf16_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_bf16_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            prefill_fp16_mma,
+            keel_attn_on,
+            arena_private_on,
+            arena_stage: None,
+            embed_q6k: None,
+            argmax_buf,
+            batch_buf,
+            x_ht_buf: None,
+            splitk_buf,
+            splitk_on,
+            untracked_on,
+            concurrent_on,
+            arena: None,
+            arena_cap: 0,
+            arena_cur: 0,
+            act: None,
+            act_cap: 0,
+            act_cur: 0,
+            stage_buf: None,
+            state_buf: None,
+            state_snap: None,
+            graph_key: 0,
+            graph: None,
+            stat_enc: 0.0,
+            stat_wall: 0.0,
+            stat_n: 0,
+        })
+    }
+
+    /// Resource options for every core buffer: shared storage, plus
+    /// untracked hazard mode unless GEMMA_CORE_UNTRACKED=0 opted out.
+    fn buf_opts(&self) -> MTLResourceOptions {
+        let mut opts = MTLResourceOptions::StorageModeShared;
+        if self.untracked_on {
+            opts |= MTLResourceOptions::HazardTrackingModeUntracked;
+        }
+        opts
+    }
+
+    /// (Re)allocate the weight and activation arenas for a model build.
+    /// Called once per model per process in practice; a rebuild (after
+    /// a failed build, or a different model) starts from clean buffers.
+    pub fn begin_model(&mut self, weight_bytes: u64, act_bytes: u64) {
+        let arena_opts = if self.arena_private_on {
+            let mut o = MTLResourceOptions::StorageModePrivate;
+            if self.untracked_on {
+                o |= MTLResourceOptions::HazardTrackingModeUntracked;
+            }
+            o
+        } else {
+            self.buf_opts()
+        };
+        self.arena = Some(self.device.new_buffer(weight_bytes.max(1), arena_opts));
+        self.arena_cap = weight_bytes;
+        self.arena_cur = 0;
+        self.arena_stage = if self.arena_private_on {
+            Some(self.device.new_buffer(64 << 20, MTLResourceOptions::StorageModeShared))
+        } else {
+            None
+        };
+        self.embed_q6k = None;
+        self.act = Some(self.device.new_buffer(act_bytes.max(1), self.buf_opts()));
+        self.act_cap = act_bytes;
+        self.act_cur = 0;
+    }
+
+    /// Free the temporary blit-staging buffer after model weight staging completes.
+    pub fn finish_staging(&mut self) {
+        self.arena_stage = None;
+    }
+
+    /// Register embedding table (Q6_K, Q4_K, Q8_0, or Q4_0) in the weight arena for GPU lookup.
+    pub fn set_embed(&mut self, wemb: TensorRef, hidden: usize, scale: f32) {
+        self.embed_q6k = Some((wemb, hidden, scale));
+    }
+
+    /// Back-compat alias for Gemma's Q6_K embedding registration.
+    pub fn set_embed_q6k(&mut self, wemb: TensorRef, hidden: usize, scale: f32) {
+        self.set_embed(wemb, hidden, scale);
+    }
+
+    /// Stage one weight tensor into the arena (one-time memcpy or chunked blit for Private).
+    pub fn stage(&mut self, bytes: &[u8], fmt: Fmt, rows: u64, cols: u64) -> TensorRef {
+        let off = align256(self.arena_cur);
+        let end = off + bytes.len() as u64;
+        assert!(end <= self.arena_cap, "core arena overflow: {end} > {}", self.arena_cap);
+        let arena = self.arena.as_ref().expect("stage before begin_model");
+        if let Some(stg) = self.arena_stage.as_ref() {
+            let cap = stg.length() as usize;
+            let mut done = 0usize;
+            while done < bytes.len() {
+                let chunk = (bytes.len() - done).min(cap);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr().add(done),
+                        stg.contents() as *mut u8,
+                        chunk,
+                    );
+                }
+                let cmd = self.queue.new_command_buffer();
+                let blit = cmd.new_blit_command_encoder();
+                blit.copy_from_buffer(stg, 0, arena, off + done as u64, chunk as u64);
+                blit.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                done += chunk;
+            }
+        } else {
+            unsafe {
+                let dst = (arena.contents() as *mut u8).add(off as usize);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            }
+        }
+        self.arena_cur = end;
+        TensorRef { off, len: bytes.len() as u64, fmt, rows, cols }
+    }
+
+    /// Allocate one activation slot (byte offset into the act arena).
+    pub fn act_alloc(&mut self, bytes: u64) -> Act {
+        let off = align256(self.act_cur);
+        let end = off + bytes;
+        assert!(end <= self.act_cap, "core act arena overflow: {end} > {}", self.act_cap);
+        self.act_cur = end;
+        off
+    }
+
+    /// True when all three f16-KV pipelines compiled (round 3). The
+    /// state owner checks this before selecting f16 storage.
+    pub fn kv_f16_ok(&self) -> bool {
+        self.pipes.attn_f16.is_some() && self.pipes.attn_prep_f16.is_some() && self.pipes.copy_f16.is_some()
+    }
+
+    pub fn alloc_kv(&self, total_bytes: u64) -> Option<Buffer> {
+        Some(self.device.new_buffer(total_bytes.max(1), self.buf_opts()))
+    }
+
+    pub fn write_act(&self, off: Act, data: &[f32]) {
+        let act = self.act.as_ref().expect("write_act before begin_model");
+        unsafe {
+            let dst = (act.contents() as *mut u8).add(off as usize) as *mut f32;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        }
+    }
+
+    /// Host-read an activation slot (router logits, gate checks).
+    pub fn read_act(&self, off: Act, dst: &mut [f32]) {
+        let act = self.act.as_ref().expect("read_act before begin_model");
+        unsafe {
+            let src = (act.contents() as *const u8).add(off as usize) as *const f32;
+            std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+        }
+    }
+
+    /// Allocate the bounded expert staging buffer (host-visible;
+    /// the driver preads the current layer's experts into it).
+    pub fn begin_stage(&mut self, bytes: u64) {
+        self.stage_buf = Some(self.device.new_buffer(bytes.max(1), self.buf_opts()));
+    }
+
+    /// Raw pointer to the staging buffer (for pread by the driver).
+    pub fn stage_ptr(&self) -> Option<*mut u8> {
+        self.stage_buf.as_ref().map(|b| b.contents() as *mut u8)
+    }
+
+    pub fn stage_len(&self) -> u64 {
+        self.stage_buf.as_ref().map(|b| b.length()).unwrap_or(0)
+    }
+
+    /// Host-read the recurrent-state buffer (op unit checks).
+    pub fn read_state(&self, off: u64, dst: &mut [f32]) {
+        let buf = self.state_buf.as_ref().expect("read_state before begin_state");
+        unsafe {
+            let src = (buf.contents() as *const u8).add(off as usize) as *const f32;
+            std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+        }
+    }
+
+    /// Allocate the recurrent-state buffer, zeroed.
+    pub fn begin_state(&mut self, bytes: u64) {
+        let buf = self.device.new_buffer(bytes.max(1), self.buf_opts());
+        unsafe {
+            std::ptr::write_bytes(buf.contents() as *mut u8, 0, bytes as usize);
+        }
+        self.state_buf = Some(buf);
+    }
+
+    /// Zero the recurrent-state buffer in place (fresh sequence on
+    /// the same staged weights; used by multi-prompt drivers).
+    pub fn zero_state(&self) {
+        let buf = self.state_buf.as_ref().expect("zero_state before begin_state");
+        unsafe {
+            std::ptr::write_bytes(buf.contents() as *mut u8, 0, buf.length() as usize);
+        }
+    }
+
+    /// Snapshot the recurrent-state buffer into a same-size side
+    /// buffer (GPU blit; spec-decode Stage 4 rollback). Allocates
+    /// the side buffer on first use.
+    pub fn snapshot_state(&mut self) {
+        let len = self.state_buf.as_ref().expect("snapshot_state before begin_state").length();
+        if self.state_snap.as_ref().map(|b| b.length()) != Some(len) {
+            self.state_snap = Some(self.device.new_buffer(len.max(1), self.buf_opts()));
+        }
+        let src = self.state_buf.as_ref().unwrap().clone();
+        let dst = self.state_snap.as_ref().unwrap().clone();
+        self.blit_copy(&src, &dst, len);
+    }
+
+    /// Restore the recurrent-state buffer from the snapshot.
+    pub fn restore_state(&mut self) {
+        let src = self.state_snap.as_ref().expect("restore_state before snapshot_state").clone();
+        let dst = self.state_buf.as_ref().expect("restore_state before begin_state").clone();
+        let len = src.length();
+        self.blit_copy(&src, &dst, len);
+    }
+
+    fn blit_copy(&self, src: &Buffer, dst: &Buffer, len: u64) {
+        let cmd = self.queue.new_command_buffer();
+        let blit = cmd.new_blit_command_encoder();
+        blit.copy_from_buffer(src, 0, dst, 0, len);
+        blit.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+    }
+
+    /// Is the Q4_0 v2 kernel active for a matvec of this output size?
+    pub fn q4v2_active(&self, out: usize) -> bool {
+        self.q4v2_on && self.pipes.q4v2.is_some() && out % 8 == 0
+    }
+
+    pub fn q4v3_active(&self, out: usize) -> bool {
+        self.q4v3_on && self.pipes.q4v3.is_some() && out % 8 == 0
+    }
+
+    /// Is the Keel Q4 v1 kernel selected for a plain Q4_0 matvec
+    /// of this output size? (The v1 tiling needs out % 8 == 0;
+    /// other sizes keep the v3/v2/v1 incumbent path.)
+    pub fn keel_q4_active(&self, out: usize) -> bool {
+        self.keel_q4_on && out % 8 == 0
+    }
+
+    /// Lazy per-shape pipeline for the Keel-generated Q4_0
+    /// kernel (src/keel.rs `msl_q4`, statically specialized on
+    /// (rows = out, cols = inn); compiled on first use of a
+    /// shape and cached for the life of the runtime).
+    fn keel_q4_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::q4_matvec_program().msl_q4(rows, cols);
+        let p = pipe(&self.device, &src, "keel_q4_matvec_q4").expect("keel q4 pipeline");
+        if std::env::var("UNDERKEEL_DEBUG").is_ok() {
+            eprintln!("KEEL_Q4 pipe compiled: out={rows} inn={cols}");
+        }
+        self.keel_q4_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    pub fn keel_q6k_active(&self, out: usize) -> bool {
+        self.keel_q6k_on && out % 4 == 0
+    }
+
+    fn keel_q6k_pipe(&self, rows: usize, cols: usize, cap: f32) -> ComputePipelineState {
+        let key = (rows, cols, cap.to_bits());
+        if let Some(p) = self.keel_q6k_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q6k_matvec_program().msl_q6k(rows, cols, cap);
+        let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k").expect("keel q6k pipeline");
+        if std::env::var("UNDERKEEL_DEBUG").is_ok() {
+            eprintln!("KEEL_Q6K pipe compiled: out={rows} inn={cols} cap={cap}");
+        }
+        self.keel_q6k_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    fn keel_q4_b_pipe(&self, rows: usize, cols: usize, k: usize, fp16_act: bool) -> ComputePipelineState {
+        let k_key = if k >= 9 { 64 } else { k };
+        let key = (rows, cols, k_key, if k >= 9 { true } else { fp16_act });
+        if let Some(p) = self.keel_q4_b_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q4_matvec_program().msl_q4_batch(rows, cols, k_key, fp16_act);
+        let p = pipe(&self.device, &src, "keel_q4_matvec_q4_b").expect("keel q4 batch pipeline");
+        self.keel_q4_b_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    fn keel_q6k_b_pipe(&self, rows: usize, cols: usize, cap: f32, k: usize, fp16_act: bool, fp16_mma: bool) -> ComputePipelineState {
+        let k_key = if k >= 9 && fp16_mma { 64 } else { k };
+        let key = (rows, cols, cap.to_bits(), k_key, if k >= 9 && fp16_mma { false } else { fp16_act }, fp16_mma);
+        if let Some(p) = self.keel_q6k_b_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q6k_matvec_program().msl_q6k_batch_ex(rows, cols, cap, k_key, fp16_act, fp16_mma);
+        let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k_b").expect("keel q6k batch pipeline");
+        self.keel_q6k_b_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    fn keel_q4k_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k(rows, cols);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("keel q4k pipeline");
+        self.keel_q4k_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    fn keel_q4k_b_pipe(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> ComputePipelineState {
+        let k_key = if k >= 9 && fp16_mma { 64 } else { k };
+        let key = (rows, cols, k_key, fp16_mma);
+        if let Some(p) = self.keel_q4k_b_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_batch_ex(rows, cols, k_key, fp16_mma);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k_b").expect("keel q4k batch pipeline");
+        self.keel_q4k_b_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    fn keel_q8_0_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q8_0_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::q8_0_matvec_program().msl_q8_0(rows, cols);
+        let p = pipe(&self.device, &src, "keel_q8_0_matvec_q8_0").expect("keel q8_0 pipeline");
+        self.keel_q8_0_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    fn keel_q8_0_b_pipe(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> ComputePipelineState {
+        let k_key = if k >= 9 && fp16_mma { 64 } else { k };
+        let key = (rows, cols, k_key, fp16_mma);
+        if let Some(p) = self.keel_q8_0_b_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q8_0_matvec_program().msl_q8_0_batch_ex(rows, cols, k_key, fp16_mma);
+        let p = pipe(&self.device, &src, "keel_q8_0_matvec_q8_0_b").expect("keel q8_0 batch pipeline");
+        self.keel_q8_0_b_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    fn keel_q5k_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q5k_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::q5k_matvec_program().msl_q5k(rows, cols);
+        let p = pipe(&self.device, &src, "keel_q5k_matvec_q5k").expect("keel q5k pipeline");
+        self.keel_q5k_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    fn keel_q5k_b_pipe(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> ComputePipelineState {
+        let k_key = if k >= 9 && fp16_mma { 64 } else { k };
+        let key = (rows, cols, k_key, fp16_mma);
+        if let Some(p) = self.keel_q5k_b_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q5k_matvec_program().msl_q5k_batch_ex(rows, cols, k_key, fp16_mma);
+        let p = pipe(&self.device, &src, "keel_q5k_matvec_q5k_b").expect("keel q5k batch pipeline");
+        self.keel_q5k_b_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    fn keel_f16_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_f16_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::f16_matvec_program().msl_f16(rows, cols);
+        let p = pipe(&self.device, &src, "keel_f16_matvec_f16").expect("keel f16 pipeline");
+        self.keel_f16_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    fn keel_f16_b_pipe(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> ComputePipelineState {
+        let k_key = if k >= 9 && fp16_mma { 64 } else { k };
+        let key = (rows, cols, k_key, fp16_mma);
+        if let Some(p) = self.keel_f16_b_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::f16_matvec_program().msl_f16_batch_ex(rows, cols, k_key, fp16_mma);
+        let p = pipe(&self.device, &src, "keel_f16_matvec_f16_b").expect("keel f16 batch pipeline");
+        self.keel_f16_b_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    fn keel_bf16_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_bf16_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::bf16_matvec_program().msl_bf16(rows, cols);
+        let p = pipe(&self.device, &src, "keel_bf16_matvec_bf16").expect("keel bf16 pipeline");
+        self.keel_bf16_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    fn keel_bf16_b_pipe(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> ComputePipelineState {
+        let k_key = if k >= 9 && fp16_mma { 64 } else { k };
+        let key = (rows, cols, k_key, fp16_mma);
+        if let Some(p) = self.keel_bf16_b_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::bf16_matvec_program().msl_bf16_batch_ex(rows, cols, k_key, fp16_mma);
+        let p = pipe(&self.device, &src, "keel_bf16_matvec_bf16_b").expect("keel bf16 batch pipeline");
+        self.keel_bf16_b_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    /// Pre-compile all n=1 Keel pipelines for a graph ahead of timed decode.
+    pub fn prewarm_n1_pipes(&self, g: &Graph) {
+        for op in &g.ops {
+            if let Op::Matvec { w, inn, out, pro: Prologue::None, cap, .. } = op {
+                match w.fmt {
+                    Fmt::Q4_0 if self.keel_q4_active(*out) => { let _ = self.keel_q4_pipe(*out, *inn); }
+                    Fmt::Q6_K if self.keel_q6k_active(*out) => { let _ = self.keel_q6k_pipe(*out, *inn, *cap); }
+                    Fmt::Q4_K => { let _ = self.keel_q4k_pipe(*out, *inn); }
+                    Fmt::Q5_K => { let _ = self.keel_q5k_pipe(*out, *inn); }
+                    Fmt::Q8_0 => { let _ = self.keel_q8_0_pipe(*out, *inn); }
+                    Fmt::F16 => { let _ = self.keel_f16_pipe(*out, *inn); }
+                    Fmt::BF16 => { let _ = self.keel_bf16_pipe(*out, *inn); }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Is the Q6_K v2 kernel active for a matvec of this output size?
+    pub fn q6k_v2_active(&self, out: usize) -> bool {
+        self.q6v2_on && self.pipes.q6v2.is_some() && out % 8 == 0
+    }
+
+    pub fn q6k_v3_active(&self, out: usize) -> bool {
+        self.q6v3_on && self.pipes.q6v3.is_some() && out % 8 == 0
+    }
+
+    pub fn q6k_v5_active(&self, out: usize) -> bool {
+        self.q6v5_on && self.pipes.q6v5.is_some() && out % 4 == 0
+    }
+
+    fn resolve(&self, kv: &KvState, addr: Addr) -> (Buffer, u64) {
+        match addr {
+            Addr::Act(off) => (self.act.as_ref().expect("act arena").clone(), off),
+            Addr::KvK(l) => (kv.buf.as_ref().expect("kv buffer").clone(), kv.k_off[l]),
+            Addr::KvV(l) => (kv.buf.as_ref().expect("kv buffer").clone(), kv.v_off[l]),
+        }
+    }
+
+    /// Pre-encode support audit: every op/prologue in the graph must be
+    /// encodable by this runtime, so a decline never happens mid-token.
+    fn graph_supported(&self, g: &Graph) -> bool {
+        self.ops_supported(&g.ops)
+    }
+
+    /// Support audit over an op slice (whole graphs and segments).
+    pub fn ops_supported(&self, ops: &[Op]) -> bool {
+        for op in ops {
+            match op {
+                Op::Matvec { w, inn, out, pro, .. } => {
+                    match pro {
+                        Prologue::None => {}
+                        // An Rms prologue has no fallback: the norm
+                        // stage does not exist in the graph, so the
+                        // v2r kernel must be live for this shape.
+                        Prologue::Rms { .. } => match w.fmt {
+                            Fmt::Q4_0 => {
+                                if !(self.q4v2_on && self.pipes.q4v2r.is_some() && *out % 8 == 0) {
+                                    return false;
+                                }
+                            }
+                            Fmt::Q6_K => {
+                                if !(self.q6v2_on && self.pipes.q6v2r.is_some() && *out % 8 == 0) {
+                                    return false;
+                                }
+                            }
+                            Fmt::Q4_K | Fmt::Q5_K | Fmt::Q8_0 | Fmt::F16 | Fmt::BF16 => return false,
+                            Fmt::MlxQ4 => return false,
+                            Fmt::MlxQ2 => return false,
+                            Fmt::F32 => return false,
+                        },
+                        Prologue::ActPair { .. } => {
+                            if w.fmt != Fmt::Q4_0
+                                || !(self.q4v2_on && self.pipes.q4v2a.is_some() && *out % 8 == 0)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    match w.fmt {
+                        Fmt::Q4_0 => {
+                            // The v1 fallback kernel's partials array is
+                            // 512 wide: blocks (inn/32) must fit when
+                            // neither v2 nor v3 is active for this shape.
+                            if !self.keel_q4_active(*out) && !self.q4v2_active(*out) && !self.q4v3_active(*out) && *inn / 32 > 512 {
+                                return false;
+                            }
+                        }
+                        Fmt::Q4_K | Fmt::Q5_K => {
+                            if *inn % 256 != 0 {
+                                return false;
+                            }
+                        }
+                        Fmt::Q8_0 | Fmt::F16 | Fmt::BF16 => {
+                            if *inn % 32 != 0 {
+                                return false;
+                            }
+                        }
+                        Fmt::Q6_K => {}
+                        Fmt::F32 => return false,
+                        Fmt::MlxQ4 => return false,
+                        Fmt::MlxQ2 => return false,
+                    }
+                }
+                Op::StdPrep { .. } => {
+                    if self.pipes.std_prep.is_none() {
+                        return false;
+                    }
+                }
+                Op::ResNorm { .. } => {
+                    if self.pipes.res_norm.is_none() {
+                        return false;
+                    }
+                }
+                Op::AddBias { .. } => {
+                    if self.pipes.add_bias.is_none() {
+                        return false;
+                    }
+                }
+                Op::Attn { prep, .. } => {
+                    if prep.is_some() && self.pipes.attn_prep.is_none() {
+                        return false;
+                    }
+                }
+                Op::MatvecMlx { w, buf, .. } => {
+                    let ok = match w.fmt {
+                        Fmt::MlxQ4 => self.pipes.mlxq4.is_some(),
+                        Fmt::MlxQ2 => {
+                            self.pipes.mlxq2.is_some()
+                                || (self.q2v2_on && self.pipes.mlxq2v2.is_some())
+                                || (self.q2v3_on && self.pipes.mlxq2v3.is_some())
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    if *buf == WBuf::Stage && self.stage_buf.is_none() {
+                        return false;
+                    }
+                }
+                Op::DeltaStep { .. } => {
+                    if self.pipes.delta_conv.is_none()
+                        || self.pipes.delta_norm_qk.is_none()
+                        || self.pipes.delta_step.is_none()
+                        || self.pipes.delta_gnorm.is_none()
+                        || self.state_buf.is_none()
+                    {
+                        return false;
+                    }
+                }
+                Op::KeelDual { gw, gs, gb, uw, us, ub, .. } => {
+                    if gw.fmt != Fmt::MlxQ2
+                        || gs.fmt != Fmt::MlxQ2
+                        || gb.fmt != Fmt::MlxQ2
+                        || uw.fmt != Fmt::MlxQ2
+                        || us.fmt != Fmt::MlxQ2
+                        || ub.fmt != Fmt::MlxQ2
+                    {
+                        return false;
+                    }
+                }
+                Op::KeelMlp { gw, gs, uw, us, .. } => {
+                    if gw.fmt != Fmt::MlxQ2
+                        || gs.fmt != Fmt::MlxQ2
+                        || uw.fmt != Fmt::MlxQ2
+                        || us.fmt != Fmt::MlxQ2
+                    {
+                        return false;
+                    }
+                }
+                Op::MatvecMlxB { w, buf, k, .. } => {
+                    // The batched kernel exists only for MlxQ2.
+                    if w.fmt != Fmt::MlxQ2 || *k == 0 || *k > 8 || self.pipes.mlxq2b.is_none() {
+                        return false;
+                    }
+                    if *buf == WBuf::Stage && self.stage_buf.is_none() {
+                        return false;
+                    }
+                }
+                Op::DeltaStepB { .. } => {
+                    if self.pipes.delta_conv.is_none()
+                        || self.pipes.delta_norm_qk.is_none()
+                        || self.pipes.delta_step.is_none()
+                        || self.pipes.delta_gnorm.is_none()
+                        || self.state_buf.is_none()
+                    {
+                        return false;
+                    }
+                }
+                Op::HeadPrepB { .. } => {
+                    if self.pipes.head_prep.is_none() {
+                        return false;
+                    }
+                }
+                Op::AttnB { .. } => {
+                    if self.pipes.attnb.is_none() {
+                        return false;
+                    }
+                }
+                Op::HeadPrep { .. } => {
+                    if self.pipes.head_prep.is_none() {
+                        return false;
+                    }
+                }
+                Op::GateMul { .. } => {
+                    if self.pipes.gate_mul.is_none() {
+                        return false;
+                    }
+                }
+                Op::SiluMul { .. } => {
+                    if self.pipes.silu_mul.is_none() {
+                        return false;
+                    }
+                }
+                Op::ScaleSigmoid { .. } => {
+                    if self.pipes.scale_sigmoid.is_none() {
+                        return false;
+                    }
+                }
+                Op::Fma { .. } => {
+                    if self.pipes.fma.is_none() {
+                        return false;
+                    }
+                }
+                Op::Zero { .. } => {
+                    if self.pipes.zero.is_none() {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Encode and run one token from the graph; returns the logits.
+    pub fn encode_token(&mut self, g: &Graph, kv: &KvState, pos: usize) -> Option<Vec<f32>> {
+        if !self.encode_segment(&g.ops, kv, pos) {
+            return None;
+        }
+        let act = self.act.as_ref()?;
+        let mut out = vec![0f32; g.vocab];
+        read_buffer_f32(act, g.logits, &mut out);
+        Some(out)
+    }
+
+    /// Encode and run one token + 2-stage GPU argmax in ONE command buffer;
+    /// reads back only 4 bytes (the winning token id), avoiding the 1 MB CPU
+    /// logits copy and scan on greedy decode.
+    pub fn encode_token_argmax(&mut self, g: &Graph, kv: &KvState, pos: usize) -> Option<u32> {
+        let p1 = self.pipes.argmax_p1.as_ref()?;
+        let p2 = self.pipes.argmax_p2.as_ref()?;
+        if kv.buf.is_none() || !self.ops_supported(&g.ops) {
+            return None;
+        }
+        let act = self.act.as_ref()?;
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            for op in &g.ops {
+                self.encode_op(&enc, op, kv, pos);
+            }
+            #[repr(C)]
+            struct P { n: u32 }
+            let prm = P { n: g.vocab as u32 };
+            enc.set_compute_pipeline_state(p1);
+            enc.set_buffer(0, Some(act), g.logits);
+            enc.set_buffer(1, Some(&self.argmax_buf), 0);
+            enc.set_buffer(2, Some(&self.argmax_buf), 1024);
+            enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(
+                MTLSize { width: 256, height: 1, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            enc.set_compute_pipeline_state(p2);
+            enc.set_buffer(0, Some(&self.argmax_buf), 0);
+            enc.set_buffer(1, Some(&self.argmax_buf), 1024);
+            enc.set_buffer(2, Some(&self.argmax_buf), 2048);
+            enc.dispatch_thread_groups(
+                MTLSize { width: 1, height: 1, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        cmd.commit();
+        cmd.wait_until_completed();
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += 1;
+        let ptr = unsafe { (self.argmax_buf.contents() as *const u8).add(2048) as *const u32 };
+        Some(unsafe { *ptr })
+    }
+
+    /// Zero-bubble pipelined greedy decode: runs `count` consecutive decode tokens
+    /// entirely on GPU (GPU Q6_K embedding lookup reading `cur_id` + graph ops +
+    /// 2-stage GPU argmax writing `cur_id` and `out_ids[step]`), batched into
+    /// async-committed Metal command buffers (default 8 tokens/CB) so GPU stays
+    /// 100% saturated with zero CPU-GPU sync bubbles between tokens.
+    /// Returns the `count` generated tokens `[first_tok, pred_0, ..., pred_{count-2}]`.
+    fn embed_1_spec(&self, wemb: TensorRef, hidden: usize) -> Option<(ComputePipelineState, u32, u64)> {
+        match wemb.fmt {
+            Fmt::Q6_K if hidden % 256 == 0 => Some((self.pipes.embed_q6k.as_ref()?.clone(), (hidden / 256) as u32, 64)),
+            Fmt::Q4_K if hidden % 256 == 0 => Some((self.pipes.embed_q4k.as_ref()?.clone(), (hidden / 256) as u32, 128)),
+            Fmt::Q5_K if hidden % 256 == 0 => Some((self.pipes.embed_q5k.as_ref()?.clone(), (hidden / 256) as u32, 128)),
+            Fmt::Q8_0 if hidden % 32 == 0 => Some((self.pipes.embed_q8_0.as_ref()?.clone(), (hidden / 32) as u32, 32)),
+            Fmt::Q4_0 if hidden % 32 == 0 => Some((self.pipes.embed_q4_0.as_ref()?.clone(), (hidden / 32) as u32, 16)),
+            Fmt::F16 if hidden % 32 == 0 => Some((self.pipes.embed_f16.as_ref()?.clone(), (hidden / 32) as u32, 32)),
+            Fmt::BF16 if hidden % 32 == 0 => Some((self.pipes.embed_bf16.as_ref()?.clone(), (hidden / 32) as u32, 32)),
+            _ => None,
+        }
+    }
+
+    fn embed_b_spec(&self, wemb: TensorRef, hidden: usize) -> Option<(ComputePipelineState, u32, u64)> {
+        match wemb.fmt {
+            Fmt::Q6_K if hidden % 256 == 0 => Some((self.pipes.embed_q6k_b.as_ref()?.clone(), (hidden / 256) as u32, 64)),
+            Fmt::Q4_K if hidden % 256 == 0 => Some((self.pipes.embed_q4k_b.as_ref()?.clone(), (hidden / 256) as u32, 128)),
+            Fmt::Q5_K if hidden % 256 == 0 => Some((self.pipes.embed_q5k_b.as_ref()?.clone(), (hidden / 256) as u32, 128)),
+            Fmt::Q8_0 if hidden % 32 == 0 => Some((self.pipes.embed_q8_0_b.as_ref()?.clone(), (hidden / 32) as u32, 32)),
+            Fmt::Q4_0 if hidden % 32 == 0 => Some((self.pipes.embed_q4_0_b.as_ref()?.clone(), (hidden / 32) as u32, 16)),
+            Fmt::F16 if hidden % 32 == 0 => Some((self.pipes.embed_f16_b.as_ref()?.clone(), (hidden / 32) as u32, 32)),
+            Fmt::BF16 if hidden % 32 == 0 => Some((self.pipes.embed_bf16_b.as_ref()?.clone(), (hidden / 32) as u32, 32)),
+            _ => None,
+        }
+    }
+
+    /// Run a single token forward with GPU embedding lookup + GPU argmax (zero CPU embedding copy).
+    pub fn encode_token_gpu_embed_argmax(
+        &mut self,
+        g: &Graph,
+        kv: &KvState,
+        pos: usize,
+        tok: u32,
+    ) -> Option<u32> {
+        self.arena_stage = None;
+        let p1 = self.pipes.argmax_p1.as_ref()?;
+        let p2 = self.pipes.argmax_p2.as_ref()?;
+        let (wemb, hidden, scale) = self.embed_q6k?;
+        let (p_emb, emb_blocks, emb_nt) = self.embed_1_spec(wemb, hidden)?;
+        if kv.buf.is_none() || pos >= kv.cap || !self.ops_supported(&g.ops) {
+            return None;
+        }
+        let arena = self.arena.as_ref()?;
+        let act = self.act.as_ref()?;
+        unsafe {
+            let dst = (self.argmax_buf.contents() as *mut u8).add(2048) as *mut u32;
+            *dst = tok;
+        }
+        #[repr(C)]
+        struct EmbedP { base_off: u64, blocks: u32, scale: f32 }
+        #[repr(C)]
+        struct ArgP { n: u32 }
+        let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
+        let arg_prm = ArgP { n: g.vocab as u32 };
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&p_emb);
+            enc.set_buffer(0, Some(arena), 0);
+            enc.set_buffer(1, Some(&self.argmax_buf), 2048);
+            enc.set_buffer(2, Some(act), g.x);
+            enc.set_bytes(3, std::mem::size_of::<EmbedP>() as u64, &emb_prm as *const EmbedP as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(
+                MTLSize { width: emb_blocks as u64, height: 1, depth: 1 },
+                MTLSize { width: emb_nt, height: 1, depth: 1 },
+            );
+            for op in &g.ops {
+                self.encode_op(&enc, op, kv, pos);
+            }
+            enc.set_compute_pipeline_state(p1);
+            enc.set_buffer(0, Some(act), g.logits);
+            enc.set_buffer(1, Some(&self.argmax_buf), 0);
+            enc.set_buffer(2, Some(&self.argmax_buf), 1024);
+            enc.set_bytes(3, std::mem::size_of::<ArgP>() as u64, &arg_prm as *const ArgP as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(
+                MTLSize { width: 256, height: 1, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            enc.set_compute_pipeline_state(p2);
+            enc.set_buffer(0, Some(&self.argmax_buf), 0);
+            enc.set_buffer(1, Some(&self.argmax_buf), 1024);
+            enc.set_buffer(2, Some(&self.argmax_buf), 2048);
+            enc.dispatch_thread_groups(
+                MTLSize { width: 1, height: 1, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        cmd.commit();
+        cmd.wait_until_completed();
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += 1;
+        let tok_out = unsafe { *((self.argmax_buf.contents() as *const u8).add(2048) as *const u32) };
+        Some(tok_out)
+    }
+
+    /// Run a single token forward with GPU embedding lookup and return a zero-copy
+    /// `&[f32]` logits slice directly from unified memory (for temperature/top-p/min-p sampling).
+    pub fn encode_token_gpu_embed_logits(
+        &mut self,
+        g: &Graph,
+        kv: &KvState,
+        pos: usize,
+        tok: u32,
+    ) -> Option<&[f32]> {
+        self.arena_stage = None;
+        let (wemb, hidden, scale) = self.embed_q6k?;
+        let (p_emb, emb_blocks, emb_nt) = self.embed_1_spec(wemb, hidden)?;
+        if kv.buf.is_none() || pos >= kv.cap || !self.ops_supported(&g.ops) {
+            return None;
+        }
+        let arena = self.arena.as_ref()?;
+        let act = self.act.as_ref()?;
+        unsafe {
+            let dst = (self.argmax_buf.contents() as *mut u8).add(2048) as *mut u32;
+            *dst = tok;
+        }
+        #[repr(C)]
+        struct EmbedP { base_off: u64, blocks: u32, scale: f32 }
+        let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&p_emb);
+            enc.set_buffer(0, Some(arena), 0);
+            enc.set_buffer(1, Some(&self.argmax_buf), 2048);
+            enc.set_buffer(2, Some(act), g.x);
+            enc.set_bytes(3, std::mem::size_of::<EmbedP>() as u64, &emb_prm as *const EmbedP as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(
+                MTLSize { width: emb_blocks as u64, height: 1, depth: 1 },
+                MTLSize { width: emb_nt, height: 1, depth: 1 },
+            );
+            for op in &g.ops {
+                self.encode_op(&enc, op, kv, pos);
+            }
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        cmd.commit();
+        cmd.wait_until_completed();
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += 1;
+        let act_ref = self.act.as_ref()?;
+        let ptr = unsafe { (act_ref.contents() as *const u8).add(g.logits as usize) as *const f32 };
+        Some(unsafe { std::slice::from_raw_parts(ptr, g.vocab) })
+    }
+
+    pub fn encode_tokens_greedy_async(
+        &mut self,
+        g: &Graph,
+        kv: &KvState,
+        start_pos: usize,
+        first_tok: u32,
+        count: usize,
+    ) -> Option<Vec<u32>> {
+        self.arena_stage = None;
+        if count == 0 || count > 1024 || start_pos + count > kv.cap {
+            return None;
+        }
+        let p1 = self.pipes.argmax_p1.as_ref()?;
+        let p2s = self.pipes.argmax_p2_slot.as_ref()?;
+        let (wemb, hidden, scale) = self.embed_q6k?;
+        let (p_emb, emb_blocks, emb_nt) = self.embed_1_spec(wemb, hidden)?;
+        if kv.buf.is_none() || !self.ops_supported(&g.ops) {
+            return None;
+        }
+        let arena = self.arena.as_ref()?;
+        let act = self.act.as_ref()?;
+
+        // Seed cur_id = first_tok (4 bytes)
+        unsafe {
+            let dst = (self.argmax_buf.contents() as *mut u8).add(2048) as *mut u32;
+            *dst = first_tok;
+        }
+
+        let chunk: usize = std::env::var("GEMMA_ASYNC_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16)
+            .clamp(1, 64);
+
+        #[repr(C)]
+        struct EmbedP { base_off: u64, blocks: u32, scale: f32 }
+        #[repr(C)]
+        struct ArgP { n: u32 }
+        #[repr(C)]
+        struct SlotP { slot: u32 }
+
+        let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
+        let arg_prm = ArgP { n: g.vocab as u32 };
+
+        let t_wall0 = std::time::Instant::now();
+        let mut last_cmd: Option<CommandBuffer> = None;
+        let mut step = 0usize;
+        while step < count {
+            let end = (step + chunk).min(count);
+            let t_enc0 = std::time::Instant::now();
+            let cmd = self.queue.new_command_buffer().to_owned();
+            {
+                let enc = cmd.new_compute_command_encoder();
+                for s in step..end {
+                    let pos = start_pos + s;
+                    // 1. GPU embedding lookup reading cur_id at argmax_buf[2048]
+                    enc.set_compute_pipeline_state(&p_emb);
+                    enc.set_buffer(0, Some(arena), 0);
+                    enc.set_buffer(1, Some(&self.argmax_buf), 2048);
+                    enc.set_buffer(2, Some(act), g.x);
+                    enc.set_bytes(3, std::mem::size_of::<EmbedP>() as u64, &emb_prm as *const EmbedP as *const std::ffi::c_void);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: emb_blocks as u64, height: 1, depth: 1 },
+                        MTLSize { width: emb_nt, height: 1, depth: 1 },
+                    );
+                    // 2. Full transformer forward graph at `pos`
+                    for op in &g.ops {
+                        self.encode_op(&enc, op, kv, pos);
+                    }
+                    // 3. 2-stage GPU argmax -> updates cur_id and out_ids[s]
+                    enc.set_compute_pipeline_state(p1);
+                    enc.set_buffer(0, Some(act), g.logits);
+                    enc.set_buffer(1, Some(&self.argmax_buf), 0);
+                    enc.set_buffer(2, Some(&self.argmax_buf), 1024);
+                    enc.set_bytes(3, std::mem::size_of::<ArgP>() as u64, &arg_prm as *const ArgP as *const std::ffi::c_void);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: 256, height: 1, depth: 1 },
+                        MTLSize { width: 256, height: 1, depth: 1 },
+                    );
+                    let slot_prm = SlotP { slot: s as u32 };
+                    enc.set_compute_pipeline_state(p2s);
+                    enc.set_buffer(0, Some(&self.argmax_buf), 0);
+                    enc.set_buffer(1, Some(&self.argmax_buf), 1024);
+                    enc.set_buffer(2, Some(&self.argmax_buf), 2048);
+                    enc.set_buffer(3, Some(&self.argmax_buf), 4096);
+                    enc.set_bytes(4, std::mem::size_of::<SlotP>() as u64, &slot_prm as *const SlotP as *const std::ffi::c_void);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: 1, height: 1, depth: 1 },
+                        MTLSize { width: 256, height: 1, depth: 1 },
+                    );
+                }
+                enc.end_encoding();
+            }
+            self.stat_enc += t_enc0.elapsed().as_secs_f64();
+            cmd.commit();
+            last_cmd = Some(cmd);
+            step = end;
+        }
+        if let Some(cmd) = last_cmd {
+            cmd.wait_until_completed();
+        }
+        self.stat_wall += t_wall0.elapsed().as_secs_f64();
+        self.stat_n += count as u64;
+
+        let mut out = Vec::with_capacity(count);
+        out.push(first_tok);
+        let preds = unsafe {
+            std::slice::from_raw_parts((self.argmax_buf.contents() as *const u8).add(4096) as *const u32, count)
+        };
+        if count > 1 {
+            out.extend_from_slice(&preds[..count - 1]);
+        }
+        Some(out)
+    }
+
+    /// Read the final prediction (`preds[count - 1]`) written by the most recent
+    /// `encode_tokens_greedy_async(..., count)` call.
+    pub fn last_async_pred(&self, count: usize) -> u32 {
+        unsafe {
+            let base = (self.argmax_buf.contents() as *const u8).add(4096) as *const u32;
+            *base.add(count - 1)
+        }
+    }
+
+    /// Run `draft_n` greedy draft steps in ONE Metal command buffer starting from
+    /// `cur_tok` at `start_pos`, with optional 1-token KV catch-up (`catchup_tok`
+    /// at `start_pos - 1`, skipping `lm_head` + `argmax`).
+    /// Returns `[cur_tok, draft_1, ..., draft_{draft_n}]` (length `draft_n + 1`).
+    pub fn encode_draft_k(
+        &mut self,
+        g: &Graph,
+        kv: &KvState,
+        start_pos: usize,
+        catchup_tok: Option<u32>,
+        cur_tok: u32,
+        draft_n: usize,
+    ) -> Option<Vec<u32>> {
+        self.arena_stage = None;
+        if draft_n == 0 || draft_n > 8 || start_pos + draft_n > kv.cap {
+            return None;
+        }
+        let p1 = self.pipes.argmax_p1.as_ref()?;
+        let p2s = self.pipes.argmax_p2_slot.as_ref()?;
+        let (wemb, hidden, scale) = self.embed_q6k?;
+        let (p_emb, emb_blocks, emb_nt) = self.embed_1_spec(wemb, hidden)?;
+        if kv.buf.is_none() || !self.ops_supported(&g.ops) {
+            return None;
+        }
+        let arena = self.arena.as_ref()?;
+        let act = self.act.as_ref()?;
+        unsafe {
+            let base = (self.argmax_buf.contents() as *mut u8).add(2048) as *mut u32;
+            if let Some(ct) = catchup_tok {
+                *base = ct;
+                *base.add(1) = cur_tok;
+            } else {
+                *base = cur_tok;
+            }
+        }
+        #[repr(C)]
+        struct EmbedP { base_off: u64, blocks: u32, scale: f32 }
+        #[repr(C)]
+        struct ArgP { n: u32 }
+        #[repr(C)]
+        struct SlotP { slot: u32 }
+        let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
+        let arg_prm = ArgP { n: g.vocab as u32 };
+
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            // Optional 1-token KV catch-up at start_pos - 1 (skip lm_head & argmax!)
+            if catchup_tok.is_some() {
+                let cpos = start_pos - 1;
+                enc.set_compute_pipeline_state(&p_emb);
+                enc.set_buffer(0, Some(arena), 0);
+                enc.set_buffer(1, Some(&self.argmax_buf), 2048);
+                enc.set_buffer(2, Some(act), g.x);
+                enc.set_bytes(3, std::mem::size_of::<EmbedP>() as u64, &emb_prm as *const _ as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: emb_blocks as u64, height: 1, depth: 1 },
+                    MTLSize { width: emb_nt, height: 1, depth: 1 },
+                );
+                for op in &g.ops {
+                    if let Op::Matvec { y, .. } = op {
+                        if *y == g.logits {
+                            continue;
+                        }
+                    }
+                    self.encode_op(&enc, op, kv, cpos);
+                }
+            }
+            for s in 0..draft_n {
+                let pos = start_pos + s;
+                let tok_off: u64 = if s == 0 && catchup_tok.is_some() { 2052 } else { 2048 };
+                enc.set_compute_pipeline_state(&p_emb);
+                enc.set_buffer(0, Some(arena), 0);
+                enc.set_buffer(1, Some(&self.argmax_buf), tok_off);
+                enc.set_buffer(2, Some(act), g.x);
+                enc.set_bytes(3, std::mem::size_of::<EmbedP>() as u64, &emb_prm as *const _ as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: emb_blocks as u64, height: 1, depth: 1 },
+                    MTLSize { width: emb_nt, height: 1, depth: 1 },
+                );
+                for op in &g.ops {
+                    self.encode_op(&enc, op, kv, pos);
+                }
+                enc.set_compute_pipeline_state(p1);
+                enc.set_buffer(0, Some(act), g.logits);
+                enc.set_buffer(1, Some(&self.argmax_buf), 0);
+                enc.set_buffer(2, Some(&self.argmax_buf), 1024);
+                enc.set_bytes(3, std::mem::size_of::<ArgP>() as u64, &arg_prm as *const _ as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: 256, height: 1, depth: 1 },
+                    MTLSize { width: 256, height: 1, depth: 1 },
+                );
+                let slot_prm = SlotP { slot: s as u32 };
+                enc.set_compute_pipeline_state(p2s);
+                enc.set_buffer(0, Some(&self.argmax_buf), 0);
+                enc.set_buffer(1, Some(&self.argmax_buf), 1024);
+                enc.set_buffer(2, Some(&self.argmax_buf), 2048);
+                enc.set_buffer(3, Some(&self.argmax_buf), 4096);
+                enc.set_bytes(4, std::mem::size_of::<SlotP>() as u64, &slot_prm as *const _ as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: 1, height: 1, depth: 1 },
+                    MTLSize { width: 256, height: 1, depth: 1 },
+                );
+            }
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        cmd.commit();
+        cmd.wait_until_completed();
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += (draft_n + catchup_tok.is_some() as usize) as u64;
+
+        let preds = unsafe {
+            std::slice::from_raw_parts((self.argmax_buf.contents() as *const u8).add(4096) as *const u32, draft_n)
+        };
+        let mut out = Vec::with_capacity(draft_n + 1);
+        out.push(cur_tok);
+        out.extend_from_slice(preds);
+        Some(out)
+    }
+
+    /// Read the 2nd-best token IDs captured by `argmax_p2_slot` during the most recent `encode_draft_k`.
+    pub fn last_draft_top2(&self, draft_n: usize) -> Vec<u32> {
+        unsafe {
+            std::slice::from_raw_parts(
+                (self.argmax_buf.contents() as *const u8).add(4096 + 512 * 4) as *const u32,
+                draft_n,
+            )
+            .to_vec()
+        }
+    }
+
+    /// Pre-compile batched Keel pipelines for batch sizes `ks` ahead of timed decode.
+    pub fn prewarm_batch_pipes(&self, g: &Graph, ks: &[usize]) {
+        let fp16_act = std::env::var("GEMMA_BATCH_FP16")
+            .map(|v| v != "0" && v != "off")
+            .unwrap_or(false);
+        let max_k = if self.prefill_fp16_mma { 512 } else { 32 };
+        for &k in ks {
+            if k < 2 || k > max_k { continue; }
+            for op in &g.ops {
+                if let Op::Matvec { w, inn, out, pro: Prologue::None, cap, .. } = op {
+                    match w.fmt {
+                        Fmt::Q4_0 if (k >= 9 && self.prefill_fp16_mma && inn % 32 == 0) || (k <= 8 && inn % 256 == 0 && out % 16 == 0) => {
+                            let _ = self.keel_q4_b_pipe(*out, *inn, k, fp16_act);
+                        }
+                        Fmt::Q6_K if inn % 256 == 0 && out % 4 == 0 && (k >= 5 || out % 8 == 0) => {
+                            let _ = self.keel_q6k_b_pipe(*out, *inn, *cap, k, fp16_act, self.prefill_fp16_mma);
+                        }
+                        Fmt::Q4_K if inn % 256 == 0 => {
+                            let _ = self.keel_q4k_b_pipe(*out, *inn, k, self.prefill_fp16_mma);
+                        }
+                        Fmt::Q5_K if inn % 256 == 0 => {
+                            let _ = self.keel_q5k_b_pipe(*out, *inn, k, self.prefill_fp16_mma);
+                        }
+                        Fmt::Q8_0 if inn % 32 == 0 => {
+                            let _ = self.keel_q8_0_b_pipe(*out, *inn, k, self.prefill_fp16_mma);
+                        }
+                        Fmt::F16 if inn % 32 == 0 => {
+                            let _ = self.keel_f16_b_pipe(*out, *inn, k, self.prefill_fp16_mma);
+                        }
+                        Fmt::BF16 if inn % 32 == 0 => {
+                            let _ = self.keel_bf16_b_pipe(*out, *inn, k, self.prefill_fp16_mma);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Batched Metal forward for `k` tokens (`k` in 2..=8) starting at `start_pos`.
+    /// Works for Gemma-4 AND standard Transformers (Llama / Qwen2 / Qwen3 / Mistral).
+    /// Appends all `k` KV entries causally (`pos = start_pos..start_pos+k-1`).
+    /// - `all_logits = false` (batched prefill): runs `lm_head` (`*y == g.logits`) + argmax
+    ///   ONLY on the final token `k - 1`, returning `vec![pred_last]`.
+    /// - `all_logits = true` (speculative `verify(k)`): runs batched `lm_head` + argmax
+    ///   on all `k` positions, returning `vec![pred_0, ..., pred_{k-1}]`.
+    pub fn encode_batch_greedy(
+        &mut self,
+        g: &Graph,
+        kv: &KvState,
+        start_pos: usize,
+        tokens: &[u32],
+        all_logits: bool,
+    ) -> Option<Vec<u32>> {
+        self.encode_batch_greedy_ex(g, kv, start_pos, tokens, all_logits, 0, 0)
+    }
+
+    /// Extended batched Metal forward supporting:
+    /// - `f32` and `f16` KV cache
+    /// - Unlimited context length (`attn_flash_b` / `attn_flash_b_f16`, no 2048 ceiling)
+    /// - Optional Tree-Attention speculative verification (`pos_offs` 8x4-bit RoPE depths,
+    ///   `tree_mask` 8x8-bit intra-batch causal bitmask).
+    pub fn encode_batch_greedy_ex(
+        &mut self,
+        g: &Graph,
+        kv: &KvState,
+        start_pos: usize,
+        tokens: &[u32],
+        all_logits: bool,
+        pos_offs: u32,
+        tree_mask: u64,
+    ) -> Option<Vec<u32>> {
+        self.arena_stage = None;
+        let k = tokens.len();
+        let max_k = if self.prefill_fp16_mma { 512 } else { 32 };
+        if k < 2 || k > max_k || (all_logits && k > 8) || kv.buf.is_none() || start_pos + k > kv.cap {
+            return None;
+        }
+        let (wemb, hidden, scale) = self.embed_q6k?;
+        let (p_emb, emb_blocks, emb_nt) = self.embed_b_spec(wemb, hidden)?;
+        let p_rms = self.pipes.rms_b.as_ref()?;
+        let p_prep = self.pipes.prep_b.as_ref()?;
+        let p_std_prep = match kv.kv_fmt {
+            KvFmt::F32 => self.pipes.std_prep_b.as_ref()?,
+            KvFmt::F16 => self.pipes.std_prep_b_f16.as_ref()?,
+            KvFmt::Q8_0 => self.pipes.std_prep_b_q8.as_ref()?,
+        };
+        let p_attn = match kv.kv_fmt {
+            KvFmt::F32 => self.pipes.attn_flash_b.as_ref()?,
+            KvFmt::F16 => self.pipes.attn_flash_b_f16.as_ref()?,
+            KvFmt::Q8_0 => self.pipes.attn_flash_b_q8.as_ref()?,
+        };
+        let p_attn_qt = match kv.kv_fmt {
+            KvFmt::F32 => self.pipes.attn_flash_qt_f32.as_ref(),
+            KvFmt::F16 => self.pipes.attn_flash_qt_f16.as_ref(),
+            KvFmt::Q8_0 => self.pipes.attn_flash_qt_q8.as_ref(),
+        };
+        let p_attn_mma_128 = match kv.kv_fmt {
+            KvFmt::F32 => self.pipes.attn_fa2_mma_f32_128.as_ref(),
+            KvFmt::F16 => self.pipes.attn_fa2_mma_f16_128.as_ref(),
+            KvFmt::Q8_0 => self.pipes.attn_fa2_mma_q8_128.as_ref(),
+        };
+        let p_attn_mma_64 = match kv.kv_fmt {
+            KvFmt::F32 => self.pipes.attn_fa2_mma_f32_64.as_ref(),
+            KvFmt::F16 => self.pipes.attn_fa2_mma_f16_64.as_ref(),
+            KvFmt::Q8_0 => self.pipes.attn_fa2_mma_q8_64.as_ref(),
+        };
+        let p_f32_to_f16_t = self.pipes.f32_to_f16_t.as_ref();
+        let p_chain = self.pipes.chain_b.as_ref()?;
+        let p_tn = self.pipes.tail_norm_b.as_ref()?;
+        let p_rn = self.pipes.res_norm_b.as_ref()?;
+        let p_ab = self.pipes.add_bias_b.as_ref()?;
+        let p_act = self.pipes.act_b.as_ref()?;
+        let p_silu = self.pipes.silu_mul_b.as_ref()?;
+        let p_a1 = self.pipes.argmax_p1_b.as_ref()?;
+        let p_a2 = self.pipes.argmax_p2_b.as_ref()?;
+        // Pre-validate every op in the graph is batch-supported
+        for op in &g.ops {
+            match op {
+                Op::Prep { .. } => {
+                    if kv.kv_fmt != KvFmt::F32 {
+                        return None;
+                    }
+                }
+                Op::RmsNorm { rows: 1, .. }
+                | Op::StdPrep { .. }
+                | Op::Attn { prep: None, .. }
+                | Op::Chain { .. }
+                | Op::TailNorm { .. }
+                | Op::ResNorm { .. }
+                | Op::AddBias { .. }
+                | Op::Act { .. }
+                | Op::SiluMul { .. } => {}
+                Op::Matvec { w, inn, out, pro: Prologue::None, .. } => match w.fmt {
+                    Fmt::Q4_0 => {
+                        if k >= 9 {
+                            if !self.prefill_fp16_mma || inn % 32 != 0 {
+                                return None;
+                            }
+                        } else if inn % 256 != 0 || out % 16 != 0 {
+                            return None;
+                        }
+                    }
+                    Fmt::Q6_K => {
+                        if inn % 256 != 0 || (k <= 4 && out % 8 != 0) || out % 4 != 0 {
+                            return None;
+                        }
+                    }
+                    Fmt::Q4_K | Fmt::Q5_K => {
+                        if inn % 256 != 0 {
+                            return None;
+                        }
+                    }
+                    Fmt::Q8_0 | Fmt::F16 | Fmt::BF16 => {
+                        if inn % 32 != 0 {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        // Ensure private x_ht scratch buffer is sized for DIRECT_B FP16-MMA prefill (`k >= 9`).
+        let k_pad = (k + 63) & !63;
+        if k >= 9 && self.prefill_fp16_mma {
+            p_f32_to_f16_t?;
+            let max_inn = g.ops.iter().filter_map(|op| match op {
+                Op::Matvec { inn, .. } => Some(*inn),
+                _ => None,
+            }).max().unwrap_or(0);
+            let need_xht = (max_inn * k_pad * 2).max(256) as u64;
+            let grow = self.x_ht_buf.as_ref().map_or(true, |b| b.length() < need_xht);
+            if grow {
+                self.x_ht_buf = Some(self.device.new_buffer(need_xht, MTLResourceOptions::StorageModePrivate));
+            }
+        }
+        let x_ht_buf = self.x_ht_buf.as_ref();
+        let arena = self.arena.as_ref()?;
+        let act = self.act.as_ref()?;
+        let kvbuf = kv.buf.as_ref()?;
+        // Default to 100% exact FP32 for batched verify(k); GEMMA_BATCH_FP16=1 opts into half4.
+        let fp16_act = std::env::var("GEMMA_BATCH_FP16")
+            .map(|v| v != "0" && v != "off")
+            .unwrap_or(false);
+
+        // Write `tokens[0..k]` to batch_buf at byte offset 65536 (up to 512 * 4 = 2048 B)
+        unsafe {
+            let dst = (self.batch_buf.contents() as *mut u8).add(65536) as *mut u32;
+            std::ptr::copy_nonoverlapping(tokens.as_ptr(), dst, k);
+        }
+
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            // 1. Batched GPU embedding lookup -> g.x [k][hidden]
+            #[repr(C)]
+            struct EmbedP { base_off: u64, blocks: u32, scale: f32 }
+            let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
+            enc.set_compute_pipeline_state(&p_emb);
+            enc.set_buffer(0, Some(arena), 0);
+            enc.set_buffer(1, Some(&self.batch_buf), 65536);
+            enc.set_buffer(2, Some(act), g.x);
+            enc.set_bytes(3, std::mem::size_of::<EmbedP>() as u64, &emb_prm as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize { width: emb_blocks as u64, height: k as u64, depth: 1 },
+                MTLSize { width: emb_nt, height: 1, depth: 1 },
+            );
+
+            // 2. Encode batched graph ops (with shared x_ht[cols][k_pad] transpose caching across Q/K/V and Gate/Up!)
+            let mut last_qkv_stride: usize = 0;
+            let mut cached_xht: Option<(u64, usize)> = None;
+            let kp_2d = [k as u32, k_pad as u32];
+            for op in &g.ops {
+                match op {
+                    Op::RmsNorm { x, y, w, rows, n, eps } => {
+                        cached_xht = None;
+                        #[repr(C)]
+                        struct P { n: u32, use_w: u32, eps: f32 }
+                        let prm = P { n: *n as u32, use_w: w.is_some() as u32, eps: *eps };
+                        enc.set_compute_pipeline_state(p_rms);
+                        enc.set_buffer(0, Some(act), *x);
+                        enc.set_buffer(1, Some(act), *y);
+                        match w {
+                            Some(wr) => enc.set_buffer(2, Some(arena), wr.off),
+                            None => enc.set_buffer(2, Some(act), 0),
+                        }
+                        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const _ as *const _);
+                        enc.dispatch_thread_groups(
+                            MTLSize { width: *rows as u64, height: k as u64, depth: 1 },
+                            MTLSize { width: 256, height: 1, depth: 1 },
+                        );
+                    }
+                    Op::Matvec { w, x, y, inn, out, cap, .. } => {
+                        let is_lm_head = *y == g.logits;
+                        let single_last = is_lm_head && !all_logits;
+                        let x_off = if single_last { *x + ((k - 1) * *inn * 4) as u64 } else { *x };
+                        let use_2d_mma = !single_last && k >= 9 && self.prefill_fp16_mma;
+                        if use_2d_mma && cached_xht != Some((*x, *inn)) {
+                            let tr_dims = [k as u32, *inn as u32, k_pad as u32];
+                            enc.set_compute_pipeline_state(p_f32_to_f16_t.unwrap());
+                            enc.set_buffer(0, Some(act), *x);
+                            enc.set_buffer(1, Some(x_ht_buf.unwrap()), 0);
+                            enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+                            enc.dispatch_thread_groups(
+                                MTLSize { width: (*inn).div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+                                MTLSize { width: 32, height: 8, depth: 1 },
+                            );
+                            cached_xht = Some((*x, *inn));
+                        }
+                        match w.fmt {
+                            Fmt::Q4_0 => {
+                                if single_last {
+                                    let kp = self.keel_q4_pipe(*out, *inn);
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(1, Some(act), x_off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    let (groups, threads) = crate::keel::q4_grid(*out);
+                                    enc.dispatch_thread_groups(
+                                        MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                        MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                    );
+                                } else {
+                                    let kp = self.keel_q4_b_pipe(*out, *inn, k, fp16_act);
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    if use_2d_mma {
+                                        enc.set_buffer(1, Some(x_ht_buf.unwrap()), 0);
+                                        enc.set_bytes(3, 8, kp_2d.as_ptr() as *const _);
+                                        let (gx, gy, th) = crate::keel::mma_f16_grid_2d(*out, k);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: gx as u64, height: gy as u64, depth: 1 },
+                                            MTLSize { width: th as u64, height: 1, depth: 1 },
+                                        );
+                                    } else {
+                                        enc.set_buffer(1, Some(act), *x);
+                                        let (groups, threads) = crate::keel::q4_batch_grid(*out, k);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                            MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                        );
+                                    }
+                                }
+                                last_qkv_stride = *out;
+                            }
+                            Fmt::Q6_K => {
+                                if single_last {
+                                    let kp = self.keel_q6k_pipe(*out, *inn, *cap);
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(1, Some(act), x_off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    let (groups, threads) = crate::keel::q6k_grid(*out);
+                                    enc.dispatch_thread_groups(
+                                        MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                        MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                    );
+                                } else {
+                                    let kp = self.keel_q6k_b_pipe(*out, *inn, *cap, k, fp16_act, self.prefill_fp16_mma);
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    if use_2d_mma {
+                                        enc.set_buffer(1, Some(x_ht_buf.unwrap()), 0);
+                                        enc.set_bytes(3, 8, kp_2d.as_ptr() as *const _);
+                                        let (gx, gy, th) = crate::keel::mma_f16_grid_2d(*out, k);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: gx as u64, height: gy as u64, depth: 1 },
+                                            MTLSize { width: th as u64, height: 1, depth: 1 },
+                                        );
+                                    } else {
+                                        enc.set_buffer(1, Some(act), *x);
+                                        let (groups, threads) = crate::keel::q6k_batch_grid(*out, k, fp16_act);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                            MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                        );
+                                    }
+                                }
+                                last_qkv_stride = *out;
+                            }
+                            Fmt::Q4_K => {
+                                if single_last {
+                                    let kp = self.keel_q4k_pipe(*out, *inn);
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(1, Some(act), x_off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    let (groups, threads) = crate::keel::q4k_grid(*out);
+                                    enc.dispatch_thread_groups(
+                                        MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                        MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                    );
+                                } else {
+                                    let kp = self.keel_q4k_b_pipe(*out, *inn, k, self.prefill_fp16_mma);
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    if use_2d_mma {
+                                        enc.set_buffer(1, Some(x_ht_buf.unwrap()), 0);
+                                        enc.set_bytes(3, 8, kp_2d.as_ptr() as *const _);
+                                        let (gx, gy, th) = crate::keel::mma_f16_grid_2d(*out, k);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: gx as u64, height: gy as u64, depth: 1 },
+                                            MTLSize { width: th as u64, height: 1, depth: 1 },
+                                        );
+                                    } else {
+                                        enc.set_buffer(1, Some(act), *x);
+                                        let (groups, threads) = crate::keel::q4k_batch_grid(*out, k);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                            MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                        );
+                                    }
+                                }
+                                last_qkv_stride = *out;
+                            }
+                            Fmt::Q8_0 => {
+                                if single_last {
+                                    let kp = self.keel_q8_0_pipe(*out, *inn);
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(1, Some(act), x_off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    let (groups, threads) = crate::keel::q8_0_grid(*out);
+                                    enc.dispatch_thread_groups(
+                                        MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                        MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                    );
+                                } else {
+                                    let kp = self.keel_q8_0_b_pipe(*out, *inn, k, self.prefill_fp16_mma);
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    if use_2d_mma {
+                                        enc.set_buffer(1, Some(x_ht_buf.unwrap()), 0);
+                                        enc.set_bytes(3, 8, kp_2d.as_ptr() as *const _);
+                                        let (gx, gy, th) = crate::keel::mma_f16_grid_2d(*out, k);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: gx as u64, height: gy as u64, depth: 1 },
+                                            MTLSize { width: th as u64, height: 1, depth: 1 },
+                                        );
+                                    } else {
+                                        enc.set_buffer(1, Some(act), *x);
+                                        let (groups, threads) = crate::keel::q8_0_batch_grid(*out, k);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                            MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                        );
+                                    }
+                                }
+                                last_qkv_stride = *out;
+                            }
+                            Fmt::Q5_K => {
+                                if single_last {
+                                    let kp = self.keel_q5k_pipe(*out, *inn);
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(1, Some(act), x_off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    let (groups, threads) = crate::keel::q5k_grid(*out);
+                                    enc.dispatch_thread_groups(
+                                        MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                        MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                    );
+                                } else {
+                                    let kp = self.keel_q5k_b_pipe(*out, *inn, k, self.prefill_fp16_mma);
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    if use_2d_mma {
+                                        enc.set_buffer(1, Some(x_ht_buf.unwrap()), 0);
+                                        enc.set_bytes(3, 8, kp_2d.as_ptr() as *const _);
+                                        let (gx, gy, th) = crate::keel::mma_f16_grid_2d(*out, k);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: gx as u64, height: gy as u64, depth: 1 },
+                                            MTLSize { width: th as u64, height: 1, depth: 1 },
+                                        );
+                                    } else {
+                                        enc.set_buffer(1, Some(act), *x);
+                                        let (groups, threads) = crate::keel::q5k_batch_grid(*out, k);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                            MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                        );
+                                    }
+                                }
+                                last_qkv_stride = *out;
+                            }
+                            Fmt::F16 | Fmt::BF16 => {
+                                let is_bf16 = w.fmt == Fmt::BF16;
+                                if single_last {
+                                    let kp = if is_bf16 {
+                                        self.keel_bf16_pipe(*out, *inn)
+                                    } else {
+                                        self.keel_f16_pipe(*out, *inn)
+                                    };
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(1, Some(act), x_off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    let (groups, threads) = crate::keel::f16_grid(*out);
+                                    enc.dispatch_thread_groups(
+                                        MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                        MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                    );
+                                } else {
+                                    let kp = if is_bf16 {
+                                        self.keel_bf16_b_pipe(*out, *inn, k, self.prefill_fp16_mma)
+                                    } else {
+                                        self.keel_f16_b_pipe(*out, *inn, k, self.prefill_fp16_mma)
+                                    };
+                                    enc.set_compute_pipeline_state(&kp);
+                                    enc.set_buffer(0, Some(arena), w.off);
+                                    enc.set_buffer(2, Some(act), *y);
+                                    if use_2d_mma {
+                                        enc.set_buffer(1, Some(x_ht_buf.unwrap()), 0);
+                                        enc.set_bytes(3, 8, kp_2d.as_ptr() as *const _);
+                                        let (gx, gy, th) = crate::keel::mma_f16_grid_2d(*out, k);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: gx as u64, height: gy as u64, depth: 1 },
+                                            MTLSize { width: th as u64, height: 1, depth: 1 },
+                                        );
+                                    } else {
+                                        enc.set_buffer(1, Some(act), *x);
+                                        let (groups, threads) = crate::keel::f16_batch_grid(*out, k);
+                                        enc.dispatch_thread_groups(
+                                            MTLSize { width: groups as u64, height: 1, depth: 1 },
+                                            MTLSize { width: threads as u64, height: 1, depth: 1 },
+                                        );
+                                    }
+                                }
+                                last_qkv_stride = *out;
+                            }
+                            _ => unreachable!(),
+                        }
+                        if cached_xht.map(|(cx, _)| cx == *y).unwrap_or(false) {
+                            cached_xht = None;
+                        }
+                    }
+                    Op::Prep { q, k: bk, v: bv, layer, nq, nk, fr, heads, kvh, hd, swa, eps } => {
+                        cached_xht = None;
+                        #[repr(C)]
+                        struct PrepBP {
+                            hd: u32, heads: u32, kvh: u32, qkv_dim: u32,
+                            start_pos: u32, swa: u32, eps: f32, qkv_stride: u32,
+                        }
+                        let qkv_stride = if last_qkv_stride >= *heads * *hd + *kvh * *hd {
+                            last_qkv_stride
+                        } else {
+                            *heads * *hd + if *swa { 2 * *kvh * *hd } else { *kvh * *hd }
+                        };
+                        let prm = PrepBP {
+                            hd: *hd as u32,
+                            heads: *heads as u32,
+                            kvh: *kvh as u32,
+                            qkv_dim: (*kvh * *hd) as u32,
+                            start_pos: start_pos as u32,
+                            swa: *swa as u32,
+                            eps: *eps,
+                            qkv_stride: qkv_stride as u32,
+                        };
+                        enc.set_compute_pipeline_state(p_prep);
+                        enc.set_buffer(0, Some(act), *q);
+                        enc.set_buffer(1, Some(act), *bk);
+                        enc.set_buffer(2, Some(act), *bv);
+                        enc.set_buffer(3, Some(kvbuf), kv.k_off[*layer]);
+                        enc.set_buffer(4, Some(kvbuf), kv.v_off[*layer]);
+                        enc.set_buffer(5, Some(arena), nq.off);
+                        enc.set_buffer(6, Some(arena), nk.off);
+                        enc.set_buffer(7, Some(arena), fr.off);
+                        enc.set_bytes(8, std::mem::size_of::<PrepBP>() as u64, &prm as *const _ as *const _);
+                        enc.dispatch_thread_groups(
+                            MTLSize { width: (*heads + *kvh) as u64, height: k as u64, depth: 1 },
+                            MTLSize { width: 256, height: 1, depth: 1 },
+                        );
+                    }
+                    Op::StdPrep { q, k: bk, v: bv, layer, nq, nk, fr, heads, kvh, hd, rope_neox, eps } => {
+                        cached_xht = None;
+                        #[repr(C)]
+                        struct StdPrepP {
+                            hd: u32, heads: u32, kvh: u32, qkv_dim: u32,
+                            pos: u32, has_nq: u32, has_nk: u32, rope_neox: u32,
+                            eps: f32, q_stride: u32, k_stride: u32, v_stride: u32,
+                            pos_offs: u32,
+                        }
+                        let q_dim = *heads * *hd;
+                        let kv_dim = *kvh * *hd;
+                        let stacked_qk = *bk == *q + (q_dim * 4) as u64;
+                        let stacked_qkv = stacked_qk && *bv == *bk + (kv_dim * 4) as u64;
+                        let q_stride = if stacked_qkv {
+                            q_dim + 2 * kv_dim
+                        } else if stacked_qk {
+                            q_dim + kv_dim
+                        } else {
+                            q_dim
+                        };
+                        let k_stride = if stacked_qk { q_stride } else { kv_dim };
+                        let v_stride = if stacked_qkv { q_stride } else { kv_dim };
+                        let prm = StdPrepP {
+                            hd: *hd as u32,
+                            heads: *heads as u32,
+                            kvh: *kvh as u32,
+                            qkv_dim: kv_dim as u32,
+                            pos: start_pos as u32,
+                            has_nq: nq.is_some() as u32,
+                            has_nk: nk.is_some() as u32,
+                            rope_neox: *rope_neox as u32,
+                            eps: *eps,
+                            q_stride: q_stride as u32,
+                            k_stride: k_stride as u32,
+                            v_stride: v_stride as u32,
+                            pos_offs,
+                        };
+                        enc.set_compute_pipeline_state(p_std_prep);
+                        enc.set_buffer(0, Some(act), *q);
+                        enc.set_buffer(1, Some(act), *bk);
+                        enc.set_buffer(2, Some(act), *bv);
+                        enc.set_buffer(3, Some(kvbuf), kv.k_off[*layer]);
+                        enc.set_buffer(4, Some(kvbuf), kv.v_off[*layer]);
+                        match nq {
+                            Some(wr) => enc.set_buffer(5, Some(arena), wr.off),
+                            None => enc.set_buffer(5, Some(act), 0),
+                        }
+                        match nk {
+                            Some(wr) => enc.set_buffer(6, Some(arena), wr.off),
+                            None => enc.set_buffer(6, Some(act), 0),
+                        }
+                        enc.set_buffer(7, Some(arena), fr.off);
+                        enc.set_bytes(8, std::mem::size_of::<StdPrepP>() as u64, &prm as *const _ as *const _);
+                        let nt = if *hd <= 128 { 128 } else { 256 };
+                        enc.dispatch_thread_groups(
+                            MTLSize { width: (*heads + *kvh) as u64, height: k as u64, depth: 1 },
+                            MTLSize { width: nt as u64, height: 1, depth: 1 },
+                        );
+                        last_qkv_stride = q_stride;
+                    }
+                    Op::Attn { q, k: bk, layer, out, heads, hd, kvh, win, scale, .. } => {
+                        cached_xht = None;
+                        #[repr(C)]
+                        struct AttnFlashBP {
+                            hd: u32, qkv_dim: u32, group: u32, start_pos: u32,
+                            win: u32, scale: f32, q_stride: u32, out_stride: u32,
+                            k_batch: u32, tree_mask_lo: u32, tree_mask_hi: u32, _pad: u32,
+                        }
+                        let interleaved_qkv = *bk == *q + (*heads * *hd * 4) as u64
+                            && last_qkv_stride >= *heads * *hd + *kvh * *hd;
+                        let q_stride = if interleaved_qkv {
+                            last_qkv_stride
+                        } else {
+                            *heads * *hd
+                        };
+                        let prm = AttnFlashBP {
+                            hd: *hd as u32,
+                            qkv_dim: (*kvh * *hd) as u32,
+                            group: (*heads / *kvh) as u32,
+                            start_pos: start_pos as u32,
+                            win: *win as u32,
+                            scale: *scale,
+                            q_stride: q_stride as u32,
+                            out_stride: (*heads * *hd) as u32,
+                            k_batch: k as u32,
+                            tree_mask_lo: (tree_mask & 0xFFFF_FFFF) as u32,
+                            tree_mask_hi: (tree_mask >> 32) as u32,
+                            _pad: 0,
+                        };
+                        let mma_pipe = if tree_mask == 0 && k >= 32 && self.prefill_fp16_mma {
+                            match *hd {
+                                128 => p_attn_mma_128,
+                                64 => p_attn_mma_64,
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let use_qt = mma_pipe.is_none()
+                            && tree_mask == 0
+                            && k >= 8
+                            && (*hd == 64 || *hd == 128)
+                            && p_attn_qt.is_some();
+                        if let Some(mp) = mma_pipe {
+                            enc.set_compute_pipeline_state(mp);
+                        } else if use_qt {
+                            enc.set_compute_pipeline_state(p_attn_qt.unwrap());
+                        } else {
+                            enc.set_compute_pipeline_state(p_attn);
+                        }
+                        enc.set_buffer(0, Some(act), *q);
+                        enc.set_buffer(1, Some(kvbuf), kv.k_off[*layer]);
+                        enc.set_buffer(2, Some(kvbuf), kv.v_off[*layer]);
+                        enc.set_buffer(3, Some(act), *out);
+                        enc.set_bytes(4, std::mem::size_of::<AttnFlashBP>() as u64, &prm as *const _ as *const _);
+                        let (grid_y, nt) = if mma_pipe.is_some() {
+                            (k.div_ceil(32), 128u64)
+                        } else if use_qt {
+                            (k.div_ceil(8), 256u64)
+                        } else {
+                            (k, 256u64)
+                        };
+                        enc.dispatch_thread_groups(
+                            MTLSize { width: *heads as u64, height: grid_y as u64, depth: 1 },
+                            MTLSize { width: nt, height: 1, depth: 1 },
+                        );
+                    }
+                    Op::Chain { ba, bx, bh, wpa, wff, n, eps } => {
+                        cached_xht = None;
+                        #[repr(C)]
+                        struct P { n: u32, eps: f32 }
+                        let prm = P { n: *n as u32, eps: *eps };
+                        enc.set_compute_pipeline_state(p_chain);
+                        enc.set_buffer(0, Some(act), *ba);
+                        enc.set_buffer(1, Some(act), *bx);
+                        enc.set_buffer(2, Some(act), *bh);
+                        enc.set_buffer(3, Some(arena), wpa.off);
+                        enc.set_buffer(4, Some(arena), wff.off);
+                        enc.set_bytes(5, std::mem::size_of::<P>() as u64, &prm as *const _ as *const _);
+                        enc.dispatch_thread_groups(
+                            MTLSize { width: 1, height: k as u64, depth: 1 },
+                            MTLSize { width: 256, height: 1, depth: 1 },
+                        );
+                    }
+                    Op::Act { g: bg, u: bu, o: bo, n } => {
+                        cached_xht = None;
+                        #[repr(C)]
+                        struct ActBP { n: u32, gu_stride: u32 }
+                        let gu_stride = if *bu == *bg + (*n * 4) as u64 { 2 * *n } else { *n };
+                        let prm = ActBP { n: *n as u32, gu_stride: gu_stride as u32 };
+                        enc.set_compute_pipeline_state(p_act);
+                        enc.set_buffer(0, Some(act), *bg);
+                        enc.set_buffer(1, Some(act), *bu);
+                        enc.set_buffer(2, Some(act), *bo);
+                        enc.set_bytes(3, std::mem::size_of::<ActBP>() as u64, &prm as *const _ as *const _);
+                        enc.dispatch_threads(
+                            MTLSize { width: ((*n + 3) / 4) as u64, height: k as u64, depth: 1 },
+                            MTLSize { width: 256, height: 1, depth: 1 },
+                        );
+                    }
+                    Op::SiluMul { g: bg, u: bu, o: bo, n } => {
+                        cached_xht = None;
+                        #[repr(C)]
+                        struct SiluBP { n: u32, gu_stride: u32 }
+                        let gu_stride = if *bu == *bg + (*n * 4) as u64 { 2 * *n } else { *n };
+                        let prm = SiluBP { n: *n as u32, gu_stride: gu_stride as u32 };
+                        enc.set_compute_pipeline_state(p_silu);
+                        enc.set_buffer(0, Some(act), *bg);
+                        enc.set_buffer(1, Some(act), *bu);
+                        enc.set_buffer(2, Some(act), *bo);
+                        enc.set_bytes(3, std::mem::size_of::<SiluBP>() as u64, &prm as *const _ as *const _);
+                        enc.dispatch_threads(
+                            MTLSize { width: ((*n + 3) / 4) as u64, height: k as u64, depth: 1 },
+                            MTLSize { width: 256, height: 1, depth: 1 },
+                        );
+                    }
+                    Op::TailNorm { bf, bx, bh, wpf, wnext, n, eps, los } => {
+                        cached_xht = None;
+                        #[repr(C)]
+                        struct P { n: u32, eps: f32, los: f32 }
+                        let prm = P { n: *n as u32, eps: *eps, los: *los };
+                        enc.set_compute_pipeline_state(p_tn);
+                        enc.set_buffer(0, Some(act), *bf);
+                        enc.set_buffer(1, Some(act), *bx);
+                        enc.set_buffer(2, Some(act), *bh);
+                        enc.set_buffer(3, Some(arena), wpf.off);
+                        enc.set_buffer(4, Some(arena), wnext.off);
+                        enc.set_bytes(5, std::mem::size_of::<P>() as u64, &prm as *const _ as *const _);
+                        enc.dispatch_thread_groups(
+                            MTLSize { width: 1, height: k as u64, depth: 1 },
+                            MTLSize { width: 256, height: 1, depth: 1 },
+                        );
+                    }
+                    Op::ResNorm { bf, bx, bh, wnext, n, eps } => {
+                        cached_xht = None;
+                        #[repr(C)]
+                        struct P { n: u32, eps: f32 }
+                        let prm = P { n: *n as u32, eps: *eps };
+                        enc.set_compute_pipeline_state(p_rn);
+                        enc.set_buffer(0, Some(act), *bf);
+                        enc.set_buffer(1, Some(act), *bx);
+                        enc.set_buffer(2, Some(act), *bh);
+                        enc.set_buffer(3, Some(arena), wnext.off);
+                        enc.set_bytes(4, std::mem::size_of::<P>() as u64, &prm as *const _ as *const _);
+                        enc.dispatch_thread_groups(
+                            MTLSize { width: 1, height: k as u64, depth: 1 },
+                            MTLSize { width: 256, height: 1, depth: 1 },
+                        );
+                    }
+                    Op::AddBias { v, b, n } => {
+                        cached_xht = None;
+                        #[repr(C)]
+                        struct P { n: u32 }
+                        let prm = P { n: *n as u32 };
+                        enc.set_compute_pipeline_state(p_ab);
+                        enc.set_buffer(0, Some(act), *v);
+                        enc.set_buffer(1, Some(arena), b.off);
+                        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const _ as *const _);
+                        enc.dispatch_threads(
+                            MTLSize { width: *n as u64, height: k as u64, depth: 1 },
+                            MTLSize { width: 256, height: 1, depth: 1 },
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            // 3. Batched 2-stage GPU Argmax
+            let n_arg = if all_logits { k } else { 1 };
+            #[repr(C)]
+            struct ArgP { n: u32 }
+            let arg_prm = ArgP { n: g.vocab as u32 };
+            enc.set_compute_pipeline_state(p_a1);
+            enc.set_buffer(0, Some(act), g.logits);
+            enc.set_buffer(1, Some(&self.batch_buf), 0);
+            enc.set_buffer(2, Some(&self.batch_buf), 32768);
+            enc.set_bytes(3, std::mem::size_of::<ArgP>() as u64, &arg_prm as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize { width: 256, height: n_arg as u64, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            enc.set_compute_pipeline_state(p_a2);
+            enc.set_buffer(0, Some(&self.batch_buf), 0);
+            enc.set_buffer(1, Some(&self.batch_buf), 32768);
+            enc.set_buffer(2, Some(&self.batch_buf), 65536 + 2048);
+            enc.dispatch_thread_groups(
+                MTLSize { width: 1, height: n_arg as u64, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        cmd.commit();
+        cmd.wait_until_completed();
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += k as u64;
+
+        let n_arg = if all_logits { k } else { 1 };
+        let preds = unsafe {
+            std::slice::from_raw_parts((self.batch_buf.contents() as *const u8).add(65536 + 2048) as *const u32, n_arg)
+        };
+        Some(preds.to_vec())
+    }
+
+    /// Compact selected KV cache positions `[(src_pos, dst_pos), ...]` across all layers
+    /// in ONE Metal blit command buffer (used by Tree-Attention speculative verification).
+    pub fn copy_kv_slots(&self, kv: &KvState, kv_dim: usize, moves: &[(usize, usize)]) {
+        if moves.is_empty() {
+            return;
+        }
+        let kvbuf = match kv.buf.as_ref() {
+            Some(b) => b,
+            None => return,
+        };
+        let slot_bytes = kv.kv_fmt.slot_bytes(kv_dim) as u64;
+        let cmd = self.queue.new_command_buffer();
+        let blit = cmd.new_blit_command_encoder();
+        for &(src, dst) in moves {
+            if src == dst {
+                continue;
+            }
+            let src_b = src as u64 * slot_bytes;
+            let dst_b = dst as u64 * slot_bytes;
+            for l in 0..kv.layers {
+                blit.copy_from_buffer(kvbuf, kv.k_off[l] + src_b, kvbuf, kv.k_off[l] + dst_b, slot_bytes);
+                blit.copy_from_buffer(kvbuf, kv.v_off[l] + src_b, kvbuf, kv.v_off[l] + dst_b, slot_bytes);
+            }
+        }
+        blit.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+    }
+
+    /// RoPE-aware Attention-Sink KV cache shift (StreamingLLM):
+    /// keeps `[0 .. n_keep)`, discards `[n_keep .. n_keep + n_discard)`, and shifts
+    /// `[n_keep + n_discard .. cur_pos)` left to `[n_keep .. cur_pos - n_discard)`
+    /// while rotating every shifted K vector by `-n_discard * fr[i]` on GPU in ONE
+    /// Metal command buffer (zero extra VRAM, race-free chunked for any `n_discard >= 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn shift_kv_rope(
+        &self,
+        kv: &KvState,
+        fr: TensorRef,
+        kvh: usize,
+        hd: usize,
+        rope_neox: bool,
+        n_keep: usize,
+        n_discard: usize,
+        cur_pos: usize,
+    ) -> bool {
+        if n_discard == 0 || n_keep + n_discard > cur_pos {
+            return false;
+        }
+        let n_move = cur_pos - (n_keep + n_discard);
+        if n_move == 0 {
+            return true;
+        }
+        let kvbuf = match kv.buf.as_ref() {
+            Some(b) => b,
+            None => return false,
+        };
+        let arena = match self.arena.as_ref() {
+            Some(a) => a,
+            None => return false,
+        };
+        let pipe = match kv.kv_fmt {
+            KvFmt::F32 => self.pipes.kv_shift_rope_f32.as_ref(),
+            KvFmt::F16 => self.pipes.kv_shift_rope_f16.as_ref(),
+            KvFmt::Q8_0 => self.pipes.kv_shift_rope_q8.as_ref(),
+        };
+        let pipe = match pipe {
+            Some(p) => p,
+            None => return false,
+        };
+        #[repr(C)]
+        struct KvShiftP {
+            kvh: u32,
+            hd: u32,
+            src_base: u32,
+            dst_base: u32,
+            delta: u32,
+            rope_neox: u32,
+        }
+        let nt: u64 = if hd <= 128 { 128 } else { 256 };
+        let cmd = self.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        // Chunk by `n_discard` so src and dst ranges never overlap inside a dispatch.
+        let mut moved = 0usize;
+        while moved < n_move {
+            let chunk = (n_move - moved).min(n_discard);
+            let prm = KvShiftP {
+                kvh: kvh as u32,
+                hd: hd as u32,
+                src_base: (n_keep + n_discard + moved) as u32,
+                dst_base: (n_keep + moved) as u32,
+                delta: n_discard as u32,
+                rope_neox: rope_neox as u32,
+            };
+            for l in 0..kv.layers {
+                enc.set_buffer(0, Some(kvbuf), kv.k_off[l]);
+                enc.set_buffer(1, Some(kvbuf), kv.v_off[l]);
+                enc.set_buffer(2, Some(arena), fr.off);
+                enc.set_bytes(3, std::mem::size_of::<KvShiftP>() as u64, &prm as *const _ as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: kvh as u64, height: chunk as u64, depth: 1 },
+                    MTLSize { width: nt, height: 1, depth: 1 },
+                );
+            }
+            moved += chunk;
+        }
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        true
+    }
+
+    /// Encode and run one SEGMENT of ops as its own command buffer
+    /// (commit + wait). Whole-token graphs use this once per token;
+    /// the Qwen3.5-122B driver uses it per layer phase because its
+    /// expert staging is data-dependent on router logits that only
+    /// exist after the dense segment completes (scheduler delta,
+    /// logged in the experiment log 2026-11-29). Returns false —
+    /// encoding nothing — when the segment is unsupported.
+    pub fn encode_segment(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> bool {
+        self.arena_stage = None;
+        if kv.buf.is_none() || !self.ops_supported(ops) {
+            return false;
+        }
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer();
+        if self.concurrent_on {
+            // Concurrent dispatch (diagnostic sequence): encode the
+            // segment grouped by dependency level (op_levels), with
+            // an explicit buffer barrier between levels. Ops in one
+            // level have no resource conflicts and may overlap on
+            // the GPU; the barriers are the only ordering (core
+            // buffers are untracked by default). Reordering by level
+            // is safe: any pair whose order matters conflicts, hence
+            // sits in different levels with the dependent op higher.
+            let levels = op_levels(ops, pos);
+            let enc = cmd.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+            let mut order: Vec<usize> = (0..ops.len()).collect();
+            order.sort_by_key(|&i| levels[i]);
+            let mut cur: i64 = -1;
+            for &i in &order {
+                if cur >= 0 && levels[i] as i64 != cur {
+                    let mut res: Vec<&ResourceRef> = Vec::with_capacity(4);
+                    if let Some(b) = self.act.as_ref() {
+                        res.push(&**b);
+                    }
+                    if let Some(b) = kv.buf.as_ref() {
+                        res.push(&**b);
+                    }
+                    if let Some(b) = self.stage_buf.as_ref() {
+                        res.push(&**b);
+                    }
+                    if let Some(b) = self.state_buf.as_ref() {
+                        res.push(&**b);
+                    }
+                    if !res.is_empty() {
+                        enc.memory_barrier_with_resources(&res);
+                    }
+                }
+                cur = levels[i] as i64;
+                self.encode_op(&enc, &ops[i], kv, pos);
+            }
+            enc.end_encoding();
+        } else {
+            let enc = cmd.new_compute_command_encoder();
+            for op in ops {
+                self.encode_op(&enc, op, kv, pos);
+            }
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        cmd.commit();
+        cmd.wait_until_completed();
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += 1;
+        true
+    }
+
+    fn encode_op(&self, enc: &ComputeCommandEncoderRef, op: &Op, kv: &KvState, pos: usize) {
+        match op {
+            Op::Matvec { w, x, y, inn, out, pro, cap } => {
+                self.enc_matvec(enc, w, *x, *y, *inn, *out, *cap, pro);
+            }
+            Op::RmsNorm { x, y, w, rows, n, eps } => {
+                self.enc_rms(enc, *x, *y, *w, *rows, *n, *eps);
+            }
+            Op::Rope { v, fr, heads, hd } => {
+                self.enc_rope(enc, *v, *fr, *heads, *hd, pos);
+            }
+            Op::Attn { q, k, v, layer, out, heads, hd, kvh, win, scale, prep } => {
+                self.enc_attn(enc, *q, *k, *v, kv, *layer, *out, *heads, *hd, *kvh, *win, *scale, prep, pos);
+            }
+            Op::Chain { ba, bx, bh, wpa, wff, n, eps } => {
+                self.enc_chain(enc, *ba, *bx, *bh, *wpa, *wff, *n, *eps);
+            }
+            Op::Tail { bf, bx, wpf, n, eps, los } => {
+                self.enc_tail(enc, *bf, *bx, *wpf, *n, *eps, *los);
+            }
+            Op::TailNorm { bf, bx, bh, wpf, wnext, n, eps, los } => {
+                self.enc_tail_norm(enc, *bf, *bx, *bh, *wpf, *wnext, *n, *eps, *los);
+            }
+            Op::Prep { q, k, v, layer, nq, nk, fr, heads, kvh, hd, swa, eps } => {
+                self.enc_prep(enc, kv, *q, *k, *v, *layer, *nq, *nk, *fr, *heads, *kvh, *hd, *swa, *eps, pos);
+            }
+            Op::Act { g, u, o, n } => self.enc_act(enc, *g, *u, *o, *n),
+            Op::Add { x, a, n } => self.enc_add(enc, *x, *a, *n),
+            Op::Adds { x, f, n, s } => self.enc_adds(enc, *x, *f, *n, *s),
+            Op::Copy { src, dst, n, dst_per_pos } => {
+                self.enc_copy(enc, kv, *src, *dst, *n, pos * dst_per_pos);
+            }
+            Op::Softcap { v, n, cap } => self.enc_softcap(enc, *v, *n, *cap),
+            Op::MatvecMlx { w, s, b, buf, x, y, inn, out } => {
+                self.enc_matvec_mlx(enc, w, s, b, *buf, *x, *y, *inn, *out);
+            }
+            Op::MatvecMlxB { w, s, b, buf, x, y, inn, out, k } => {
+                self.enc_matvec_mlx_b(enc, w, s, b, *buf, *x, *y, *inn, *out, *k);
+            }
+            Op::KeelDual { x, gw, gs, gb, uw, us, ub, o, inn, out } => {
+                self.enc_keel_dual(enc, gw, gs, gb, uw, us, ub, *x, *o, *inn, *out);
+            }
+            Op::KeelMlp { x, w_norm, gw, gs, uw, us, o, inn, out } => {
+                self.enc_keel_mlp(enc, gw, gs, uw, us, w_norm, *x, *o, *inn, *out);
+            }
+            Op::DeltaStepB { qkv, z, a, b, out, state_off, conv_w, a_log, dt_bias, norm_w, k_heads, v_heads, lin_dim, k } => {
+                let conv_dim = (2 * k_heads + v_heads) * lin_dim;
+                let vdim = v_heads * lin_dim;
+                for j in 0..*k {
+                    let jj = j as u64;
+                    self.enc_delta(
+                        enc,
+                        qkv + jj * conv_dim as u64 * 4,
+                        z + jj * vdim as u64 * 4,
+                        a + jj * *v_heads as u64 * 4,
+                        b + jj * *v_heads as u64 * 4,
+                        out + jj * vdim as u64 * 4,
+                        *state_off,
+                        conv_w,
+                        a_log,
+                        dt_bias,
+                        norm_w,
+                        *k_heads,
+                        *v_heads,
+                        *lin_dim,
+                    );
+                }
+            }
+            Op::HeadPrepB { qp, q, gate, kk, vv, layer, nq, nk, fr, heads, kvh, hd, eps, k } => {
+                let qdim = heads * hd;
+                let kvdim = kvh * hd;
+                for j in 0..*k {
+                    let jj = j as u64;
+                    self.enc_head_prep(
+                        enc,
+                        qp + jj * (2 * qdim) as u64 * 4,
+                        q + jj * qdim as u64 * 4,
+                        gate + jj * qdim as u64 * 4,
+                        kk + jj * kvdim as u64 * 4,
+                        vv + jj * kvdim as u64 * 4,
+                        kv,
+                        *layer,
+                        nq,
+                        nk,
+                        fr,
+                        *heads,
+                        *kvh,
+                        *hd,
+                        *eps,
+                        pos + j,
+                    );
+                }
+            }
+            Op::AttnB { q, out, layer, heads, hd, kvh, scale, k } => {
+                self.enc_attn_b(enc, *q, kv, *layer, *out, *heads, *hd, *kvh, *scale, *k, pos);
+            }
+            Op::DeltaStep { qkv, z, a, b, out, state_off, conv_w, a_log, dt_bias, norm_w, k_heads, v_heads, lin_dim } => {
+                self.enc_delta(enc, *qkv, *z, *a, *b, *out, *state_off, conv_w, a_log, dt_bias, norm_w, *k_heads, *v_heads, *lin_dim);
+            }
+            Op::HeadPrep { qp, q, gate, kk, vv, layer, nq, nk, fr, heads, kvh, hd, eps } => {
+                self.enc_head_prep(enc, *qp, *q, *gate, *kk, *vv, kv, *layer, nq, nk, fr, *heads, *kvh, *hd, *eps, pos);
+            }
+            Op::GateMul { x, gate, n } => self.enc_small2(enc, 1, *x, *gate, 0, *n, 0.0),
+            Op::SiluMul { g, u, o, n } => self.enc_small2(enc, 0, *g, *u, *o, *n, 0.0),
+            Op::ScaleSigmoid { x, logit, n } => self.enc_small2(enc, 2, *x, *logit, 0, *n, 0.0),
+            Op::Fma { x, f, n, s } => self.enc_small2(enc, 3, *x, *f, 0, *n, *s),
+            Op::Zero { x, n } => self.enc_small2(enc, 4, *x, 0, 0, *n, 0.0),
+            Op::StdPrep { q, k, v, layer, nq, nk, fr, heads, kvh, hd, rope_neox, eps } => {
+                self.enc_std_prep(enc, kv, *q, *k, *v, *layer, *nq, *nk, *fr, *heads, *kvh, *hd, *rope_neox, *eps, pos);
+            }
+            Op::ResNorm { bf, bx, bh, wnext, n, eps } => {
+                self.enc_res_norm(enc, *bf, *bx, *bh, *wnext, *n, *eps);
+            }
+            Op::AddBias { v, b, n } => {
+                self.enc_add_bias(enc, *v, *b, *n);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_std_prep(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        kv: &KvState,
+        q: Act,
+        k: Act,
+        v: Act,
+        layer: usize,
+        nq: Option<TensorRef>,
+        nk: Option<TensorRef>,
+        fr: TensorRef,
+        heads: usize,
+        kvh: usize,
+        hd: usize,
+        rope_neox: bool,
+        eps: f32,
+        pos: usize,
+    ) {
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        let kvbuf = kv.buf.as_ref().expect("kv buffer");
+        #[repr(C)]
+        struct StdPrepP {
+            hd: u32, heads: u32, kvh: u32, qkv_dim: u32,
+            pos: u32, has_nq: u32, has_nk: u32, rope_neox: u32,
+            eps: f32, q_stride: u32, k_stride: u32, v_stride: u32,
+            pos_offs: u32,
+        }
+        let prm = StdPrepP {
+            hd: hd as u32,
+            heads: heads as u32,
+            kvh: kvh as u32,
+            qkv_dim: (kvh * hd) as u32,
+            pos: pos as u32,
+            has_nq: nq.is_some() as u32,
+            has_nk: nk.is_some() as u32,
+            rope_neox: rope_neox as u32,
+            eps,
+            q_stride: (heads * hd) as u32,
+            k_stride: (kvh * hd) as u32,
+            v_stride: (kvh * hd) as u32,
+            pos_offs: 0,
+        };
+        let pipe = match kv.kv_fmt {
+            KvFmt::F32 => self.pipes.std_prep.as_ref().unwrap(),
+            KvFmt::F16 => self.pipes.std_prep_f16.as_ref().unwrap(),
+            KvFmt::Q8_0 => self.pipes.std_prep_q8.as_ref().unwrap(),
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(act), q);
+        enc.set_buffer(1, Some(act), k);
+        enc.set_buffer(2, Some(act), v);
+        enc.set_buffer(3, Some(kvbuf), kv.k_off[layer]);
+        enc.set_buffer(4, Some(kvbuf), kv.v_off[layer]);
+        match nq {
+            Some(wr) => enc.set_buffer(5, Some(arena), wr.off),
+            None => enc.set_buffer(5, Some(act), 0),
+        }
+        match nk {
+            Some(wr) => enc.set_buffer(6, Some(arena), wr.off),
+            None => enc.set_buffer(6, Some(act), 0),
+        }
+        enc.set_buffer(7, Some(arena), fr.off);
+        enc.set_bytes(8, std::mem::size_of::<StdPrepP>() as u64, &prm as *const _ as *const _);
+        let nt = if hd <= 128 { 128 } else { 256 };
+        enc.dispatch_thread_groups(
+            MTLSize { width: (heads + kvh) as u64, height: 1, depth: 1 },
+            MTLSize { width: nt as u64, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_res_norm(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        bf: Act,
+        bx: Act,
+        bh: Act,
+        wnext: TensorRef,
+        n: usize,
+        eps: f32,
+    ) {
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        #[repr(C)]
+        struct P { n: u32, eps: f32 }
+        let prm = P { n: n as u32, eps };
+        enc.set_compute_pipeline_state(self.pipes.res_norm.as_ref().unwrap());
+        enc.set_buffer(0, Some(act), bf);
+        enc.set_buffer(1, Some(act), bx);
+        enc.set_buffer(2, Some(act), bh);
+        enc.set_buffer(3, Some(arena), wnext.off);
+        enc.set_bytes(4, std::mem::size_of::<P>() as u64, &prm as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_add_bias(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        v: Act,
+        b: TensorRef,
+        n: usize,
+    ) {
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        #[repr(C)]
+        struct P { n: u32 }
+        let prm = P { n: n as u32 };
+        enc.set_compute_pipeline_state(self.pipes.add_bias.as_ref().unwrap());
+        enc.set_buffer(0, Some(act), v);
+        enc.set_buffer(1, Some(arena), b.off);
+        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const _ as *const _);
+        enc.dispatch_threads(
+            MTLSize { width: n as u64, height: 1, depth: 1 },
+            MTLSize { width: 256.min(n).max(1) as u64, height: 1, depth: 1 },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_matvec_mlx(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: &TensorRef,
+        s: &TensorRef,
+        b: &TensorRef,
+        buf: WBuf,
+        x: Act,
+        y: Act,
+        inn: usize,
+        out: usize,
+    ) {
+        let wbuf = match buf {
+            WBuf::Arena => self.arena.as_ref().expect("weight arena"),
+            WBuf::Stage => self.stage_buf.as_ref().expect("stage buffer"),
+        };
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P {
+            w_off: u64,
+            s_off: u64,
+            b_off: u64,
+            groups: u32,
+            out_rows: u32,
+        }
+        let (pipe, groups) = match w.fmt {
+            Fmt::MlxQ4 => (self.pipes.mlxq4.as_ref().unwrap(), (inn / 64) as u32),
+            Fmt::MlxQ2 => {
+                let p = if self.q2v3_on && self.pipes.mlxq2v3.is_some() {
+                    self.pipes.mlxq2v3.as_ref().unwrap()
+                } else if self.q2v2_on && self.pipes.mlxq2v2.is_some() {
+                    self.pipes.mlxq2v2.as_ref().unwrap()
+                } else {
+                    self.pipes.mlxq2.as_ref().unwrap()
+                };
+                (p, (inn / 128) as u32)
+            }
+            _ => panic!("enc_matvec_mlx on non-MLX format"),
+        };
+        let prm = P {
+            w_off: w.off,
+            s_off: s.off,
+            b_off: b.off,
+            groups,
+            out_rows: out as u32,
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(wbuf), 0);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        let tg = ((out + 7) / 8).max(1) as u64;
+        enc.dispatch_thread_groups(MTLSize { width: tg, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Keel v10 dual matvec (Op::KeelDual): gate + up in one
+    /// barrier-free dispatch, silu_mul epilogue. Pipeline compiled
+    /// lazily from the Keel-generated source (msl_v10) on first
+    /// use. Buffer layout follows the generated kernel: 0 weight
+    /// arena (offsets in the params struct), 1 x, 2 out, 3 params.
+    #[allow(clippy::too_many_arguments)]
+    fn enc_keel_dual(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gw: &TensorRef,
+        gs: &TensorRef,
+        gb: &TensorRef,
+        uw: &TensorRef,
+        us: &TensorRef,
+        ub: &TensorRef,
+        x: Act,
+        o: Act,
+        inn: usize,
+        out: usize,
+    ) {
+        let pipe = {
+            let mut slot = self.keel_dual_pipe.borrow_mut();
+            if let Some(p) = slot.as_ref() {
+                p.clone()
+            } else {
+                let src = crate::keel::dual_silu_program().msl_v10();
+                let p = pipe(&self.device, &src, "keel_dual_silu_v10")
+                    .expect("keel dual pipeline");
+                *slot = Some(p.clone());
+                p
+            }
+        };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P10 {
+            gw: u64,
+            gs: u64,
+            gb: u64,
+            uw: u64,
+            us: u64,
+            ub: u64,
+            groups: u32,
+            out_rows: u32,
+        }
+        let prm = P10 {
+            gw: gw.off,
+            gs: gs.off,
+            gb: gb.off,
+            uw: uw.off,
+            us: us.off,
+            ub: ub.off,
+            groups: (inn / 128) as u32,
+            out_rows: out as u32,
+        };
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), o);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<P10>() as u64,
+            &prm as *const P10 as *const std::ffi::c_void,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize { width: ((out + 7) / 8) as u64, height: 1, depth: 1 },
+            MTLSize { width: 64, height: 1, depth: 1 },
+        );
+    }
+
+    /// Keel fused MLP block (Op::KeelMlp): one dispatch computing
+    /// silu(rms(x, w_norm) * Wg) * (rms(x, w_norm) * Wu) for MLX-Q2
+    /// gate/up. The pipeline is compiled lazily from the
+    /// Keel-generated source (v3e: the v3r32 schedule retargeted to
+    /// f16 arena scales) on first use, specialized to the op's
+    /// dims; graphs that never carry the op never pay for it.
+    /// Buffer layout follows the generated kernel: 0/1 gate
+    /// packed/scales, 2/3 up packed/scales, 4 x, 5 norm weight,
+    /// 6 out. The MLX bias tensors are not bound: b == -s exactly
+    /// on the Bonsai tensors, so the kernel's s*(code-1) already
+    /// includes them.
+    #[allow(clippy::too_many_arguments)]
+    fn enc_keel_mlp(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gw: &TensorRef,
+        gs: &TensorRef,
+        uw: &TensorRef,
+        us: &TensorRef,
+        w_norm: &TensorRef,
+        x: Act,
+        o: Act,
+        inn: usize,
+        out: usize,
+    ) {
+        let (pipe, rpt) = {
+            let mut slot = self.keel_pipe.borrow_mut();
+            if let Some((p, r)) = slot.as_ref() {
+                (p.clone(), *r)
+            } else {
+                let rpt: usize = std::env::var("KEEL_RPT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|r| [8usize, 16, 32].contains(r))
+                    .unwrap_or(32);
+                let src = crate::keel::mlp_block_program().msl_v3_engine(out, inn, rpt);
+                let p = pipe(&self.device, &src, "keel_mlp_block_v3e")
+                    .expect("keel mlp pipeline");
+                *slot = Some((p.clone(), rpt));
+                (p, rpt)
+            }
+        };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(arena), gw.off);
+        enc.set_buffer(1, Some(arena), gs.off);
+        enc.set_buffer(2, Some(arena), uw.off);
+        enc.set_buffer(3, Some(arena), us.off);
+        enc.set_buffer(4, Some(act), x);
+        enc.set_buffer(5, Some(arena), w_norm.off);
+        enc.set_buffer(6, Some(act), o);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (out / rpt) as u64, height: 1, depth: 1 },
+            MTLSize { width: (rpt * 32) as u64, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_matvec_mlx_b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: &TensorRef,
+        s: &TensorRef,
+        b: &TensorRef,
+        buf: WBuf,
+        x: Act,
+        y: Act,
+        inn: usize,
+        out: usize,
+        k: usize,
+    ) {
+        let wbuf = match buf {
+            WBuf::Arena => self.arena.as_ref().expect("weight arena"),
+            WBuf::Stage => self.stage_buf.as_ref().expect("stage buffer"),
+        };
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P {
+            w_off: u64,
+            s_off: u64,
+            b_off: u64,
+            groups: u32,
+            out_rows: u32,
+            inn: u32,
+            k: u32,
+        }
+        assert_eq!(w.fmt, Fmt::MlxQ2, "enc_matvec_mlx_b on non-Q2 format");
+        let prm = P {
+            w_off: w.off,
+            s_off: s.off,
+            b_off: b.off,
+            groups: (inn / 128) as u32,
+            out_rows: out as u32,
+            inn: inn as u32,
+            k: k as u32,
+        };
+        enc.set_compute_pipeline_state(self.pipes.mlxq2b.as_ref().unwrap());
+        enc.set_buffer(0, Some(wbuf), 0);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        let tg = ((out + 7) / 8).max(1) as u64;
+        enc.dispatch_thread_groups(MTLSize { width: tg, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_attn_b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        q: Act,
+        kv: &KvState,
+        layer: usize,
+        out: Act,
+        heads: usize,
+        hd: usize,
+        kvh: usize,
+        scale: f32,
+        k: usize,
+        pos: usize,
+    ) {
+        #[repr(C)]
+        struct P {
+            hd: u32,
+            qkv_dim: u32,
+            group: u32,
+            pos0: u32,
+            k: u32,
+            heads: u32,
+            scale: f32,
+        }
+        let prm = P {
+            hd: hd as u32,
+            qkv_dim: (kvh * hd) as u32,
+            group: (heads / kvh) as u32,
+            pos0: pos as u32,
+            k: k as u32,
+            heads: heads as u32,
+            scale,
+        };
+        let kvbuf = kv.buf.as_ref().expect("kv buffer");
+        enc.set_compute_pipeline_state(self.pipes.attnb.as_ref().unwrap());
+        enc.set_buffer(0, Some(self.act.as_ref().expect("act arena")), q);
+        enc.set_buffer(1, Some(kvbuf), kv.k_off[layer]);
+        enc.set_buffer(2, Some(kvbuf), kv.v_off[layer]);
+        enc.set_buffer(3, Some(self.act.as_ref().expect("act arena")), out);
+        enc.set_bytes(4, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (heads * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_delta(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        qkv: Act,
+        z: Act,
+        a: Act,
+        b: Act,
+        out: Act,
+        state_off: u64,
+        conv_w: &TensorRef,
+        a_log: &TensorRef,
+        dt_bias: &TensorRef,
+        norm_w: &TensorRef,
+        k_heads: usize,
+        v_heads: usize,
+        lin_dim: usize,
+    ) {
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let state = self.state_buf.as_ref().expect("state buffer");
+        let conv_dim = (2 * k_heads + v_heads) * lin_dim;
+        let conv_off = (state_off / 4) as u64; // in floats
+        let delta_off = conv_off + 3 * conv_dim as u64;
+        // 1) conv + SiLU, in place on the qkv slot.
+        #[repr(C)]
+        struct P1 {
+            conv_off: u64,
+            conv_dim: u32,
+        }
+        let p1 = P1 { conv_off, conv_dim: conv_dim as u32 };
+        enc.set_compute_pipeline_state(self.pipes.delta_conv.as_ref().unwrap());
+        enc.set_buffer(0, Some(act), qkv);
+        enc.set_buffer(1, Some(state), 0);
+        enc.set_buffer(2, Some(arena), conv_w.off);
+        enc.set_bytes(3, std::mem::size_of::<P1>() as u64, &p1 as *const P1 as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: conv_dim as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        // 2) normalize_qk.
+        #[repr(C)]
+        struct P2 {
+            k_heads: u32,
+            lin_dim: u32,
+        }
+        let p2 = P2 { k_heads: k_heads as u32, lin_dim: lin_dim as u32 };
+        enc.set_compute_pipeline_state(self.pipes.delta_norm_qk.as_ref().unwrap());
+        enc.set_buffer(0, Some(act), qkv);
+        enc.set_bytes(1, std::mem::size_of::<P2>() as u64, &p2 as *const P2 as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(MTLSize { width: (2 * k_heads) as u64, height: 1, depth: 1 }, MTLSize { width: lin_dim as u64, height: 1, depth: 1 });
+        // 3) recurrence.
+        #[repr(C)]
+        struct P3 {
+            state_off: u64,
+            k_base: u32,
+            v_base: u32,
+            ratio: u32,
+            lin_dim: u32,
+        }
+        let p3 = P3 {
+            state_off: delta_off,
+            k_base: (k_heads * lin_dim) as u32,
+            v_base: (2 * k_heads * lin_dim) as u32,
+            ratio: (v_heads / k_heads) as u32,
+            lin_dim: lin_dim as u32,
+        };
+        enc.set_compute_pipeline_state(self.pipes.delta_step.as_ref().unwrap());
+        enc.set_buffer(0, Some(act), qkv);
+        enc.set_buffer(1, Some(act), a);
+        enc.set_buffer(2, Some(act), b);
+        enc.set_buffer(3, Some(state), 0);
+        enc.set_buffer(4, Some(arena), a_log.off);
+        enc.set_buffer(5, Some(arena), dt_bias.off);
+        enc.set_buffer(6, Some(act), out);
+        enc.set_bytes(7, std::mem::size_of::<P3>() as u64, &p3 as *const P3 as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(MTLSize { width: (v_heads * lin_dim) as u64, height: 1, depth: 1 }, MTLSize { width: lin_dim as u64, height: 1, depth: 1 });
+        // 4) gated norm (z is bound for the norm dispatch).
+        #[repr(C)]
+        struct P4 {
+            lin_dim: u32,
+        }
+        let p4 = P4 { lin_dim: lin_dim as u32 };
+        enc.set_compute_pipeline_state(self.pipes.delta_gnorm.as_ref().unwrap());
+        enc.set_buffer(0, Some(act), out);
+        enc.set_buffer(1, Some(act), z);
+        enc.set_buffer(2, Some(arena), norm_w.off);
+        enc.set_bytes(3, std::mem::size_of::<P4>() as u64, &p4 as *const P4 as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(MTLSize { width: v_heads as u64, height: 1, depth: 1 }, MTLSize { width: lin_dim as u64, height: 1, depth: 1 });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_head_prep(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        qp: Act,
+        q: Act,
+        gate: Act,
+        kk: Act,
+        vv: Act,
+        kv: &KvState,
+        layer: usize,
+        nq: &TensorRef,
+        nk: &TensorRef,
+        fr: &TensorRef,
+        heads: usize,
+        kvh: usize,
+        hd: usize,
+        eps: f32,
+        pos: usize,
+    ) {
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let kvbuf = kv.buf.as_ref().expect("kv buffer");
+        #[repr(C)]
+        struct P {
+            pos: u32,
+            heads: u32,
+            kvh: u32,
+            hd: u32,
+            qkv_dim: u32,
+            eps: f32,
+        }
+        let prm = P {
+            pos: pos as u32,
+            heads: heads as u32,
+            kvh: kvh as u32,
+            hd: hd as u32,
+            qkv_dim: (kvh * hd) as u32,
+            eps,
+        };
+        enc.set_compute_pipeline_state(self.pipes.head_prep.as_ref().unwrap());
+        enc.set_buffer(0, Some(act), qp);
+        enc.set_buffer(1, Some(act), q);
+        enc.set_buffer(2, Some(act), gate);
+        enc.set_buffer(3, Some(act), kk);
+        enc.set_buffer(4, Some(act), vv);
+        enc.set_buffer(5, Some(kvbuf), kv.k_off[layer]);
+        enc.set_buffer(6, Some(kvbuf), kv.v_off[layer]);
+        enc.set_buffer(7, Some(arena), nq.off);
+        enc.set_buffer(8, Some(arena), nk.off);
+        enc.set_buffer(9, Some(arena), fr.off);
+        enc.set_bytes(10, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (heads + kvh) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    /// Elementwise small ops: kind 0 SiluMul, 1 GateMul,
+    /// 2 ScaleSigmoid, 3 Fma, 4 Zero.
+    #[allow(clippy::too_many_arguments)]
+    fn enc_small2(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        kind: u8,
+        x: Act,
+        f: Act,
+        o: Act,
+        n: usize,
+        s: f32,
+    ) {
+        let act = self.act.as_ref().expect("act arena");
+        let threads = MTLSize { width: n as u64, height: 1, depth: 1 };
+        let tg = MTLSize { width: 256, height: 1, depth: 1 };
+        match kind {
+            0 => {
+                #[repr(C)]
+                struct P {
+                    n: u32,
+                }
+                let prm = P { n: n as u32 };
+                enc.set_compute_pipeline_state(self.pipes.silu_mul.as_ref().unwrap());
+                enc.set_buffer(0, Some(act), x);
+                enc.set_buffer(1, Some(act), f);
+                enc.set_buffer(2, Some(act), o);
+                enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+            }
+            1 | 2 => {
+                #[repr(C)]
+                struct P {
+                    n: u32,
+                }
+                let prm = P { n: n as u32 };
+                let pipe = if kind == 1 {
+                    self.pipes.gate_mul.as_ref().unwrap()
+                } else {
+                    self.pipes.scale_sigmoid.as_ref().unwrap()
+                };
+                enc.set_compute_pipeline_state(pipe);
+                enc.set_buffer(0, Some(act), x);
+                enc.set_buffer(1, Some(act), f);
+                enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+            }
+            3 => {
+                #[repr(C)]
+                struct P {
+                    n: u32,
+                    s: f32,
+                }
+                let prm = P { n: n as u32, s };
+                enc.set_compute_pipeline_state(self.pipes.fma.as_ref().unwrap());
+                enc.set_buffer(0, Some(act), x);
+                enc.set_buffer(1, Some(act), f);
+                enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+            }
+            _ => {
+                #[repr(C)]
+                struct P {
+                    n: u32,
+                }
+                let prm = P { n: n as u32 };
+                enc.set_compute_pipeline_state(self.pipes.zero.as_ref().unwrap());
+                enc.set_buffer(0, Some(act), x);
+                enc.set_bytes(1, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+            }
+        }
+        enc.dispatch_threads(threads, tg);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_matvec(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: &TensorRef,
+        x: Act,
+        y: Act,
+        inn: usize,
+        out: usize,
+        cap: f32,
+        pro: &Prologue,
+    ) {
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        // Prologue::Rms reads its input from pro.src, not from x.
+        let xoff = match pro {
+            Prologue::Rms { src, .. } => *src,
+            _ => x,
+        };
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_buffer(1, Some(act), xoff);
+        enc.set_buffer(2, Some(act), y);
+        match w.fmt {
+            Fmt::MlxQ4 => return,
+            Fmt::MlxQ2 => return,
+            Fmt::Q4_K => {
+                let kpipe = self.keel_q4k_pipe(out, inn);
+                enc.set_compute_pipeline_state(&kpipe);
+                enc.set_buffer(0, Some(arena), w.off);
+                let (groups, threads) = crate::keel::q4k_grid(out);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+                return;
+            }
+            Fmt::Q5_K => {
+                let kpipe = self.keel_q5k_pipe(out, inn);
+                enc.set_compute_pipeline_state(&kpipe);
+                enc.set_buffer(0, Some(arena), w.off);
+                let (groups, threads) = crate::keel::q5k_grid(out);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+                return;
+            }
+            Fmt::Q8_0 => {
+                let kpipe = self.keel_q8_0_pipe(out, inn);
+                enc.set_compute_pipeline_state(&kpipe);
+                enc.set_buffer(0, Some(arena), w.off);
+                let (groups, threads) = crate::keel::q8_0_grid(out);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+                return;
+            }
+            Fmt::F16 | Fmt::BF16 => {
+                let kpipe = if w.fmt == Fmt::BF16 {
+                    self.keel_bf16_pipe(out, inn)
+                } else {
+                    self.keel_f16_pipe(out, inn)
+                };
+                enc.set_compute_pipeline_state(&kpipe);
+                enc.set_buffer(0, Some(arena), w.off);
+                let (groups, threads) = crate::keel::f16_grid(out);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+                return;
+            }
+            Fmt::Q4_0 => {
+                if let Prologue::ActPair { up, .. } = pro {
+                    #[repr(C)]
+                    struct P {
+                        base_off: u64,
+                        blocks: u32,
+                        out_rows: u32,
+                    }
+                    let prm = P { base_off: w.off, blocks: (inn / 32) as u32, out_rows: out as u32 };
+                    enc.set_compute_pipeline_state(self.pipes.q4v2a.as_ref().unwrap());
+                    enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+                    enc.set_buffer(4, Some(act), *up);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: (out / 8) as u64, height: 1, depth: 1 },
+                        MTLSize { width: 64, height: 1, depth: 1 },
+                    );
+                } else if let Prologue::Rms { w: nw, eps, .. } = pro {
+                    #[repr(C)]
+                    struct P {
+                        base_off: u64,
+                        blocks: u32,
+                        out_rows: u32,
+                        inn: u32,
+                        eps: f32,
+                    }
+                    let prm = P {
+                        base_off: w.off,
+                        blocks: (inn / 32) as u32,
+                        out_rows: out as u32,
+                        inn: inn as u32,
+                        eps: *eps,
+                    };
+                    enc.set_compute_pipeline_state(self.pipes.q4v2r.as_ref().unwrap());
+                    enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+                    enc.set_buffer(4, Some(arena), nw.off);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: (out / 8) as u64, height: 1, depth: 1 },
+                        MTLSize { width: 64, height: 1, depth: 1 },
+                    );
+                } else if self.keel_q4_active(out) {
+                    // Keel Q4 v1: the generated kernel is
+                    // statically specialized on (out, inn) and
+                    // takes the weight tensor at the buffer base,
+                    // so rebind buffer 0 at the tensor's arena
+                    // offset (x/y keep their act-arena offsets,
+                    // set above). No Params buffer.
+                    let kpipe = self.keel_q4_pipe(out, inn);
+                    enc.set_compute_pipeline_state(&kpipe);
+                    enc.set_buffer(0, Some(arena), w.off);
+                    let (groups, threads) = crate::keel::q4_grid(out);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: groups as u64, height: 1, depth: 1 },
+                        MTLSize { width: threads as u64, height: 1, depth: 1 },
+                    );
+                } else if self.q4v3_active(out) {
+                    #[repr(C)]
+                    struct P {
+                        base_off: u64,
+                        blocks: u32,
+                        out_rows: u32,
+                    }
+                    let prm = P { base_off: w.off, blocks: (inn / 32) as u32, out_rows: out as u32 };
+                    enc.set_compute_pipeline_state(self.pipes.q4v3.as_ref().unwrap());
+                    enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: (out / 8) as u64, height: 1, depth: 1 },
+                        MTLSize { width: 64, height: 1, depth: 1 },
+                    );
+                } else if self.q4v2_active(out) {
+                    #[repr(C)]
+                    struct P {
+                        base_off: u64,
+                        blocks: u32,
+                        out_rows: u32,
+                    }
+                    let prm = P { base_off: w.off, blocks: (inn / 32) as u32, out_rows: out as u32 };
+                    enc.set_compute_pipeline_state(self.pipes.q4v2.as_ref().unwrap());
+                    enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: (out / 8) as u64, height: 1, depth: 1 },
+                        MTLSize { width: 64, height: 1, depth: 1 },
+                    );
+                } else {
+                    #[repr(C)]
+                    struct P {
+                        base_off: u64,
+                        blocks: u32,
+                    }
+                    let prm = P { base_off: w.off, blocks: (inn / 32) as u32 };
+                    enc.set_compute_pipeline_state(&self.pipes.q4v1);
+                    enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: out as u64, height: 1, depth: 1 },
+                        MTLSize { width: (inn / 32) as u64, height: 1, depth: 1 },
+                    );
+                }
+            }
+            Fmt::Q6_K => {
+                if let Prologue::Rms { w: nw, eps, .. } = pro {
+                    #[repr(C)]
+                    struct P {
+                        base_off: u64,
+                        blocks: u32,
+                        out_rows: u32,
+                        cap: f32,
+                        sg_per_tg: u32,
+                        inn: u32,
+                        eps: f32,
+                    }
+                    let prm = P {
+                        base_off: w.off,
+                        blocks: (inn / 256) as u32,
+                        out_rows: out as u32,
+                        cap,
+                        sg_per_tg: 2,
+                        inn: inn as u32,
+                        eps: *eps,
+                    };
+                    enc.set_compute_pipeline_state(self.pipes.q6v2r.as_ref().unwrap());
+                    enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+                    enc.set_buffer(4, Some(arena), nw.off);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: (out / 8) as u64, height: 1, depth: 1 },
+                        MTLSize { width: 64, height: 1, depth: 1 },
+                    );
+                } else if self.keel_q6k_active(out) {
+                    let kpipe = self.keel_q6k_pipe(out, inn, cap);
+                    enc.set_compute_pipeline_state(&kpipe);
+                    enc.set_buffer(0, Some(arena), w.off);
+                    let (groups, threads) = crate::keel::q6k_grid(out);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: groups as u64, height: 1, depth: 1 },
+                        MTLSize { width: threads as u64, height: 1, depth: 1 },
+                    );
+                } else if self.q6k_v5_active(out) {
+                    // v5: 2 simdgroups x 2 rows = 4 rows per
+                    // threadgroup (ggml N_R0=2 geometry).
+                    #[repr(C)]
+                    struct P {
+                        base_off: u64,
+                        blocks: u32,
+                        out_rows: u32,
+                        cap: f32,
+                        sg_per_tg: u32,
+                    }
+                    let prm = P {
+                        base_off: w.off,
+                        blocks: (inn / 256) as u32,
+                        out_rows: out as u32,
+                        cap,
+                        sg_per_tg: 2,
+                    };
+                    enc.set_compute_pipeline_state(self.pipes.q6v5.as_ref().unwrap());
+                    enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: (out / 4) as u64, height: 1, depth: 1 },
+                        MTLSize { width: 64, height: 1, depth: 1 },
+                    );
+                } else if self.q6k_v3_active(out) {
+                    #[repr(C)]
+                    struct P {
+                        base_off: u64,
+                        blocks: u32,
+                        out_rows: u32,
+                        cap: f32,
+                        sg_per_tg: u32,
+                    }
+                    let prm = P {
+                        base_off: w.off,
+                        blocks: (inn / 256) as u32,
+                        out_rows: out as u32,
+                        cap,
+                        sg_per_tg: 2,
+                    };
+                    enc.set_compute_pipeline_state(self.pipes.q6v3.as_ref().unwrap());
+                    enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: (out / 8) as u64, height: 1, depth: 1 },
+                        MTLSize { width: 64, height: 1, depth: 1 },
+                    );
+                } else if self.q6k_v2_active(out) {
+                    #[repr(C)]
+                    struct P {
+                        base_off: u64,
+                        blocks: u32,
+                        out_rows: u32,
+                        cap: f32,
+                        sg_per_tg: u32,
+                    }
+                    let prm = P {
+                        base_off: w.off,
+                        blocks: (inn / 256) as u32,
+                        out_rows: out as u32,
+                        cap,
+                        sg_per_tg: 2,
+                    };
+                    enc.set_compute_pipeline_state(self.pipes.q6v2.as_ref().unwrap());
+                    enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+                    enc.dispatch_thread_groups(
+                        MTLSize { width: (out / 8) as u64, height: 1, depth: 1 },
+                        MTLSize { width: 64, height: 1, depth: 1 },
+                    );
+                } else {
+                    #[repr(C)]
+                    struct P {
+                        base_off: u64,
+                        blocks: u32,
+                    }
+                    let prm = P { base_off: w.off, blocks: (inn / 256) as u32 };
+                    enc.set_compute_pipeline_state(&self.pipes.q6v1);
+                    enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+                    enc.dispatch_threads(
+                        MTLSize { width: (out * 256) as u64, height: 1, depth: 1 },
+                        MTLSize { width: 256, height: 1, depth: 1 },
+                    );
+                }
+            }
+            Fmt::F32 => unreachable!("F32 matvec declined by graph_supported"),
+        }
+    }
+
+    fn enc_rms(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        x: Act,
+        y: Act,
+        w: Option<TensorRef>,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) {
+        #[repr(C)]
+        struct P {
+            n: u32,
+            use_w: u32,
+            eps: f32,
+        }
+        let act = self.act.as_ref().expect("act arena");
+        let prm = P { n: n as u32, use_w: w.is_some() as u32, eps };
+        enc.set_compute_pipeline_state(&self.pipes.rms);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(act), y);
+        match w {
+            Some(wr) => enc.set_buffer(2, Some(self.arena.as_ref().expect("weight arena")), wr.off),
+            // Weightless norm: the weight buffer is never read (use_w=0);
+            // bind the act arena as a dummy, mirroring the resident path.
+            None => enc.set_buffer(2, Some(act), 0),
+        }
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: rows as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_rope(&self, enc: &ComputeCommandEncoderRef, v: Act, fr: TensorRef, heads: usize, hd: usize, pos: usize) {
+        #[repr(C)]
+        struct P {
+            hd: u32,
+            pos: u32,
+        }
+        let prm = P { hd: hd as u32, pos: pos as u32 };
+        enc.set_compute_pipeline_state(&self.pipes.rope);
+        enc.set_buffer(0, Some(self.act.as_ref().expect("act arena")), v);
+        enc.set_buffer(1, Some(self.arena.as_ref().expect("weight arena")), fr.off);
+        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (heads * hd / 2) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn enc_attn(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        q: Act,
+        k: Act,
+        v: Act,
+        kv: &KvState,
+        layer: usize,
+        out: Act,
+        heads: usize,
+        hd: usize,
+        kvh: usize,
+        win: usize,
+        scale: f32,
+        prep: &Option<AttnPrep>,
+        pos: usize,
+    ) {
+        if let Some(p) = prep {
+            #[repr(C)]
+            struct P {
+                pos: u32,
+                npos: u32,
+                hd: u32,
+                group: u32,
+                kvh: u32,
+                qkv_dim: u32,
+                win: u32,
+                scale: f32,
+                v_from_k: u32,
+                eps: f32,
+            }
+            let prm = P {
+                pos: pos as u32,
+                npos: (pos + 1) as u32,
+                hd: hd as u32,
+                group: (heads / kvh) as u32,
+                kvh: kvh as u32,
+                qkv_dim: (kvh * hd) as u32,
+                win: win as u32,
+                scale,
+                v_from_k: p.v_from_k as u32,
+                eps: p.eps,
+            };
+            let kvbuf = kv.buf.as_ref().expect("kv buffer");
+            let arena = self.arena.as_ref().expect("weight arena");
+            let act = self.act.as_ref().expect("act arena");
+            if kv.is_f16() {
+                enc.set_compute_pipeline_state(self.pipes.attn_prep_f16.as_ref().expect("attn_prep_f16 pipeline"));
+            } else {
+                enc.set_compute_pipeline_state(self.pipes.attn_prep.as_ref().unwrap());
+            }
+            enc.set_buffer(0, Some(act), q);
+            enc.set_buffer(1, Some(act), k);
+            enc.set_buffer(2, Some(act), v);
+            enc.set_buffer(3, Some(kvbuf), kv.k_off[layer]);
+            enc.set_buffer(4, Some(kvbuf), kv.v_off[layer]);
+            enc.set_buffer(5, Some(act), out);
+            enc.set_buffer(6, Some(arena), p.fr.off);
+            enc.set_buffer(7, Some(arena), p.nq.off);
+            enc.set_buffer(8, Some(arena), p.nk.off);
+            enc.set_bytes(9, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(
+                MTLSize { width: heads as u64, height: 1, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            return;
+        }
+        #[repr(C)]
+        struct P {
+            hd: u32,
+            qkv_dim: u32,
+            group: u32,
+            npos: u32,
+            pos: u32,
+            win: u32,
+            scale: f32,
+        }
+        let prm = P {
+            hd: hd as u32,
+            qkv_dim: (kvh * hd) as u32,
+            group: (heads / kvh) as u32,
+            npos: (pos + 1) as u32,
+            pos: pos as u32,
+            win: win as u32,
+            scale,
+        };
+        let kvbuf = kv.buf.as_ref().expect("kv buffer");
+        let npos = pos + 1;
+        let active_len = if win != 0 && npos > win { win } else { npos };
+        let use_splitk = (kv.is_q8() || (self.splitk_on && active_len >= 256) || npos > 2048)
+            && hd % 4 == 0
+            && hd <= 512
+            && heads <= 64
+            && self.pipes.attn_splitk_p1.is_some()
+            && self.pipes.attn_splitk_p2.is_some();
+        if use_splitk {
+            let n_splits: u32 = if active_len >= 1024 {
+                16
+            } else if active_len >= 512 {
+                8
+            } else if active_len >= 256 {
+                4
+            } else {
+                1
+            };
+            #[repr(C)]
+            struct SplitKP {
+                hd: u32,
+                qkv_dim: u32,
+                group: u32,
+                npos: u32,
+                pos: u32,
+                win: u32,
+                scale: f32,
+                n_splits: u32,
+            }
+            let sprm = SplitKP {
+                hd: hd as u32,
+                qkv_dim: (kvh * hd) as u32,
+                group: (heads / kvh) as u32,
+                npos: npos as u32,
+                pos: pos as u32,
+                win: win as u32,
+                scale,
+                n_splits,
+            };
+            let p1 = match kv.kv_fmt {
+                KvFmt::F32 => self.pipes.attn_splitk_p1.as_ref().unwrap(),
+                KvFmt::F16 => self.pipes.attn_splitk_p1_f16.as_ref().unwrap(),
+                KvFmt::Q8_0 => self.pipes.attn_splitk_p1_q8.as_ref().unwrap(),
+            };
+            let p2 = self.pipes.attn_splitk_p2.as_ref().unwrap();
+            let act = self.act.as_ref().expect("act arena");
+            enc.set_compute_pipeline_state(p1);
+            enc.set_buffer(0, Some(act), q);
+            enc.set_buffer(1, Some(kvbuf), kv.k_off[layer]);
+            enc.set_buffer(2, Some(kvbuf), kv.v_off[layer]);
+            enc.set_buffer(3, Some(&self.splitk_buf), 0);
+            enc.set_buffer(4, Some(&self.splitk_buf), 8192);
+            enc.set_bytes(5, std::mem::size_of::<SplitKP>() as u64, &sprm as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize { width: heads as u64, height: n_splits as u64, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            enc.set_compute_pipeline_state(p2);
+            enc.set_buffer(0, Some(&self.splitk_buf), 0);
+            enc.set_buffer(1, Some(&self.splitk_buf), 8192);
+            enc.set_buffer(2, Some(act), out);
+            enc.set_bytes(3, std::mem::size_of::<SplitKP>() as u64, &sprm as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize { width: heads as u64, height: 1, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            return;
+        }
+        if kv.is_f16() {
+            if self.keel_attn_on && hd % 4 == 0 && hd <= 512 {
+                enc.set_compute_pipeline_state(self.pipes.attn_v2_f16.as_ref().expect("attn_v2_f16 pipeline"));
+            } else {
+                enc.set_compute_pipeline_state(self.pipes.attn_f16.as_ref().expect("attn_f16 pipeline"));
+            }
+        } else if self.keel_attn_on && hd % 4 == 0 && hd <= 512 {
+            enc.set_compute_pipeline_state(self.pipes.attn_v2.as_ref().expect("attn_v2 pipeline"));
+        } else {
+            enc.set_compute_pipeline_state(&self.pipes.attn);
+        }
+        enc.set_buffer(0, Some(self.act.as_ref().expect("act arena")), q);
+        enc.set_buffer(1, Some(kvbuf), kv.k_off[layer]);
+        enc.set_buffer(2, Some(kvbuf), kv.v_off[layer]);
+        enc.set_buffer(3, Some(self.act.as_ref().expect("act arena")), out);
+        enc.set_bytes(4, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: heads as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_chain(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        ba: Act,
+        bx: Act,
+        bh: Act,
+        wpa: TensorRef,
+        wff: TensorRef,
+        n: usize,
+        eps: f32,
+    ) {
+        #[repr(C)]
+        struct P {
+            n: u32,
+            eps: f32,
+        }
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        let prm = P { n: n as u32, eps };
+        enc.set_compute_pipeline_state(&self.pipes.chain);
+        enc.set_buffer(0, Some(act), ba);
+        enc.set_buffer(1, Some(act), bx);
+        enc.set_buffer(2, Some(act), bh);
+        enc.set_buffer(3, Some(arena), wpa.off);
+        enc.set_buffer(4, Some(arena), wff.off);
+        enc.set_bytes(5, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_tail(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        bf: Act,
+        bx: Act,
+        wpf: TensorRef,
+        n: usize,
+        eps: f32,
+        los: f32,
+    ) {
+        #[repr(C)]
+        struct P {
+            n: u32,
+            eps: f32,
+            los: f32,
+        }
+        let act = self.act.as_ref().expect("act arena");
+        let prm = P { n: n as u32, eps, los };
+        enc.set_compute_pipeline_state(&self.pipes.tail);
+        enc.set_buffer(0, Some(act), bf);
+        enc.set_buffer(1, Some(act), bx);
+        enc.set_buffer(2, Some(self.arena.as_ref().expect("weight arena")), wpf.off);
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_tail_norm(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        bf: Act,
+        bx: Act,
+        bh: Act,
+        wpf: TensorRef,
+        wnext: TensorRef,
+        n: usize,
+        eps: f32,
+        los: f32,
+    ) {
+        #[repr(C)]
+        struct P {
+            n: u32,
+            eps: f32,
+            los: f32,
+        }
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        let prm = P { n: n as u32, eps, los };
+        enc.set_compute_pipeline_state(self.pipes.tail_norm.as_ref().expect("tail_norm pipeline"));
+        enc.set_buffer(0, Some(act), bf);
+        enc.set_buffer(1, Some(act), bx);
+        enc.set_buffer(2, Some(act), bh);
+        enc.set_buffer(3, Some(arena), wpf.off);
+        enc.set_buffer(4, Some(arena), wnext.off);
+        enc.set_bytes(5, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_prep(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        kv: &KvState,
+        q: Act,
+        k: Act,
+        v: Act,
+        layer: usize,
+        nq: TensorRef,
+        nk: TensorRef,
+        fr: TensorRef,
+        heads: usize,
+        kvh: usize,
+        hd: usize,
+        swa: bool,
+        eps: f32,
+        pos: usize,
+    ) {
+        #[repr(C)]
+        struct P {
+            hd: u32,
+            heads: u32,
+            kvh: u32,
+            qkv_dim: u32,
+            pos: u32,
+            swa: u32,
+            eps: f32,
+        }
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        let kvbuf = kv.buf.as_ref().expect("kv buffer");
+        let prm = P {
+            hd: hd as u32,
+            heads: heads as u32,
+            kvh: kvh as u32,
+            qkv_dim: (kvh * hd) as u32,
+            pos: pos as u32,
+            swa: swa as u32,
+            eps,
+        };
+        if kv.is_f16() {
+            enc.set_compute_pipeline_state(self.pipes.prep_f16.as_ref().expect("prep_f16 pipeline"));
+        } else {
+            enc.set_compute_pipeline_state(&self.pipes.prep);
+        }
+        enc.set_buffer(0, Some(act), q);
+        enc.set_buffer(1, Some(act), k);
+        enc.set_buffer(2, Some(act), v);
+        enc.set_buffer(3, Some(kvbuf), kv.k_off[layer]);
+        enc.set_buffer(4, Some(kvbuf), kv.v_off[layer]);
+        enc.set_buffer(5, Some(arena), nq.off);
+        enc.set_buffer(6, Some(arena), nk.off);
+        enc.set_buffer(7, Some(arena), fr.off);
+        enc.set_bytes(8, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (heads + kvh) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_act(&self, enc: &ComputeCommandEncoderRef, g: Act, u: Act, o: Act, n: usize) {
+        #[repr(C)]
+        struct P {
+            n: u32,
+        }
+        let act = self.act.as_ref().expect("act arena");
+        let prm = P { n: n as u32 };
+        enc.set_compute_pipeline_state(&self.pipes.act);
+        enc.set_buffer(0, Some(act), g);
+        enc.set_buffer(1, Some(act), u);
+        enc.set_buffer(2, Some(act), o);
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: ((n + 3) / 4) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_add(&self, enc: &ComputeCommandEncoderRef, x: Act, a: Act, n: usize) {
+        #[repr(C)]
+        struct P {
+            n: u32,
+        }
+        let act = self.act.as_ref().expect("act arena");
+        let prm = P { n: n as u32 };
+        enc.set_compute_pipeline_state(&self.pipes.add);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(act), a);
+        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: n as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_adds(&self, enc: &ComputeCommandEncoderRef, x: Act, f: Act, n: usize, s: f32) {
+        #[repr(C)]
+        struct P {
+            n: u32,
+            s: f32,
+        }
+        let act = self.act.as_ref().expect("act arena");
+        let prm = P { n: n as u32, s };
+        enc.set_compute_pipeline_state(&self.pipes.adds);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(act), f);
+        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: n as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_copy(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        kv: &KvState,
+        src: Addr,
+        dst: Addr,
+        n: usize,
+        dst_elem_off: usize,
+    ) {
+        #[repr(C)]
+        struct P {
+            n: u32,
+            doff: u32,
+        }
+        let prm = P { n: n as u32, doff: dst_elem_off as u32 };
+        let (sb, soff) = self.resolve(kv, src);
+        let (db, doff) = self.resolve(kv, dst);
+        if kv.is_f16() && matches!(dst, Addr::KvK(_) | Addr::KvV(_)) {
+            // f16 KV append (round 3): src is an f32 activation slot,
+            // dst is the layer's half-precision KV region. doff stays
+            // in ELEMENTS (halves), so the per-position stride the
+            // caller computed is unchanged.
+            enc.set_compute_pipeline_state(self.pipes.copy_f16.as_ref().expect("copy_f16 pipeline"));
+            enc.set_buffer(0, Some(&sb), soff);
+            enc.set_buffer(1, Some(&db), doff);
+            enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+            enc.dispatch_threads(
+                MTLSize { width: n as u64, height: 1, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            return;
+        }
+        enc.set_compute_pipeline_state(&self.pipes.copy);
+        enc.set_buffer(0, Some(&sb), soff);
+        enc.set_buffer(1, Some(&db), doff);
+        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: n as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_softcap(&self, enc: &ComputeCommandEncoderRef, v: Act, n: usize, cap: f32) {
+        #[repr(C)]
+        struct P {
+            n: u32,
+            cap: f32,
+        }
+        let prm = P { n: n as u32, cap };
+        enc.set_compute_pipeline_state(&self.pipes.cap);
+        enc.set_buffer(0, Some(self.act.as_ref().expect("act arena")), v);
+        enc.set_bytes(1, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: n as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+}
+
+/// The shared core runtime (one per process, like the hand-rolled
+/// path's Ctx). `None` inside = Metal unavailable; the core declines.
+#[cfg(target_os = "macos")]
+pub fn runtime() -> &'static std::sync::Mutex<Option<Runtime>> {
+    static RT: std::sync::OnceLock<std::sync::Mutex<Option<Runtime>>> = std::sync::OnceLock::new();
+    RT.get_or_init(|| std::sync::Mutex::new(Runtime::new()))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod kv_tests {
+    use super::*;
+
+    #[test]
+    fn kv_q8_and_rope_shift_match_reference() {
+        let mut rt = match Runtime::new() {
+            Some(r) => r,
+            None => return,
+        };
+        let (heads, kvh, hd, cap) = (4usize, 2usize, 64usize, 32usize);
+        let q_dim = heads * hd;
+        let kv_dim = kvh * hd;
+        let hf = hd / 2;
+        let fr_vec: Vec<f32> = (0..hf)
+            .map(|i| 10000.0f64.powf(-2.0 * (i as f64) / (hd as f64)) as f32)
+            .collect();
+        let fr_bytes = unsafe {
+            std::slice::from_raw_parts(fr_vec.as_ptr() as *const u8, fr_vec.len() * 4)
+        };
+        rt.begin_model(align256(fr_bytes.len() as u64) + 1024, 65536);
+        let fr_ref = rt.stage(fr_bytes, Fmt::F32, 1, hf as u64);
+        rt.finish_staging();
+
+        let bq = rt.act_alloc((q_dim * 4) as u64);
+        let bk = rt.act_alloc((kv_dim * 4) as u64);
+        let bv = rt.act_alloc((kv_dim * 4) as u64);
+        let bout = rt.act_alloc((q_dim * 4) as u64);
+
+        let make_kv = |rt: &Runtime, fmt: KvFmt| -> KvState {
+            let reg = align256((cap * fmt.slot_bytes(kv_dim)) as u64);
+            let buf = rt.alloc_kv(reg * 2).unwrap();
+            KvState { buf: Some(buf), k_off: vec![0], v_off: vec![reg], cap, layers: 1, dead: false, kv_fmt: fmt }
+        };
+
+        let q_in: Vec<f32> = (0..q_dim).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.08).collect();
+        let make_k = |p: usize| -> Vec<f32> {
+            (0..kv_dim).map(|i| (((i * 17 + p * 7) % 31) as f32 - 15.0) * 0.08).collect()
+        };
+        let make_v = |p: usize| -> Vec<f32> {
+            (0..kv_dim).map(|i| (((i * 23 + p * 11) % 37) as f32 - 18.0) * 0.07).collect()
+        };
+
+        for &rope_neox in &[true, false] {
+            // 1) Compare F32 vs F16 vs Q8_0 attention output over 10 tokens.
+            let mut outs = Vec::new();
+            for &fmt in &[KvFmt::F32, KvFmt::F16, KvFmt::Q8_0] {
+                let kv = make_kv(&rt, fmt);
+                let ops = vec![
+                    Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_neox, eps: 1e-6 },
+                    Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None },
+                ];
+                for p in 0..10 {
+                    rt.write_act(bq, &q_in);
+                    rt.write_act(bk, &make_k(p));
+                    rt.write_act(bv, &make_v(p));
+                    assert!(rt.encode_segment(&ops, &kv, p));
+                }
+                let mut o = vec![0f32; q_dim];
+                rt.read_act(bout, &mut o);
+                outs.push(o);
+            }
+            let diff_f16 = outs[0].iter().zip(&outs[1]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let diff_q8 = outs[0].iter().zip(&outs[2]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(diff_f16 < 2e-3, "kv f16 attn diff={diff_f16} (neox={rope_neox})");
+            assert!(diff_q8 < 2e-2, "kv q8_0 attn diff={diff_q8} (neox={rope_neox})");
+
+            // 2) Verify GPU delta-RoPE KV shift (`n_keep=2, n_discard=3` on 10 tokens -> 7 tokens)
+            //    matches fresh evaluation of kept tokens [0, 1, 5, 6, 7, 8, 9] at positions 0..7!
+            let kept_src = [0usize, 1, 5, 6, 7, 8, 9];
+            for &fmt in &[KvFmt::F32, KvFmt::F16, KvFmt::Q8_0] {
+                let kv_shift = make_kv(&rt, fmt);
+                let kv_fresh = make_kv(&rt, fmt);
+                let ops_prep = vec![
+                    Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_neox, eps: 1e-6 },
+                ];
+                let ops_both = vec![
+                    Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_neox, eps: 1e-6 },
+                    Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None },
+                ];
+                // Populate 0..10 into kv_shift, then shift (n_keep=2, n_discard=3 -> len 7).
+                for p in 0..10 {
+                    rt.write_act(bq, &q_in);
+                    rt.write_act(bk, &make_k(p));
+                    rt.write_act(bv, &make_v(p));
+                    assert!(rt.encode_segment(&ops_prep, &kv_shift, p));
+                }
+                assert!(rt.shift_kv_rope(&kv_shift, fr_ref, kvh, hd, rope_neox, 2, 3, 10));
+                // Now evaluate token 10 at pos=7 on kv_shift.
+                rt.write_act(bq, &q_in);
+                rt.write_act(bk, &make_k(10));
+                rt.write_act(bv, &make_v(10));
+                assert!(rt.encode_segment(&ops_both, &kv_shift, 7));
+                let mut o_shift = vec![0f32; q_dim];
+                rt.read_act(bout, &mut o_shift);
+
+                // Populate fresh [0, 1, 5, 6, 7, 8, 9] at pos 0..7 + token 10 at pos 7.
+                for (new_p, &orig_p) in kept_src.iter().enumerate() {
+                    rt.write_act(bq, &q_in);
+                    rt.write_act(bk, &make_k(orig_p));
+                    rt.write_act(bv, &make_v(orig_p));
+                    assert!(rt.encode_segment(&ops_prep, &kv_fresh, new_p));
+                }
+                rt.write_act(bq, &q_in);
+                rt.write_act(bk, &make_k(10));
+                rt.write_act(bv, &make_v(10));
+                assert!(rt.encode_segment(&ops_both, &kv_fresh, 7));
+                let mut o_fresh = vec![0f32; q_dim];
+                rt.read_act(bout, &mut o_fresh);
+
+                let max_d = o_shift.iter().zip(&o_fresh).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                let tol = match fmt {
+                    KvFmt::F32 => 1e-5,
+                    KvFmt::F16 => 3e-3,
+                    KvFmt::Q8_0 => 2e-2,
+                };
+                assert!(max_d < tol, "shift_kv_rope({:?}, neox={rope_neox}) max_diff={max_d} >= {tol}", fmt);
+            }
+        }
+    }
+}

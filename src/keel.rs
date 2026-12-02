@@ -1,0 +1,6143 @@
+//! Keel — the Underkeel kernel language, v0 (see KEEL.md).
+//!
+//! A Keel program is a validated chain of stages with static shapes and
+//! quantization as part of the program, not runtime flags. A program
+//! lowers to ONE specialized Metal kernel (shapes and group size baked
+//! in as literals) and has a CPU reference interpreter built on
+//! `kernels.rs`, so every fused kernel can be gated against the
+//! unfused composition before it ever touches the GPU.
+//!
+//! Packing convention is the existing one from `kernels.rs`: ternary
+//! weights in {-1, 0, +1} as 2-bit codes (0=-1, 1=0, 2=+1), 4 per
+//! byte, row-major [rows x cols], per-group f32 scale, group=128
+//! unless a program says otherwise.
+use crate::kernels;
+use rayon::prelude::*;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeelError {
+    EmptyProgram,
+    BadStageOrder(String),
+    BadGroup(usize),
+    BadEps(f32),
+    MissingInput(&'static str),
+    ShapeMismatch(String),
+}
+
+impl std::fmt::Display for KeelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeelError::EmptyProgram => write!(f, "keel: program has no stages"),
+            KeelError::BadStageOrder(m) => write!(f, "keel: bad stage order: {m}"),
+            KeelError::BadGroup(g) => write!(f, "keel: group size must be >= 1, got {g}"),
+            KeelError::BadEps(e) => write!(f, "keel: rmsnorm eps must be > 0, got {e}"),
+            KeelError::MissingInput(n) => write!(f, "keel: missing input {n}"),
+            KeelError::ShapeMismatch(m) => write!(f, "keel: shape mismatch: {m}"),
+        }
+    }
+}
+impl std::error::Error for KeelError {}
+
+/// One stage of a Keel program. The chain is the language: order is
+/// meaning, and the builder rejects chains that cannot lower.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Stage {
+    /// Fused RMSNorm over the input vector. If present it must be first.
+    RmsNorm { eps: f32 },
+    /// Single ternary matvec: y = W x, W packed 2-bit, per-group scale.
+    TernaryMatVec { group: usize },
+    /// Gate and up ternary matvecs in one pass over the input:
+    /// the Bonsai MLP pair that feeds SiluMul.
+    DualTernaryMatVec { group: usize },
+    /// GGUF Q4_0 matvec: y = W x, W in raw GGUF block layout
+    /// (18 bytes per 32 elements: f16 scale, then 16 nibble bytes;
+    /// element i is the low nibble of byte i, element i+16 the
+    /// high nibble, value = nibble - 8). The format fixes the
+    /// block size at 32, so there is no group parameter. This is
+    /// the Gemma weight format — the stage that lets a Keel
+    /// program express Gemma's dominant kernel at all.
+    Q4MatVec,
+    /// GGUF Q6_K matvec: y = W x (+ optional softcap), W in raw GGUF
+    /// block_q6_K layout (210 bytes per 256 elements).
+    Q6KMatVec,
+    /// GGUF Q4_K matvec: y = W x, W in raw GGUF block_q4_K layout
+    /// (144 bytes per 256 elements: f16 d, f16 dmin, 12B packed 6-bit
+    /// scales/mins, 128B 4-bit nibbles).
+    Q4KMatVec,
+    /// GGUF Q5_K matvec: y = W x, W in raw GGUF block_q5_K layout
+    /// (176 bytes per 256 elements: f16 d, f16 dmin, 12B scales, 32B qh, 128B qs).
+    Q5KMatVec,
+    /// GGUF Q8_0 matvec: y = W x, W in raw GGUF block_q8_0 layout
+    /// (34 bytes per 32 elements: f16 d, 32 int8 quants).
+    Q8_0MatVec,
+    /// GGUF F16 matvec: y = W x, W in raw IEEE-754 half row-major layout (2 bytes/elem).
+    F16MatVec,
+    /// GGUF BF16 matvec: y = W x, W in raw bfloat16 row-major layout (2 bytes/elem).
+    BF16MatVec,
+    /// y = silu(gate) * up. Only legal directly after DualTernaryMatVec.
+    SiluMul,
+}
+
+#[derive(Debug, Default)]
+pub struct KernelBuilder {
+    name: String,
+    stages: Vec<Stage>,
+}
+
+impl KernelBuilder {
+    pub fn new(name: &str) -> Self {
+        KernelBuilder { name: name.to_string(), stages: Vec::new() }
+    }
+    pub fn stage(mut self, s: Stage) -> Self {
+        self.stages.push(s);
+        self
+    }
+    pub fn build(self) -> Result<KernelProgram, KeelError> {
+        if self.stages.is_empty() {
+            return Err(KeelError::EmptyProgram);
+        }
+        for (i, s) in self.stages.iter().enumerate() {
+            match *s {
+                Stage::RmsNorm { eps } => {
+                    if eps <= 0.0 {
+                        return Err(KeelError::BadEps(eps));
+                    }
+                    if i != 0 {
+                        return Err(KeelError::BadStageOrder(
+                            "RmsNorm must be the first stage".into(),
+                        ));
+                    }
+                }
+                Stage::TernaryMatVec { group } | Stage::DualTernaryMatVec { group } => {
+                    if group == 0 {
+                        return Err(KeelError::BadGroup(group));
+                    }
+                }
+                Stage::Q4MatVec
+                | Stage::Q6KMatVec
+                | Stage::Q4KMatVec
+                | Stage::Q5KMatVec
+                | Stage::Q8_0MatVec
+                | Stage::F16MatVec
+                | Stage::BF16MatVec => {}
+                Stage::SiluMul => {
+                    let prev_ok = i > 0
+                        && matches!(self.stages[i - 1], Stage::DualTernaryMatVec { .. });
+                    if !prev_ok {
+                        return Err(KeelError::BadStageOrder(
+                            "SiluMul must directly follow DualTernaryMatVec".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        let has_matvec = self.stages.iter().any(|s| {
+            matches!(
+                s,
+                Stage::TernaryMatVec { .. }
+                | Stage::DualTernaryMatVec { .. }
+                | Stage::Q4MatVec
+                | Stage::Q6KMatVec
+                | Stage::Q4KMatVec
+                | Stage::Q5KMatVec
+                | Stage::Q8_0MatVec
+                | Stage::F16MatVec
+                | Stage::BF16MatVec
+            )
+        });
+        if !has_matvec {
+            return Err(KeelError::BadStageOrder(
+                "program needs at least one matvec stage".into(),
+            ));
+        }
+        Ok(KernelProgram { name: self.name, stages: self.stages })
+    }
+}
+
+/// Inputs for the CPU reference interpreter. `b` is the second (up)
+/// matrix, required by DualTernaryMatVec and ignored otherwise.
+pub struct CpuInputs<'a> {
+    pub x: &'a [f32],
+    pub norm_w: Option<&'a [f32]>,
+    pub packed_a: &'a [u8],
+    pub scales_a: &'a [f32],
+    pub packed_b: Option<&'a [u8]>,
+    pub scales_b: Option<&'a [f32]>,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct KernelProgram {
+    pub name: String,
+    pub stages: Vec<Stage>,
+}
+
+impl KernelProgram {
+    fn group(&self) -> usize {
+        self.stages
+            .iter()
+            .find_map(|s| match s {
+                Stage::TernaryMatVec { group } | Stage::DualTernaryMatVec { group } => {
+                    Some(*group)
+                }
+                _ => None,
+            })
+            .unwrap_or(128)
+    }
+    fn eps(&self) -> Option<f32> {
+        self.stages.iter().find_map(|s| match s {
+            Stage::RmsNorm { eps } => Some(*eps),
+            _ => None,
+        })
+    }
+    fn is_dual(&self) -> bool {
+        self.stages
+            .iter()
+            .any(|s| matches!(s, Stage::DualTernaryMatVec { .. }))
+    }
+
+    /// Human-readable summary of the program, for logs and run records.
+    pub fn describe(&self) -> String {
+        let parts: Vec<String> = self
+            .stages
+            .iter()
+            .map(|s| match s {
+                Stage::RmsNorm { eps } => format!("rmsnorm(eps={eps})"),
+                Stage::TernaryMatVec { group } => format!("ternary_matvec(g={group})"),
+                Stage::DualTernaryMatVec { group } => {
+                    format!("dual_ternary_matvec(g={group})")
+                }
+                Stage::Q4MatVec => "q4_matvec(gguf-block32)".to_string(),
+                Stage::Q6KMatVec => "q6k_matvec(gguf-block256)".to_string(),
+                Stage::Q4KMatVec => "q4k_matvec(gguf-block256)".to_string(),
+                Stage::Q5KMatVec => "q5k_matvec(gguf-block256)".to_string(),
+                Stage::Q8_0MatVec => "q8_0_matvec(gguf-block32)".to_string(),
+                Stage::F16MatVec => "f16_matvec".to_string(),
+                Stage::BF16MatVec => "bf16_matvec".to_string(),
+                Stage::SiluMul => "silu_mul".to_string(),
+            })
+            .collect();
+        format!("keel[{}]: {}", self.name, parts.join(" -> "))
+    }
+
+    /// CPU reference: run the stage chain fused, in one pass per row.
+    /// Must agree with the unfused `kernels.rs` composition; the tests
+    /// and `keel_bench check` enforce that.
+    pub fn run_cpu(&self, inp: &CpuInputs) -> Result<Vec<f32>, KeelError> {
+        let group = self.group();
+        if inp.cols == 0 || inp.rows == 0 {
+            return Err(KeelError::ShapeMismatch("rows/cols must be > 0".into()));
+        }
+        if inp.x.len() != inp.cols {
+            return Err(KeelError::ShapeMismatch(format!(
+                "x len {} != cols {}",
+                inp.x.len(),
+                inp.cols
+            )));
+        }
+        // Stage 1 (optional): norm. Computed once here; the generated
+        // Metal kernel recomputes the rms inverse per thread instead
+        // (x is hidden-size and L2-resident — see KEEL.md tradeoff).
+        let normed: Vec<f32>;
+        let x: &[f32] = match self.eps() {
+            Some(eps) => {
+                let w = inp.norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+                if w.len() != inp.cols {
+                    return Err(KeelError::ShapeMismatch("norm_w len != cols".into()));
+                }
+                normed = kernels::rmsnorm(inp.x, w, eps);
+                &normed
+            }
+            None => inp.x,
+        };
+        let dual = self.is_dual();
+        let (pb, sb) = if dual {
+            (
+                Some(inp.packed_b.ok_or(KeelError::MissingInput("packed_b"))?),
+                Some(inp.scales_b.ok_or(KeelError::MissingInput("scales_b"))?),
+            )
+        } else {
+            (None, None)
+        };
+        let row_bytes = (inp.cols + 3) / 4;
+        let gpr = inp.cols.div_ceil(group);
+        let mut y = vec![0f32; inp.rows];
+        y.par_iter_mut().enumerate().for_each(|(row, out)| {
+            let base = row * row_bytes;
+            let sbase = row * gpr;
+            let (mut acc_a, mut acc_b) = (0f32, 0f32);
+            for j in 0..inp.cols {
+                let g = j / group;
+                let byte_a = inp.packed_a[base + j / 4];
+                let code_a = (byte_a >> ((j % 4) * 2)) & 0b11;
+                if code_a == 2 {
+                    acc_a += x[j] * inp.scales_a[sbase + g];
+                } else if code_a == 0 {
+                    acc_a -= x[j] * inp.scales_a[sbase + g];
+                }
+                if dual {
+                    let byte_b = pb.unwrap()[base + j / 4];
+                    let code_b = (byte_b >> ((j % 4) * 2)) & 0b11;
+                    if code_b == 2 {
+                        acc_b += x[j] * sb.unwrap()[sbase + g];
+                    } else if code_b == 0 {
+                        acc_b -= x[j] * sb.unwrap()[sbase + g];
+                    }
+                }
+            }
+            *out = if dual {
+                // Stage: SiluMul — silu(gate) * up, fused, no buffers.
+                (acc_a / (1.0 + (-acc_a).exp())) * acc_b
+            } else {
+                acc_a
+            };
+        });
+        Ok(y)
+    }
+
+    /// CPU reference for a program whose matvec stage is Q4MatVec:
+    /// plain GGUF Q4_0 dequantize-and-dot, one row at a time, with
+    /// the optional RmsNorm stage applied first (same contract as
+    /// `run_cpu`). `packed` is the raw GGUF block stream
+    /// (rows * (cols/32) * 18 bytes). This is the gate reference
+    /// for `msl_q4`; it shares no code with the generated kernel.
+    pub fn run_cpu_q4(
+        &self,
+        x_in: &[f32],
+        norm_w: Option<&[f32]>,
+        packed: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if !self.stages.iter().any(|s| matches!(s, Stage::Q4MatVec)) {
+            return Err(KeelError::BadStageOrder(
+                "run_cpu_q4 needs a Q4MatVec stage".into(),
+            ));
+        }
+        if rows == 0 || cols == 0 || cols % 32 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "q4 needs rows > 0 and cols % 32 == 0, got rows={rows} cols={cols}"
+            )));
+        }
+        if x_in.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!(
+                "x len {} != cols {}",
+                x_in.len(),
+                cols
+            )));
+        }
+        let nb = cols / 32;
+        let row_bytes = nb * 18;
+        if packed.len() != rows * row_bytes {
+            return Err(KeelError::ShapeMismatch(format!(
+                "packed len {} != rows*row_bytes {}",
+                packed.len(),
+                rows * row_bytes
+            )));
+        }
+        let normed: Vec<f32>;
+        let x: &[f32] = match self.eps() {
+            Some(eps) => {
+                let w = norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+                if w.len() != cols {
+                    return Err(KeelError::ShapeMismatch("norm_w len != cols".into()));
+                }
+                normed = kernels::rmsnorm(x_in, w, eps);
+                &normed
+            }
+            None => x_in,
+        };
+        let mut y = vec![0f32; rows];
+        y.par_iter_mut().enumerate().for_each(|(row, out)| {
+            let rp = &packed[row * row_bytes..(row + 1) * row_bytes];
+            let mut acc = 0f32;
+            for b in 0..nb {
+                let blk = &rp[b * 18..b * 18 + 18];
+                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let xb = &x[b * 32..b * 32 + 32];
+                for i in 0..16 {
+                    let byte = blk[2 + i];
+                    acc += d * ((byte & 0x0F) as f32 - 8.0) * xb[i];
+                    acc += d * ((byte >> 4) as f32 - 8.0) * xb[i + 16];
+                }
+            }
+            *out = acc;
+        });
+        Ok(y)
+    }
+
+    /// CPU reference for GGUF Q4_K (144 bytes per 256 elements).
+    pub fn run_cpu_q4k(
+        &self,
+        x: &[f32],
+        norm_w: Option<&[f32]>,
+        packed: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if rows == 0 || cols == 0 || cols % 256 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "q4k requires rows>0 and cols%256==0, got {rows}x{cols}"
+            )));
+        }
+        if x.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!("x len {} != cols {cols}", x.len())));
+        }
+        let nb = cols / 256;
+        let row_bytes = nb * 144;
+        if packed.len() < rows * row_bytes {
+            return Err(KeelError::ShapeMismatch(format!(
+                "packed len {} < {}",
+                packed.len(),
+                rows * row_bytes
+            )));
+        }
+        let normed: Vec<f32>;
+        let x: &[f32] = match self.eps() {
+            Some(eps) => {
+                let w = norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+                if w.len() != cols {
+                    return Err(KeelError::ShapeMismatch("norm_w len != cols".into()));
+                }
+                normed = kernels::rmsnorm(x, w, eps);
+                &normed
+            }
+            None => x,
+        };
+        let mut y = vec![0f32; rows];
+        y.par_iter_mut().enumerate().for_each(|(r, out)| {
+            let row = &packed[r * row_bytes..(r + 1) * row_bytes];
+            let mut acc = 0f32;
+            for b in 0..nb {
+                let blk = &row[b * 144..(b + 1) * 144];
+                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let sc_b = &blk[4..16];
+                let qs = &blk[16..144];
+                let xb = &x[b * 256..(b + 1) * 256];
+                for c in 0..4 {
+                    let is0 = 2 * c;
+                    let is1 = 2 * c + 1;
+                    let (sc0, m0) = get_scale_min_k4(is0, sc_b);
+                    let (sc1, m1) = get_scale_min_k4(is1, sc_b);
+                    let d1 = d * sc0 as f32;
+                    let min1 = dmin * m0 as f32;
+                    let d2 = d * sc1 as f32;
+                    let min2 = dmin * m1 as f32;
+                    let q = &qs[c * 32..(c + 1) * 32];
+                    let x0 = &xb[c * 64..c * 64 + 32];
+                    let x1 = &xb[c * 64 + 32..c * 64 + 64];
+                    let mut s0 = 0f32;
+                    let mut s1 = 0f32;
+                    for l in 0..32 {
+                        s0 += (d1 * (q[l] & 0x0F) as f32 - min1) * x0[l];
+                        s1 += (d2 * (q[l] >> 4) as f32 - min2) * x1[l];
+                    }
+                    acc += s0 + s1;
+                }
+            }
+            *out = acc;
+        });
+        Ok(y)
+    }
+
+    /// CPU reference for GGUF Q8_0 (34 bytes per 32 elements).
+    pub fn run_cpu_q8_0(
+        &self,
+        x: &[f32],
+        norm_w: Option<&[f32]>,
+        packed: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if rows == 0 || cols == 0 || cols % 32 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "q8_0 requires rows>0 and cols%32==0, got {rows}x{cols}"
+            )));
+        }
+        if x.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!("x len {} != cols {cols}", x.len())));
+        }
+        let nb = cols / 32;
+        let row_bytes = nb * 34;
+        if packed.len() < rows * row_bytes {
+            return Err(KeelError::ShapeMismatch(format!(
+                "packed len {} < {}",
+                packed.len(),
+                rows * row_bytes
+            )));
+        }
+        let normed: Vec<f32>;
+        let x: &[f32] = match self.eps() {
+            Some(eps) => {
+                let w = norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+                if w.len() != cols {
+                    return Err(KeelError::ShapeMismatch("norm_w len != cols".into()));
+                }
+                normed = kernels::rmsnorm(x, w, eps);
+                &normed
+            }
+            None => x,
+        };
+        let mut y = vec![0f32; rows];
+        y.par_iter_mut().enumerate().for_each(|(r, out)| {
+            let row = &packed[r * row_bytes..(r + 1) * row_bytes];
+            let mut acc = 0f32;
+            for b in 0..nb {
+                let blk = &row[b * 34..(b + 1) * 34];
+                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let xb = &x[b * 32..(b + 1) * 32];
+                let mut sum = 0f32;
+                for i in 0..32 {
+                    sum += (blk[2 + i] as i8) as f32 * xb[i];
+                }
+                acc += d * sum;
+            }
+            *out = acc;
+        });
+        Ok(y)
+    }
+
+    /// CPU reference for GGUF Q5_K (176 bytes per 256 elements).
+    pub fn run_cpu_q5k(
+        &self,
+        x: &[f32],
+        packed: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if rows == 0 || cols == 0 || cols % 256 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "q5k requires rows>0 and cols%256==0, got {rows}x{cols}"
+            )));
+        }
+        if x.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!("x len {} != cols {cols}", x.len())));
+        }
+        let nb = cols / 256;
+        let row_bytes = nb * 176;
+        let mut y = vec![0f32; rows];
+        y.par_iter_mut().enumerate().for_each(|(r, out)| {
+            let mut row_f = vec![0f32; cols];
+            dequant_q5k_row(&packed[r * row_bytes..(r + 1) * row_bytes], &mut row_f);
+            *out = row_f.iter().zip(x).map(|(a, b)| a * b).sum();
+        });
+        Ok(y)
+    }
+
+    /// CPU reference for GGUF F16 (2 bytes/elem).
+    pub fn run_cpu_f16(
+        &self,
+        x: &[f32],
+        packed: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if rows == 0 || cols == 0 || x.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!("f16 bad shape {rows}x{cols}")));
+        }
+        let row_bytes = cols * 2;
+        let mut y = vec![0f32; rows];
+        y.par_iter_mut().enumerate().for_each(|(r, out)| {
+            let row = &packed[r * row_bytes..(r + 1) * row_bytes];
+            let mut acc = 0f32;
+            for c in 0..cols {
+                let w = f16_bits_to_f32(u16::from_le_bytes([row[2 * c], row[2 * c + 1]]));
+                acc += w * x[c];
+            }
+            *out = acc;
+        });
+        Ok(y)
+    }
+
+    /// CPU reference for GGUF BF16 (2 bytes/elem).
+    pub fn run_cpu_bf16(
+        &self,
+        x: &[f32],
+        packed: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if rows == 0 || cols == 0 || x.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!("bf16 bad shape {rows}x{cols}")));
+        }
+        let row_bytes = cols * 2;
+        let mut y = vec![0f32; rows];
+        y.par_iter_mut().enumerate().for_each(|(r, out)| {
+            let row = &packed[r * row_bytes..(r + 1) * row_bytes];
+            let mut acc = 0f32;
+            for c in 0..cols {
+                let bits = u16::from_le_bytes([row[2 * c], row[2 * c + 1]]);
+                let w = f32::from_bits((bits as u32) << 16);
+                acc += w * x[c];
+            }
+            *out = acc;
+        });
+        Ok(y)
+    }
+
+    /// Lower a Q4MatVec program to a specialized Metal kernel.
+    /// Keel's differentiators vs the hand-written core kernels:
+    /// cols, block count, row stride and row count are baked in
+    /// as literals (no Params buffer, no runtime shape reads).
+    /// Buffers are (w: packed GGUF bytes, x: f32 input, y: f32 out).
+    ///
+    /// v1 (rows % 8 == 0): the Q2-family v1->v3 optimization path
+    /// ported to Q4_0 — the same structure as the incumbent
+    /// matvec_q4_0_v3, statically specialized. Threadgroup = 2
+    /// simdgroups; each simdgroup owns 4 rows; each lane owns
+    /// half a block (il = (lane%2)*8) and strides blocks by 16
+    /// (ix = lane/2). The activation slice is loaded once per
+    /// block and reused for all 4 rows, with the nibble place
+    /// values folded into the activations as exact power-of-two
+    /// prescales (1, 1/256, 1/16, 1/4096), so the weight side
+    /// needs only AND masks on ushort loads; the -8 offset is
+    /// corrected once per block from the slice sum
+    /// (sum(q-8)*y = sum(q*y) - 8*sum(y)). The dot keeps FOUR
+    /// independent accumulators (the v3 split). Dispatch:
+    /// `rows / 8` threadgroups of 64 threads (see `q4_grid`).
+    ///
+    /// v0 fallback (rows % 8 != 0): one simdgroup per row,
+    /// lane = element-within-block, simd_sum reduction.
+    /// Dispatch: `rows` threadgroups of 32 threads.
+    pub fn msl_q4(&self, rows: usize, cols: usize) -> String {
+        assert!(cols % 32 == 0, "q4 cols must be a multiple of 32");
+        assert!(self.eps().is_none(), "msl_q4 does not yet lower RmsNorm");
+        if rows % 8 != 0 {
+            return self.msl_q4_v0(rows, cols);
+        }
+        let nb = cols / 32;
+        let row_bytes = nb * 18;
+        let r2 = 2 * row_bytes;
+        let r3 = 3 * row_bytes;
+        let fn_name = format!("keel_{}_q4", self.name);
+
+        // Keel Q4 v3 (lane4, stride 8): 4 lanes per block -> yl[8] halves activation
+        // register pressure (max_tg=1024 vs 768) and eliminates the nb%16 remainder
+        // divergence on Gemma's cols=3840 (nb=120 = 15*8 exact!).
+        // Shape-adaptive schedule (verified via cold-DRAM gemma_sweep2):
+        //   cols <= 4096 (nb <= 128): direct 4-row dot loop (180.5 GB/s on 30720x3840)
+        //   cols >  4096 (nb >  128): interleaved 4-row weight loads (165.8 GB/s on 3840x15360)
+        if nb % 8 == 0 {
+            let nsg: usize = if rows % 16 == 0 { 4 } else { 2 };
+            if cols > 4096 {
+                return format!(
+                    r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q4 v3 (lane4 interleaved, wide-K schedule): 4 lanes/block, stride 8,
+// {nsg} simdgroups x 4 rows (max_tg=1024), shapes baked in.
+inline float keel_q4_dot4v(float d, packed_ushort2 q, float sumy, thread const float* yl) {{
+    float acc0 = yl[0] * float(q[0] & 0x000Fu) + yl[2] * float(q[1] & 0x000Fu);
+    float acc1 = yl[1] * float(q[0] & 0x0F00u) + yl[3] * float(q[1] & 0x0F00u);
+    float acc2 = yl[4] * float(q[0] & 0x00F0u) + yl[6] * float(q[1] & 0x00F0u);
+    float acc3 = yl[5] * float(q[0] & 0xF000u) + yl[7] * float(q[1] & 0xF000u);
+    return d * (sumy * -8.0f + acc0 + acc1 + acc2 + acc3);
+}}
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * 4u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 2u;
+    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint ib = ix; ib < {nb}u; ib += 8u) {{
+        device const uchar* blk0 = rows_p + ulong(ib) * 18ul;
+        device const uchar* blk1 = blk0 + {row_bytes}ul;
+        device const uchar* blk2 = blk0 + {r2}ul;
+        device const uchar* blk3 = blk0 + {r3}ul;
+        float d0 = float(*(device const half*)blk0);
+        float d1 = float(*(device const half*)blk1);
+        float d2 = float(*(device const half*)blk2);
+        float d3 = float(*(device const half*)blk3);
+        packed_ushort2 q0 = *(device const packed_ushort2*)((device const ushort*)(blk0 + 2) + il / 2);
+        packed_ushort2 q1 = *(device const packed_ushort2*)((device const ushort*)(blk1 + 2) + il / 2);
+        packed_ushort2 q2 = *(device const packed_ushort2*)((device const ushort*)(blk2 + 2) + il / 2);
+        packed_ushort2 q3 = *(device const packed_ushort2*)((device const ushort*)(blk3 + 2) + il / 2);
+        device const float* yb = x + ib * 32u + il;
+        float4 a = *(device const float4*)(yb);
+        float4 b = *(device const float4*)(yb + 16);
+        const float sumy = (a.x + a.y + a.z + a.w) + (b.x + b.y + b.z + b.w);
+        float yl[8];
+        yl[0] = a.x; yl[1] = a.y * 0.00390625f; yl[2] = a.z; yl[3] = a.w * 0.00390625f;
+        yl[4] = b.x * 0.0625f; yl[5] = b.y * 0.000244140625f; yl[6] = b.z * 0.0625f; yl[7] = b.w * 0.000244140625f;
+        s0 += keel_q4_dot4v(d0, q0, sumy, yl);
+        s1 += keel_q4_dot4v(d1, q1, sumy, yl);
+        s2 += keel_q4_dot4v(d2, q2, sumy, yl);
+        s3 += keel_q4_dot4v(d3, q3, sumy, yl);
+    }}
+    const float t0 = simd_sum(s0);
+    const float t1 = simd_sum(s1);
+    const float t2 = simd_sum(s2);
+    const float t3 = simd_sum(s3);
+    if (lane == 0u) {{
+        if (first_row < {rows}u) y[first_row] = t0;
+        if (first_row + 1u < {rows}u) y[first_row + 1u] = t1;
+        if (first_row + 2u < {rows}u) y[first_row + 2u] = t2;
+        if (first_row + 3u < {rows}u) y[first_row + 3u] = t3;
+    }}
+}}
+"#
+                );
+            }
+            return format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q4 v3 (lane4 direct): 4 lanes/block, stride 8,
+// {nsg} simdgroups x 4 rows (max_tg=1024), zero divergence on nb%8==0.
+inline float keel_q4_dot4(device const uchar* blk, float sumy, thread const float* yl, uint il) {{
+    float d = float(*(device const half*)blk);
+    packed_ushort2 q = *(device const packed_ushort2*)((device const ushort*)(blk + 2) + il / 2);
+    float acc0 = yl[0] * float(q[0] & 0x000Fu) + yl[2] * float(q[1] & 0x000Fu);
+    float acc1 = yl[1] * float(q[0] & 0x0F00u) + yl[3] * float(q[1] & 0x0F00u);
+    float acc2 = yl[4] * float(q[0] & 0x00F0u) + yl[6] * float(q[1] & 0x00F0u);
+    float acc3 = yl[5] * float(q[0] & 0xF000u) + yl[7] * float(q[1] & 0xF000u);
+    return d * (sumy * -8.0f + acc0 + acc1 + acc2 + acc3);
+}}
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * 4u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 2u;
+    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint ib = ix; ib < {nb}u; ib += 8u) {{
+        device const float* yb = x + ib * 32u + il;
+        float4 a = *(device const float4*)(yb);
+        float4 b = *(device const float4*)(yb + 16);
+        const float sumy = (a.x + a.y + a.z + a.w) + (b.x + b.y + b.z + b.w);
+        float yl[8];
+        yl[0] = a.x; yl[1] = a.y * 0.00390625f; yl[2] = a.z; yl[3] = a.w * 0.00390625f;
+        yl[4] = b.x * 0.0625f; yl[5] = b.y * 0.000244140625f; yl[6] = b.z * 0.0625f; yl[7] = b.w * 0.000244140625f;
+        device const uchar* blk = rows_p + ulong(ib) * 18ul;
+        s0 += keel_q4_dot4(blk, sumy, yl, il);
+        s1 += keel_q4_dot4(blk + {row_bytes}ul, sumy, yl, il);
+        s2 += keel_q4_dot4(blk + {r2}ul, sumy, yl, il);
+        s3 += keel_q4_dot4(blk + {r3}ul, sumy, yl, il);
+    }}
+    const float t0 = simd_sum(s0);
+    const float t1 = simd_sum(s1);
+    const float t2 = simd_sum(s2);
+    const float t3 = simd_sum(s3);
+    if (lane == 0u) {{
+        if (first_row < {rows}u) y[first_row] = t0;
+        if (first_row + 1u < {rows}u) y[first_row + 1u] = t1;
+        if (first_row + 2u < {rows}u) y[first_row + 2u] = t2;
+        if (first_row + 3u < {rows}u) y[first_row + 3u] = t3;
+    }}
+}}
+"#
+            );
+        }
+
+        let nsg: usize = if rows % 16 == 0 { 4 } else { 2 };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q4 v2 fallback (nb % 8 != 0): float4 + packed_ushort4, {nsg}x4.
+inline float keel_q4_dot(device const uchar* blk, float sumy, thread const float* yl, uint il) {{
+    float d = float(*(device const half*)blk);
+    packed_ushort4 q = *(device const packed_ushort4*)((device const ushort*)(blk + 2) + il / 2);
+    float acc0 = yl[0] * float(q[0] & 0x000Fu) + yl[2] * float(q[1] & 0x000Fu) + yl[4] * float(q[2] & 0x000Fu) + yl[6] * float(q[3] & 0x000Fu);
+    float acc1 = yl[1] * float(q[0] & 0x0F00u) + yl[3] * float(q[1] & 0x0F00u) + yl[5] * float(q[2] & 0x0F00u) + yl[7] * float(q[3] & 0x0F00u);
+    float acc2 = yl[8] * float(q[0] & 0x00F0u) + yl[10] * float(q[1] & 0x00F0u) + yl[12] * float(q[2] & 0x00F0u) + yl[14] * float(q[3] & 0x00F0u);
+    float acc3 = yl[9] * float(q[0] & 0xF000u) + yl[11] * float(q[1] & 0xF000u) + yl[13] * float(q[2] & 0xF000u) + yl[15] * float(q[3] & 0xF000u);
+    return d * (sumy * -8.0f + acc0 + acc1 + acc2 + acc3);
+}}
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * 4u;
+    const uint ix = lane / 2u;
+    const uint il = (lane % 2u) * 8u;
+    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint ib = ix; ib < {nb}u; ib += 16u) {{
+        device const float* yb = x + ib * 32u + il;
+        float4 a0 = *(device const float4*)(yb);
+        float4 a1 = *(device const float4*)(yb + 4);
+        float4 b0 = *(device const float4*)(yb + 16);
+        float4 b1 = *(device const float4*)(yb + 20);
+        const float sumy = (a0.x + a0.y + a0.z + a0.w + a1.x + a1.y + a1.z + a1.w)
+                         + (b0.x + b0.y + b0.z + b0.w + b1.x + b1.y + b1.z + b1.w);
+        float yl[16];
+        yl[0] = a0.x; yl[1] = a0.y * 0.00390625f; yl[2] = a0.z; yl[3] = a0.w * 0.00390625f;
+        yl[4] = a1.x; yl[5] = a1.y * 0.00390625f; yl[6] = a1.z; yl[7] = a1.w * 0.00390625f;
+        yl[8] = b0.x * 0.0625f; yl[9] = b0.y * 0.000244140625f; yl[10] = b0.z * 0.0625f; yl[11] = b0.w * 0.000244140625f;
+        yl[12] = b1.x * 0.0625f; yl[13] = b1.y * 0.000244140625f; yl[14] = b1.z * 0.0625f; yl[15] = b1.w * 0.000244140625f;
+        device const uchar* blk = rows_p + ulong(ib) * 18ul;
+        s0 += keel_q4_dot(blk, sumy, yl, il);
+        s1 += keel_q4_dot(blk + {row_bytes}ul, sumy, yl, il);
+        s2 += keel_q4_dot(blk + {r2}ul, sumy, yl, il);
+        s3 += keel_q4_dot(blk + {r3}ul, sumy, yl, il);
+    }}
+    const float t0 = simd_sum(s0);
+    const float t1 = simd_sum(s1);
+    const float t2 = simd_sum(s2);
+    const float t3 = simd_sum(s3);
+    if (lane == 0u) {{
+        if (first_row < {rows}u) y[first_row] = t0;
+        if (first_row + 1u < {rows}u) y[first_row + 1u] = t1;
+        if (first_row + 2u < {rows}u) y[first_row + 2u] = t2;
+        if (first_row + 3u < {rows}u) y[first_row + 3u] = t3;
+    }}
+}}
+"#
+        )
+    }
+
+    /// Lower a Q6KMatVec program to a statically specialized Metal kernel
+    /// (v5 dot core, literal blocks/row_bytes/rows, no Params buffer,
+    /// softcap evaluated only on lane 0, 4 simdgroups x 2 rows = 128 threads/TG
+    /// when rows % 8 == 0, else 2 simdgroups x 2 rows = 64 threads/TG).
+    pub fn msl_q6k(&self, rows: usize, cols: usize, cap: f32) -> String {
+        assert!(cols % 256 == 0, "q6k cols must be a multiple of 256");
+        assert!(rows % 4 == 0, "q6k rows must be a multiple of 4");
+        assert!(self.eps().is_none(), "msl_q6k does not yet lower RmsNorm");
+        let nsg: usize = if rows % 8 == 0 { 4 } else { 2 };
+        let nb = cols / 256;
+        let row_bytes = nb * 210;
+        let fn_name = format!("keel_{}_q6k", self.name);
+        let cap_code = if cap > 0.0 {
+            format!(
+                "        t0 = {cap:?}f * tanh(clamp(t0 / {cap:?}f, -15.0f, 15.0f));\n        t1 = {cap:?}f * tanh(clamp(t1 / {cap:?}f, -15.0f, 15.0f));\n"
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q6_K v2: v5 dot core statically specialized on (rows, cols, cap),
+// no Params buffer, {nsg} simdgroups x 2 rows per threadgroup (168 GB/s cold).
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * 2u;
+    device const uchar* rows = w + ulong(first_row) * {row_bytes}ul;
+    const uint tid = lane / 2u;
+    const uint ix  = lane % 2u;
+    const uint ip  = tid / 8u;
+    const uint il  = tid % 8u;
+    const uint l0  = 4u * il;
+    const uint is  = 8u * ip + l0 / 16u;
+    const uint y_off   = 128u * ip + l0;
+    const uint q_off_l = 64u * ip + l0;
+    const uint q_off_h = 32u * ip + l0;
+    float sumf0 = 0.0f, sumf1 = 0.0f;
+    for (uint i = ix; i < {nb}u; i += 2u) {{
+        device const float* y1 = x + i * 256u + y_off;
+        float4 ya = *(device const float4*)(y1);
+        float4 yb = *(device const float4*)(y1 + 32u);
+        float4 yc = *(device const float4*)(y1 + 64u);
+        float4 yd = *(device const float4*)(y1 + 96u);
+        device const uchar* blk = rows + ulong(i) * 210ul;
+        #pragma unroll
+        for (uint row = 0; row < 2; row++) {{
+            device const uchar* rb = blk + ulong(row) * {row_bytes}ul;
+            device const uchar* q1 = rb + q_off_l;
+            device const uchar* q2 = q1 + 32;
+            device const uchar* qh = rb + 128 + q_off_h;
+            device const char* sc = (device const char*)(rb + 192 + is);
+            float d = float(*(device const half*)(rb + 208));
+            float4 sums = float4(0.0f);
+            #pragma unroll
+            for (uint l = 0; l < 4; l++) {{
+                uint q1b = q1[l];
+                uint q2b = q2[l];
+                uint qhb = qh[l];
+                sums.x += ya[l] * (float(int((q1b & 0x0Fu) | ((qhb & 0x03u) << 4))) - 32.0f);
+                sums.y += yb[l] * (float(int((q2b & 0x0Fu) | ((qhb & 0x0Cu) << 2))) - 32.0f);
+                sums.z += yc[l] * (float(int((q1b >> 4) | (qhb & 0x30u))) - 32.0f);
+                sums.w += yd[l] * (float(int((q2b >> 4) | ((qhb & 0xC0u) >> 2))) - 32.0f);
+            }}
+            float tot = d * (sums.x * float(sc[0]) + sums.y * float(sc[2])
+                           + sums.z * float(sc[4]) + sums.w * float(sc[6]));
+            if (row == 0) {{ sumf0 += tot; }} else {{ sumf1 += tot; }}
+        }}
+    }}
+    float t0 = simd_sum(sumf0);
+    float t1 = simd_sum(sumf1);
+    if (lane == 0u) {{
+{cap_code}        if (first_row < {rows}u) y[first_row] = t0;
+        if (first_row + 1u < {rows}u) y[first_row + 1u] = t1;
+    }}
+}}
+"#
+        )
+    }
+
+    /// Emit the barrier + `simdgroup_half8x8 -> simdgroup_float8x8` MMA step for one 32-column
+    /// tile (`sa` half stride `32` already populated at `sa + sa_off`).
+    /// Uses `DIRECT_B` (reads `x_ht[cols][k_pad]` half directly via non-transposed `simdgroup_load`
+    /// with `streamB` — zero `sb` threadgroup buffer, zero `LoadB`, zero `float->half` casts,
+    /// and swapped grid `tg.x = M-tile, tg.y = N-tile` so all 16 cores share `x_ht` hot in L2/SLC).
+    fn emit_f16_mma_direct_chunk(sa_ptr: &str, x_base_expr: &str) -> String {
+        format!(
+            r#"            {{
+                uint xb_tile = {x_base_expr};
+                #pragma unroll
+                for (uint ks = 0u; ks < 32u; ks += 8u) {{
+                    simdgroup_half8x8 ma0, ma1, ma2, ma3, mb;
+                    simdgroup_load(ma0, {sa_ptr} + (sg_m * 32u + 0u)  * 32u + ks, 32u);
+                    simdgroup_load(ma1, {sa_ptr} + (sg_m * 32u + 8u)  * 32u + ks, 32u);
+                    simdgroup_load(ma2, {sa_ptr} + (sg_m * 32u + 16u) * 32u + ks, 32u);
+                    simdgroup_load(ma3, {sa_ptr} + (sg_m * 32u + 24u) * 32u + ks, 32u);
+                    simdgroup_load(mb, x_ht + ulong(xb_tile + ks) * k_pad + n_base + sg_n * 32u + 0u,  k_pad);
+                    simdgroup_multiply_accumulate(c00, ma0, mb, c00);
+                    simdgroup_multiply_accumulate(c10, ma1, mb, c10);
+                    simdgroup_multiply_accumulate(c20, ma2, mb, c20);
+                    simdgroup_multiply_accumulate(c30, ma3, mb, c30);
+                    simdgroup_load(mb, x_ht + ulong(xb_tile + ks) * k_pad + n_base + sg_n * 32u + 8u,  k_pad);
+                    simdgroup_multiply_accumulate(c01, ma0, mb, c01);
+                    simdgroup_multiply_accumulate(c11, ma1, mb, c11);
+                    simdgroup_multiply_accumulate(c21, ma2, mb, c21);
+                    simdgroup_multiply_accumulate(c31, ma3, mb, c31);
+                    simdgroup_load(mb, x_ht + ulong(xb_tile + ks) * k_pad + n_base + sg_n * 32u + 16u, k_pad);
+                    simdgroup_multiply_accumulate(c02, ma0, mb, c02);
+                    simdgroup_multiply_accumulate(c12, ma1, mb, c12);
+                    simdgroup_multiply_accumulate(c22, ma2, mb, c22);
+                    simdgroup_multiply_accumulate(c32, ma3, mb, c32);
+                    simdgroup_load(mb, x_ht + ulong(xb_tile + ks) * k_pad + n_base + sg_n * 32u + 24u, k_pad);
+                    simdgroup_multiply_accumulate(c03, ma0, mb, c03);
+                    simdgroup_multiply_accumulate(c13, ma1, mb, c13);
+                    simdgroup_multiply_accumulate(c23, ma2, mb, c23);
+                    simdgroup_multiply_accumulate(c33, ma3, mb, c33);
+                }}
+            }}
+"#
+        )
+    }
+
+    fn emit_f16_mma_tile(x_base_expr: &str) -> String {
+        let chunk = Self::emit_f16_mma_direct_chunk("sa", x_base_expr);
+        format!(
+            "            threadgroup_barrier(mem_flags::mem_threadgroup);\n{chunk}            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        )
+    }
+
+    /// Emit a single-barrier `BK=64` split-32 (`sa[0..2047]` + `sa[2048..4095]` = `8 KB` total!)
+    /// DIRECT_B MMA step: half the threadgroup barriers of `BK=32` with the exact same `8 KB`
+    /// threadgroup memory footprint as the 2-pass FP32 epilogue!
+    fn emit_f16_mma_tile_bk64(x_base_lo: &str, x_base_hi: &str) -> String {
+        let c0 = Self::emit_f16_mma_direct_chunk("sa", x_base_lo);
+        let c1 = Self::emit_f16_mma_direct_chunk("(sa + 2048u)", x_base_hi);
+        format!(
+            "            threadgroup_barrier(mem_flags::mem_threadgroup);\n{c0}{c1}            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        )
+    }
+
+    /// Emit a complete 2D-grid `BM=64, BN=64` DIRECT_B (`4–8 KB` TG mem, swapped grid, 2-pass FP32
+    /// epilogue) `simdgroup_half8x8 -> simdgroup_float8x8` prefill kernel wrapping `k_loop_body`.
+    /// Buffer(1) is pre-transposed `x_ht[cols][k_pad]` (`half`, produced by `keel_f32_to_f16_t`);
+    /// Buffer(3) is `constant uint2& kp` (`kp.x = k_len`, `kp.y = k_pad`).
+    fn emit_f16_mma_kernel(
+        fn_name: &str,
+        rows: usize,
+        row_bytes: usize,
+        cap: f32,
+        sa_halfs: usize,
+        k_loop_body: &str,
+    ) -> String {
+        let shm_f4 = (sa_halfs * 2).max(32 * 64 * 4).div_ceil(16);
+        let cap_expr = if cap > 0.0 {
+            format!("{cap:?}f * tanh(clamp(v / {cap:?}f, -15.0f, 15.0f))")
+        } else {
+            "v".to_string()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const half* x_ht [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant uint2& kp [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{{
+    const uint k_len = kp.x;
+    const uint k_pad = kp.y;
+    const uint tid = tid2.x;
+    const uint tg_row = tg.x * 64u;
+    const uint n_base = tg.y * 64u;
+    const uint sg_m = sg >> 1u;
+    const uint sg_n = sg & 1u;
+    const uint r_loc = tid >> 1u;
+    const uint t_half = tid & 1u;
+    device const uchar* row_p = w + ulong(min(tg_row + r_loc, {rows_m1}u)) * {row_bytes}ul;
+
+    threadgroup float4 shm4[{shm_f4}]; // aliases sa (4–8 KB) and 2-pass FP32 epilogue sc[32*64] (8 KB)
+    threadgroup float* sc = (threadgroup float*)shm4;
+    threadgroup half* sa = (threadgroup half*)shm4;
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c20 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c21 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c22 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c23 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c30 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c31 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c32 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c33 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+{k_loop_body}
+    uint n_lim = (k_len > n_base) ? min(64u, k_len - n_base) : 0u;
+    if (sg_m == 0u) {{
+        simdgroup_store(c00, sc + 0u  * 64u + (sg_n * 32u + 0u),  64u);
+        simdgroup_store(c01, sc + 0u  * 64u + (sg_n * 32u + 8u),  64u);
+        simdgroup_store(c02, sc + 0u  * 64u + (sg_n * 32u + 16u), 64u);
+        simdgroup_store(c03, sc + 0u  * 64u + (sg_n * 32u + 24u), 64u);
+        simdgroup_store(c10, sc + 8u  * 64u + (sg_n * 32u + 0u),  64u);
+        simdgroup_store(c11, sc + 8u  * 64u + (sg_n * 32u + 8u),  64u);
+        simdgroup_store(c12, sc + 8u  * 64u + (sg_n * 32u + 16u), 64u);
+        simdgroup_store(c13, sc + 8u  * 64u + (sg_n * 32u + 24u), 64u);
+        simdgroup_store(c20, sc + 16u * 64u + (sg_n * 32u + 0u),  64u);
+        simdgroup_store(c21, sc + 16u * 64u + (sg_n * 32u + 8u),  64u);
+        simdgroup_store(c22, sc + 16u * 64u + (sg_n * 32u + 16u), 64u);
+        simdgroup_store(c23, sc + 16u * 64u + (sg_n * 32u + 24u), 64u);
+        simdgroup_store(c30, sc + 24u * 64u + (sg_n * 32u + 0u),  64u);
+        simdgroup_store(c31, sc + 24u * 64u + (sg_n * 32u + 8u),  64u);
+        simdgroup_store(c32, sc + 24u * 64u + (sg_n * 32u + 16u), 64u);
+        simdgroup_store(c33, sc + 24u * 64u + (sg_n * 32u + 24u), 64u);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 32u * n_lim; idx += 128u) {{
+        uint pl = idx >> 5u;
+        uint r = idx & 31u;
+        if (tg_row + r < {rows}u) {{
+            float v = sc[r * 64u + pl];
+            y[ulong(n_base + pl) * {rows}ul + tg_row + r] = {cap_expr};
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_m == 1u) {{
+        simdgroup_store(c00, sc + 0u  * 64u + (sg_n * 32u + 0u),  64u);
+        simdgroup_store(c01, sc + 0u  * 64u + (sg_n * 32u + 8u),  64u);
+        simdgroup_store(c02, sc + 0u  * 64u + (sg_n * 32u + 16u), 64u);
+        simdgroup_store(c03, sc + 0u  * 64u + (sg_n * 32u + 24u), 64u);
+        simdgroup_store(c10, sc + 8u  * 64u + (sg_n * 32u + 0u),  64u);
+        simdgroup_store(c11, sc + 8u  * 64u + (sg_n * 32u + 8u),  64u);
+        simdgroup_store(c12, sc + 8u  * 64u + (sg_n * 32u + 16u), 64u);
+        simdgroup_store(c13, sc + 8u  * 64u + (sg_n * 32u + 24u), 64u);
+        simdgroup_store(c20, sc + 16u * 64u + (sg_n * 32u + 0u),  64u);
+        simdgroup_store(c21, sc + 16u * 64u + (sg_n * 32u + 8u),  64u);
+        simdgroup_store(c22, sc + 16u * 64u + (sg_n * 32u + 16u), 64u);
+        simdgroup_store(c23, sc + 16u * 64u + (sg_n * 32u + 24u), 64u);
+        simdgroup_store(c30, sc + 24u * 64u + (sg_n * 32u + 0u),  64u);
+        simdgroup_store(c31, sc + 24u * 64u + (sg_n * 32u + 8u),  64u);
+        simdgroup_store(c32, sc + 24u * 64u + (sg_n * 32u + 16u), 64u);
+        simdgroup_store(c33, sc + 24u * 64u + (sg_n * 32u + 24u), 64u);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 32u * n_lim; idx += 128u) {{
+        uint pl = idx >> 5u;
+        uint r = idx & 31u;
+        if (tg_row + 32u + r < {rows}u) {{
+            float v = sc[r * 64u + pl];
+            y[ulong(n_base + pl) * {rows}ul + tg_row + 32u + r] = {cap_expr};
+        }}
+    }}
+}}
+"#,
+            rows_m1 = rows - 1
+        )
+    }
+
+    /// Lower a batched Q4MatVec kernel for `k` positions (`k` in `2..=512`):
+    /// - `k >= 9`: 2D-grid `BM=64, BN=64, BK=32` DIRECT_B `simdgroup_half8x8 -> float8x8`.
+    /// - `k in 2..=8`: coalesced lane4 (stride 8 blocks) + threadgroup-staged activations.
+    /// Dispatch: `mma_f16_grid_2d(rows, k)` for `k >= 9`, `q4_batch_grid(rows, k)` for `k <= 8`.
+    pub fn msl_q4_batch(&self, rows: usize, cols: usize, k: usize, fp16_act: bool) -> String {
+        assert!(cols % 32 == 0, "q4_batch requires cols % 32 == 0");
+        assert!(rows > 0 && k >= 2 && k <= 512, "q4_batch requires rows>0, k in 2..=512");
+        let nb = cols / 32;
+        let row_bytes = nb * 18;
+        let fn_name = format!("keel_{}_q4_b", self.name);
+
+        if k >= 9 {
+            let mma_tile = Self::emit_f16_mma_tile("b * 32u");
+            let k_loop = format!(
+                r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 18ul;
+        half hd = *(device const half*)blk;
+        half m8 = -8.0h * hd;
+        threadgroup half4* da = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+        #pragma unroll
+        for (uint j = 0u; j < 4u; j++) {{
+            uchar4 q = uchar4(*(device const packed_uchar4*)(blk + 2u + j * 4u));
+            uchar4 nib = (t_half == 0u) ? (q & uchar(0x0Fu)) : (q >> uchar(4u));
+            da[j] = fma(half4(nib), hd, m8);
+        }}
+{mma_tile}    }}"#
+            );
+            return Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, 0.0, 64 * 32, &k_loop);
+        }
+
+        assert!(cols % 256 == 0, "q4_batch k<=8 requires cols % 256 == 0");
+        assert!(rows % 16 == 0, "q4_batch k<=8 requires rows % 16 == 0");
+        let nr = 4usize;
+        let nsg = 4usize;
+        let nt = nsg * 32;
+
+        let mut s_decl = String::new();
+        let mut row_body = String::new();
+        let mut s_red = String::new();
+        let mut s_write = String::new();
+
+        if fp16_act && k >= 3 {
+            for r in 0..nr {
+                for p in 0..k {
+                    s_decl.push_str(&format!("    float s_{r}_{p} = 0.0f;\n"));
+                }
+                let off = r * row_bytes;
+                row_body.push_str(&format!(
+                    r#"        {{
+            device const uchar* br = blk + {off}ul;
+            float d = float(*(device const half*)br);
+            packed_ushort2 q = *(device const packed_ushort2*)((device const ushort*)(br + 2) + il_half);
+            uint q0 = q[0], q1 = q[1];
+            half4 wlo = half4(
+                half(int(q0 & 0x000Fu) - 8),
+                half(int((q0 >> 8u) & 0x000Fu) - 8),
+                half(int(q1 & 0x000Fu) - 8),
+                half(int((q1 >> 8u) & 0x000Fu) - 8));
+            half4 whi = half4(
+                half(int((q0 >> 4u) & 0x000Fu) - 8),
+                half(int(q0 >> 12u) - 8),
+                half(int((q1 >> 4u) & 0x000Fu) - 8),
+                half(int(q1 >> 12u) - 8));
+"#
+                ));
+                for p in 0..k {
+                    row_body.push_str(&format!(
+                        r#"            {{
+                threadgroup const half4* yp = (threadgroup const half4*)(y_sh + ({p}u * 32u + lane) * 8u);
+                s_{r}_{p} += d * (float(dot(wlo, yp[0])) + float(dot(whi, yp[1])));
+            }}
+"#
+                    ));
+                }
+                row_body.push_str("        }\n");
+                for p in 0..k {
+                    let yoff = p * rows;
+                    s_red.push_str(&format!("    float t_{r}_{p} = simd_sum(s_{r}_{p});\n"));
+                    s_write.push_str(&format!("        y[{yoff}ul + first_row + {r}u] = t_{r}_{p};\n"));
+                }
+            }
+            format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 2u;
+    const uint il_half = il >> 1u;
+    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;
+    threadgroup half y_sh[{k} * 32 * 8];
+{s_decl}    for (uint b0 = 0u; b0 < {nb}u; b0 += 8u) {{
+        for (uint idx = tid; idx < {k}u * 32u; idx += {nt}u) {{
+            uint p = idx >> 5u;
+            uint ln = idx & 31u;
+            uint l_ix = ln >> 2u;
+            uint l_il = (ln & 3u) << 2u;
+            device const float* yb = x + ulong(p) * {cols}ul + (b0 + l_ix) * 32u + l_il;
+            threadgroup half4* yd = (threadgroup half4*)(y_sh + idx * 8u);
+            yd[0] = half4(*(device const float4*)(yb));
+            yd[1] = half4(*(device const float4*)(yb + 16u));
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device const uchar* blk = rows_p + ulong(b0 + ix) * 18ul;
+{row_body}        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+{s_red}    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+            )
+        } else {
+            for r in 0..nr {
+                for p in 0..k {
+                    s_decl.push_str(&format!("    float s_{r}_{p} = 0.0f;\n"));
+                }
+                let off = r * row_bytes;
+                row_body.push_str(&format!(
+                    r#"        {{
+            device const uchar* br = blk + {off}ul;
+            float d = float(*(device const half*)br);
+            packed_ushort2 q = *(device const packed_ushort2*)((device const ushort*)(br + 2) + il_half);
+            uint q0 = q[0], q1 = q[1];
+            float m0 = float(q0 & 0x000Fu);
+            float m1 = float(q0 & 0x0F00u);
+            float m2 = float(q0 & 0x00F0u);
+            float m3 = float(q0 & 0xF000u);
+            float m4 = float(q1 & 0x000Fu);
+            float m5 = float(q1 & 0x0F00u);
+            float m6 = float(q1 & 0x00F0u);
+            float m7 = float(q1 & 0xF000u);
+"#
+                ));
+                for p in 0..k {
+                    row_body.push_str(&format!(
+                        r#"            {{
+                threadgroup const float* yp = y_sh + ({p}u * 32u + lane) * 8u;
+                float a0 = yp[0] * m0 + yp[2] * m4;
+                float a1 = yp[1] * m1 + yp[3] * m5;
+                float a2 = yp[4] * m2 + yp[6] * m6;
+                float a3 = yp[5] * m3 + yp[7] * m7;
+                s_{r}_{p} += d * (sy_sh[{p}u * 32u + lane] * -8.0f + a0 + a1 + a2 + a3);
+            }}
+"#
+                    ));
+                }
+                row_body.push_str("        }\n");
+                for p in 0..k {
+                    let yoff = p * rows;
+                    s_red.push_str(&format!("    float t_{r}_{p} = simd_sum(s_{r}_{p});\n"));
+                    s_write.push_str(&format!("        y[{yoff}ul + first_row + {r}u] = t_{r}_{p};\n"));
+                }
+            }
+            format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 2u;
+    const uint il_half = il >> 1u;
+    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;
+    threadgroup float y_sh[{k} * 32 * 8];
+    threadgroup float sy_sh[{k} * 32];
+{s_decl}    for (uint b0 = 0u; b0 < {nb}u; b0 += 8u) {{
+        for (uint idx = tid; idx < {k}u * 32u; idx += {nt}u) {{
+            uint p = idx >> 5u;
+            uint ln = idx & 31u;
+            uint l_ix = ln >> 2u;
+            uint l_il = (ln & 3u) << 2u;
+            device const float* yb = x + ulong(p) * {cols}ul + (b0 + l_ix) * 32u + l_il;
+            float4 a = *(device const float4*)(yb);
+            float4 b = *(device const float4*)(yb + 16u);
+            sy_sh[idx] = (a.x + a.y + a.z + a.w) + (b.x + b.y + b.z + b.w);
+            threadgroup float* yd = y_sh + idx * 8u;
+            yd[0] = a.x; yd[1] = a.y * 0.00390625f; yd[2] = a.z; yd[3] = a.w * 0.00390625f;
+            yd[4] = b.x * 0.0625f; yd[5] = b.y * 0.000244140625f; yd[6] = b.z * 0.0625f; yd[7] = b.w * 0.000244140625f;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device const uchar* blk = rows_p + ulong(b0 + ix) * 18ul;
+{row_body}        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+{s_red}    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+            )
+        }
+    }
+
+    /// Lower a batched Q6KMatVec kernel for `k` positions (`k` in `2..=64`) with optional softcap.
+    /// - `k in 9..=64` with `fp16_mma = true`: `64 x 32/64` `simdgroup_half8x8 -> float8x8`.
+    /// - `k in 9..=32` with `fp16_mma = false`: pure-FP32 `simdgroup_float8x8` (`64x32`).
+    /// - `!fp16_act && k in 5..=8`: pure-FP32 `simdgroup_float8x8` (`64x8`, 64 rows/TG).
+    /// - `k <= 4` or `fp16_act`: TG-staged 8 rows/TG (`q6k_grid`).
+    /// Dispatch: `q6k_batch_grid(rows, k, fp16_act)`.
+    pub fn msl_q6k_batch(&self, rows: usize, cols: usize, cap: f32, k: usize, fp16_act: bool) -> String {
+        self.msl_q6k_batch_ex(rows, cols, cap, k, fp16_act, true)
+    }
+
+    pub fn msl_q6k_batch_ex(
+        &self,
+        rows: usize,
+        cols: usize,
+        cap: f32,
+        k: usize,
+        fp16_act: bool,
+        fp16_mma: bool,
+    ) -> String {
+        assert!(cols % 256 == 0 && rows % 4 == 0 && k >= 2 && k <= 512);
+        let nb = cols / 256;
+        let row_bytes = nb * 210;
+        let fn_name = format!("keel_{}_q6k_b", self.name);
+
+        if k >= 9 && fp16_mma {
+            let mma_q0 = Self::emit_f16_mma_tile("b * 256u + n * 128u");
+            let mma_q2 = Self::emit_f16_mma_tile("b * 256u + n * 128u + 64u");
+            let mma_q1 = Self::emit_f16_mma_tile("b * 256u + n * 128u + 32u");
+            let mma_q3 = Self::emit_f16_mma_tile("b * 256u + n * 128u + 96u");
+            // Vectorized 2B-aligned ushort loads + low-reg (q0,q2) then (q1,q3) ordering (2.94 TF/s!)
+            let k_loop = format!(
+                r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 210ul;
+        half d = *(device const half*)(blk + 208u);
+        #pragma unroll
+        for (uint n = 0u; n < 2u; n++) {{
+            device const ushort* ql0p = (device const ushort*)(blk + n * 64u + t_half * 16u);
+            device const ushort* ql1p = ql0p + 16u;
+            device const ushort* qhp  = (device const ushort*)(blk + 128u + n * 32u + t_half * 16u);
+            device const char* sc = (device const char*)(blk + 192u + n * 8u + t_half);
+            half ds0 = d * half(sc[0]), ds1 = d * half(sc[2]), ds2 = d * half(sc[4]), ds3 = d * half(sc[6]);
+            threadgroup half4* d0 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+            uchar4 h0 = as_type<uchar4>(ushort2(qhp[0], qhp[1])), h1 = as_type<uchar4>(ushort2(qhp[2], qhp[3]));
+            uchar4 h2 = as_type<uchar4>(ushort2(qhp[4], qhp[5])), h3 = as_type<uchar4>(ushort2(qhp[6], qhp[7]));
+            {{
+                uchar4 l0 = as_type<uchar4>(ushort2(ql0p[0], ql0p[1])), l1 = as_type<uchar4>(ushort2(ql0p[2], ql0p[3]));
+                uchar4 l2 = as_type<uchar4>(ushort2(ql0p[4], ql0p[5])), l3 = as_type<uchar4>(ushort2(ql0p[6], ql0p[7]));
+                half m0 = -32.0h * ds0;
+                d0[0] = fma(half4((l0 & uchar(0x0Fu)) | ((h0 & uchar(0x03u)) << uchar(4u))), ds0, m0);
+                d0[1] = fma(half4((l1 & uchar(0x0Fu)) | ((h1 & uchar(0x03u)) << uchar(4u))), ds0, m0);
+                d0[2] = fma(half4((l2 & uchar(0x0Fu)) | ((h2 & uchar(0x03u)) << uchar(4u))), ds0, m0);
+                d0[3] = fma(half4((l3 & uchar(0x0Fu)) | ((h3 & uchar(0x03u)) << uchar(4u))), ds0, m0);
+{mma_q0}                half m2 = -32.0h * ds2;
+                d0[0] = fma(half4((l0 >> uchar(4u)) | (h0 & uchar(0x30u))), ds2, m2);
+                d0[1] = fma(half4((l1 >> uchar(4u)) | (h1 & uchar(0x30u))), ds2, m2);
+                d0[2] = fma(half4((l2 >> uchar(4u)) | (h2 & uchar(0x30u))), ds2, m2);
+                d0[3] = fma(half4((l3 >> uchar(4u)) | (h3 & uchar(0x30u))), ds2, m2);
+{mma_q2}            }}
+            {{
+                uchar4 l0 = as_type<uchar4>(ushort2(ql1p[0], ql1p[1])), l1 = as_type<uchar4>(ushort2(ql1p[2], ql1p[3]));
+                uchar4 l2 = as_type<uchar4>(ushort2(ql1p[4], ql1p[5])), l3 = as_type<uchar4>(ushort2(ql1p[6], ql1p[7]));
+                half m1 = -32.0h * ds1;
+                d0[0] = fma(half4((l0 & uchar(0x0Fu)) | ((h0 & uchar(0x0Cu)) << uchar(2u))), ds1, m1);
+                d0[1] = fma(half4((l1 & uchar(0x0Fu)) | ((h1 & uchar(0x0Cu)) << uchar(2u))), ds1, m1);
+                d0[2] = fma(half4((l2 & uchar(0x0Fu)) | ((h2 & uchar(0x0Cu)) << uchar(2u))), ds1, m1);
+                d0[3] = fma(half4((l3 & uchar(0x0Fu)) | ((h3 & uchar(0x0Cu)) << uchar(2u))), ds1, m1);
+{mma_q1}                half m3 = -32.0h * ds3;
+                d0[0] = fma(half4((l0 >> uchar(4u)) | ((h0 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
+                d0[1] = fma(half4((l1 >> uchar(4u)) | ((h1 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
+                d0[2] = fma(half4((l2 >> uchar(4u)) | ((h2 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
+                d0[3] = fma(half4((l3 >> uchar(4u)) | ((h3 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
+{mma_q3}            }}
+        }}
+    }}"#
+            );
+            return Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, cap, 64 * 32, &k_loop);
+        }
+
+        if !fp16_act && k >= 5 {
+            assert!(k <= 32, "pure-FP32 q6k batch requires k <= 32");
+            let cap_expr = if cap > 0.0 {
+                format!("{cap:?}f * tanh(clamp(v / {cap:?}f, -15.0f, 15.0f))")
+            } else {
+                "v".to_string()
+            };
+            if k >= 9 {
+                return format!(
+                    r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint tg_row = tg * 64u;
+    const uint r_loc = tid >> 1u, t_half = tid & 1u;
+    device const uchar* row_p = w + ulong(min(tg_row + r_loc, {rows_m1}u)) * {row_bytes}ul;
+
+    threadgroup float sa[64 * 32];
+    threadgroup float sb[32 * 32];
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 210ul;
+        float d = float(*(device const half*)(blk + 208u));
+        #pragma unroll
+        for (uint n = 0u; n < 2u; n++) {{
+            device const uchar* ql = blk + n * 64u + t_half * 16u;
+            device const uchar* qh = blk + 128u + n * 32u + t_half * 16u;
+            device const char* sc = (device const char*)(blk + 192u + n * 8u + t_half);
+            float ds[4] = {{ d * float(sc[0]), d * float(sc[2]), d * float(sc[4]), d * float(sc[6]) }};
+            #pragma unroll
+            for (uint q = 0u; q < 4u; q++) {{
+                threadgroup float* da = sa + r_loc * 32u + t_half * 16u;
+                float dsc = ds[q];
+                #pragma unroll
+                for (uint l = 0u; l < 16u; l++) {{
+                    uint qhl = qh[l];
+                    int val;
+                    if (q == 0u) val = int((ql[l] & 0x0Fu) | ((qhl & 0x03u) << 4u)) - 32;
+                    else if (q == 1u) val = int((ql[l + 32u] & 0x0Fu) | (((qhl >> 2u) & 0x03u) << 4u)) - 32;
+                    else if (q == 2u) val = int((ql[l] >> 4u) | (((qhl >> 4u) & 0x03u) << 4u)) - 32;
+                    else val = int((ql[l + 32u] >> 4u) | (((qhl >> 6u) & 0x03u) << 4u)) - 32;
+                    da[l] = dsc * float(val);
+                }}
+                uint x_base = b * 256u + n * 128u + q * 32u;
+                for (uint idx = tid; idx < 32u * 32u; idx += 128u) {{
+                    uint col = idx >> 5u, p = idx & 31u;
+                    sb[idx] = (p < {k}u) ? x[ulong(p) * {cols}ul + x_base + col] : 0.0f;
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint ks = 0u; ks < 32u; ks += 8u) {{
+                    simdgroup_float8x8 ma0, ma1, mb0, mb1, mb2, mb3;
+                    simdgroup_load(ma0, sa + (sg * 16u) * 32u + ks, 32u);
+                    simdgroup_load(ma1, sa + (sg * 16u + 8u) * 32u + ks, 32u);
+                    simdgroup_load(mb0, sb + ks * 32u + 0u, 32u);
+                    simdgroup_load(mb1, sb + ks * 32u + 8u, 32u);
+                    simdgroup_load(mb2, sb + ks * 32u + 16u, 32u);
+                    simdgroup_load(mb3, sb + ks * 32u + 24u, 32u);
+                    simdgroup_multiply_accumulate(c00, ma0, mb0, c00);
+                    simdgroup_multiply_accumulate(c01, ma0, mb1, c01);
+                    simdgroup_multiply_accumulate(c02, ma0, mb2, c02);
+                    simdgroup_multiply_accumulate(c03, ma0, mb3, c03);
+                    simdgroup_multiply_accumulate(c10, ma1, mb0, c10);
+                    simdgroup_multiply_accumulate(c11, ma1, mb1, c11);
+                    simdgroup_multiply_accumulate(c12, ma1, mb2, c12);
+                    simdgroup_multiply_accumulate(c13, ma1, mb3, c13);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+    }}
+    simdgroup_store(c00, sa + (sg * 16u) * 32u + 0u, 32u);
+    simdgroup_store(c01, sa + (sg * 16u) * 32u + 8u, 32u);
+    simdgroup_store(c02, sa + (sg * 16u) * 32u + 16u, 32u);
+    simdgroup_store(c03, sa + (sg * 16u) * 32u + 24u, 32u);
+    simdgroup_store(c10, sa + (sg * 16u + 8u) * 32u + 0u, 32u);
+    simdgroup_store(c11, sa + (sg * 16u + 8u) * 32u + 8u, 32u);
+    simdgroup_store(c12, sa + (sg * 16u + 8u) * 32u + 16u, 32u);
+    simdgroup_store(c13, sa + (sg * 16u + 8u) * 32u + 24u, 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 64u * 32u; idx += 128u) {{
+        uint r = idx >> 5u, p = idx & 31u;
+        if (tg_row + r < {rows}u && p < {k}u) {{
+            float v = sa[idx];
+            y[ulong(p) * {rows}ul + tg_row + r] = {cap_expr};
+        }}
+    }}
+}}
+"#,
+                    rows_m1 = rows - 1
+                );
+            } else {
+                return format!(
+                    r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint tg_row = tg * 64u;
+    const uint r_loc = tid >> 1u, t_half = tid & 1u;
+    device const uchar* row_p = w + ulong(min(tg_row + r_loc, {rows_m1}u)) * {row_bytes}ul;
+
+    threadgroup float sa[64 * 32];
+    threadgroup float sb[32 * 8];
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 210ul;
+        float d = float(*(device const half*)(blk + 208u));
+        #pragma unroll
+        for (uint n = 0u; n < 2u; n++) {{
+            device const uchar* ql = blk + n * 64u + t_half * 16u;
+            device const uchar* qh = blk + 128u + n * 32u + t_half * 16u;
+            device const char* sc = (device const char*)(blk + 192u + n * 8u + t_half);
+            float ds[4] = {{ d * float(sc[0]), d * float(sc[2]), d * float(sc[4]), d * float(sc[6]) }};
+            #pragma unroll
+            for (uint q = 0u; q < 4u; q++) {{
+                threadgroup float* da = sa + r_loc * 32u + t_half * 16u;
+                float dsc = ds[q];
+                #pragma unroll
+                for (uint l = 0u; l < 16u; l++) {{
+                    uint qhl = qh[l];
+                    int val;
+                    if (q == 0u) val = int((ql[l] & 0x0Fu) | ((qhl & 0x03u) << 4u)) - 32;
+                    else if (q == 1u) val = int((ql[l + 32u] & 0x0Fu) | (((qhl >> 2u) & 0x03u) << 4u)) - 32;
+                    else if (q == 2u) val = int((ql[l] >> 4u) | (((qhl >> 4u) & 0x03u) << 4u)) - 32;
+                    else val = int((ql[l + 32u] >> 4u) | (((qhl >> 6u) & 0x03u) << 4u)) - 32;
+                    da[l] = dsc * float(val);
+                }}
+                uint x_base = b * 256u + n * 128u + q * 32u;
+                for (uint idx = tid; idx < 32u * 8u; idx += 128u) {{
+                    uint col = idx >> 3u, p = idx & 7u;
+                    sb[idx] = (p < {k}u) ? x[ulong(p) * {cols}ul + x_base + col] : 0.0f;
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint ks = 0u; ks < 32u; ks += 8u) {{
+                    simdgroup_float8x8 ma0, ma1, mb;
+                    simdgroup_load(mb, sb + ks * 8u, 8u);
+                    simdgroup_load(ma0, sa + (sg * 16u) * 32u + ks, 32u);
+                    simdgroup_load(ma1, sa + (sg * 16u + 8u) * 32u + ks, 32u);
+                    simdgroup_multiply_accumulate(acc0, ma0, mb, acc0);
+                    simdgroup_multiply_accumulate(acc1, ma1, mb, acc1);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+    }}
+    simdgroup_store(acc0, sa + (sg * 16u) * 8u, 8u);
+    simdgroup_store(acc1, sa + (sg * 16u + 8u) * 8u, 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 64u * {k}u; idx += 128u) {{
+        uint r = idx / {k}u, p = idx % {k}u;
+        if (tg_row + r < {rows}u) {{
+            float v = sa[r * 8u + p];
+            y[ulong(p) * {rows}ul + tg_row + r] = {cap_expr};
+        }}
+    }}
+}}
+"#,
+                    rows_m1 = rows - 1
+                );
+            }
+        }
+
+        assert!(rows % 8 == 0 && k <= 8, "q6k TG batch requires rows % 8 == 0 and k <= 8");
+        let nsg = 4usize;
+        let nt = nsg * 32;
+
+        let mut s_decl = String::new();
+        let mut p_dots = String::new();
+        let mut s_red = String::new();
+        let mut s_write = String::new();
+
+        for r in 0..2 {
+            for p in 0..k {
+                s_decl.push_str(&format!("    float s_{r}_{p} = 0.0f;\n"));
+                let yoff = p * rows;
+                s_red.push_str(&format!("    float t_{r}_{p} = simd_sum(s_{r}_{p});\n"));
+                if cap > 0.0 {
+                    s_write.push_str(&format!(
+                        "        t_{r}_{p} = {cap:?}f * tanh(clamp(t_{r}_{p} / {cap:?}f, -15.0f, 15.0f));\n"
+                    ));
+                }
+                s_write.push_str(&format!("        y[{yoff}ul + first_row + {r}u] = t_{r}_{p};\n"));
+            }
+        }
+        if fp16_act {
+            for p in 0..k {
+                p_dots.push_str(&format!(
+                    r#"                {{
+                    threadgroup const half4* yp = (threadgroup const half4*)(y_sh + ({p}u * 32u + lane) * 16u);
+                    float tot = d * (float(dot(wa, yp[0])) * sc0 + float(dot(wb, yp[1])) * sc2
+                                   + float(dot(wc, yp[2])) * sc4 + float(dot(wd, yp[3])) * sc6);
+                    if (row == 0u) s_0_{p} += tot; else s_1_{p} += tot;
+                }}
+"#
+                ));
+            }
+            format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * 2u;
+    device const uchar* rows = w + ulong(first_row) * {row_bytes}ul;
+    const uint ltid = lane / 2u;
+    const uint ix   = lane % 2u;
+    const uint ip   = ltid / 8u;
+    const uint il   = ltid % 8u;
+    const uint l0   = 4u * il;
+    const uint is   = 8u * ip + l0 / 16u;
+    const uint q_off_l = 64u * ip + l0;
+    const uint q_off_h = 32u * ip + l0;
+    threadgroup half y_sh[{k} * 32 * 16];
+{s_decl}    for (uint i0 = 0u; i0 < {nb}u; i0 += 2u) {{
+        for (uint idx = tid; idx < {k}u * 32u; idx += {nt}u) {{
+            uint p = idx >> 5u;
+            uint ln = idx & 31u;
+            uint blk_i = i0 + (ln & 1u);
+            threadgroup half4* yd = (threadgroup half4*)(y_sh + idx * 16u);
+            if (blk_i < {nb}u) {{
+                uint lt = ln >> 1u;
+                uint yoff = 128u * (lt >> 3u) + 4u * (lt & 7u);
+                device const float* y1 = x + ulong(p) * {cols}ul + blk_i * 256u + yoff;
+                yd[0] = half4(*(device const float4*)(y1));
+                yd[1] = half4(*(device const float4*)(y1 + 32u));
+                yd[2] = half4(*(device const float4*)(y1 + 64u));
+                yd[3] = half4(*(device const float4*)(y1 + 96u));
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint i = i0 + ix;
+        if (i < {nb}u) {{
+            device const uchar* blk = rows + ulong(i) * 210ul;
+            #pragma unroll
+            for (uint row = 0u; row < 2u; row++) {{
+                device const uchar* rb = blk + ulong(row) * {row_bytes}ul;
+                device const uchar* q1 = rb + q_off_l;
+                device const uchar* q2 = q1 + 32u;
+                device const uchar* qh = rb + 128u + q_off_h;
+                device const char* sc = (device const char*)(rb + 192u + is);
+                float d = float(*(device const half*)(rb + 208u));
+                float sc0 = float(sc[0]), sc2 = float(sc[2]), sc4 = float(sc[4]), sc6 = float(sc[6]);
+                half4 wa, wb, wc, wd;
+                #pragma unroll
+                for (uint l = 0u; l < 4u; l++) {{
+                    uint q1b = q1[l];
+                    uint q2b = q2[l];
+                    uint qhb = qh[l];
+                    wa[l] = half(int((q1b & 0x0Fu) | ((qhb & 0x03u) << 4)) - 32);
+                    wb[l] = half(int((q2b & 0x0Fu) | ((qhb & 0x0Cu) << 2)) - 32);
+                    wc[l] = half(int((q1b >> 4) | (qhb & 0x30u)) - 32);
+                    wd[l] = half(int((q2b >> 4) | ((qhb & 0xC0u) >> 2)) - 32);
+                }}
+{p_dots}            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+{s_red}    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+            )
+        } else {
+            // Register-lean FP32 Q6_K batch: process one quarter (float4 w = 4 regs)
+            // at a time instead of holding wa..wd (16 regs) simultaneously, restoring
+            // high GPU occupancy while staying 100% FP32 exact!
+            let mut q_dots = [String::new(), String::new(), String::new(), String::new()];
+            let sc_names = ["sc0", "sc2", "sc4", "sc6"];
+            for q_idx in 0..4 {
+                for p in 0..k {
+                    q_dots[q_idx].push_str(&format!(
+                        "                {{ threadgroup const float4* yp = (threadgroup const float4*)(y_sh + ({p}u * 32u + lane) * 16u); float t = dot(w, yp[{q_idx}]) * dsc; if (row == 0u) s_0_{p} += t; else s_1_{p} += t; }}\n"
+                    ));
+                }
+            }
+            let (qd0, qd1, qd2, qd3) = (&q_dots[0], &q_dots[1], &q_dots[2], &q_dots[3]);
+            let _ = sc_names;
+            format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * 2u;
+    device const uchar* rows = w + ulong(first_row) * {row_bytes}ul;
+    const uint ltid = lane / 2u;
+    const uint ix   = lane % 2u;
+    const uint ip   = ltid / 8u;
+    const uint il   = ltid % 8u;
+    const uint l0   = 4u * il;
+    const uint is   = 8u * ip + l0 / 16u;
+    const uint q_off_l = 64u * ip + l0;
+    const uint q_off_h = 32u * ip + l0;
+    threadgroup float y_sh[{k} * 32 * 16];
+{s_decl}    for (uint i0 = 0u; i0 < {nb}u; i0 += 2u) {{
+        for (uint idx = tid; idx < {k}u * 32u; idx += {nt}u) {{
+            uint p = idx >> 5u;
+            uint ln = idx & 31u;
+            uint blk_i = i0 + (ln & 1u);
+            threadgroup float4* yd = (threadgroup float4*)(y_sh + idx * 16u);
+            if (blk_i < {nb}u) {{
+                uint lt = ln >> 1u;
+                uint yoff = 128u * (lt >> 3u) + 4u * (lt & 7u);
+                device const float* y1 = x + ulong(p) * {cols}ul + blk_i * 256u + yoff;
+                yd[0] = *(device const float4*)(y1);
+                yd[1] = *(device const float4*)(y1 + 32u);
+                yd[2] = *(device const float4*)(y1 + 64u);
+                yd[3] = *(device const float4*)(y1 + 96u);
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint i = i0 + ix;
+        if (i < {nb}u) {{
+            device const uchar* blk = rows + ulong(i) * 210ul;
+            #pragma unroll
+            for (uint row = 0u; row < 2u; row++) {{
+                device const uchar* rb = blk + ulong(row) * {row_bytes}ul;
+                device const uchar* q1 = rb + q_off_l;
+                device const uchar* q2 = q1 + 32u;
+                device const uchar* qh = rb + 128u + q_off_h;
+                device const char* sc = (device const char*)(rb + 192u + is);
+                float d = float(*(device const half*)(rb + 208u));
+                {{
+                    float dsc = d * float(sc[0]);
+                    float4 w = float4(
+                        float(int((q1[0] & 0x0Fu) | ((qh[0] & 0x03u) << 4)) - 32),
+                        float(int((q1[1] & 0x0Fu) | ((qh[1] & 0x03u) << 4)) - 32),
+                        float(int((q1[2] & 0x0Fu) | ((qh[2] & 0x03u) << 4)) - 32),
+                        float(int((q1[3] & 0x0Fu) | ((qh[3] & 0x03u) << 4)) - 32));
+{qd0}                }}
+                {{
+                    float dsc = d * float(sc[2]);
+                    float4 w = float4(
+                        float(int((q2[0] & 0x0Fu) | ((qh[0] & 0x0Cu) << 2)) - 32),
+                        float(int((q2[1] & 0x0Fu) | ((qh[1] & 0x0Cu) << 2)) - 32),
+                        float(int((q2[2] & 0x0Fu) | ((qh[2] & 0x0Cu) << 2)) - 32),
+                        float(int((q2[3] & 0x0Fu) | ((qh[3] & 0x0Cu) << 2)) - 32));
+{qd1}                }}
+                {{
+                    float dsc = d * float(sc[4]);
+                    float4 w = float4(
+                        float(int((q1[0] >> 4) | (qh[0] & 0x30u)) - 32),
+                        float(int((q1[1] >> 4) | (qh[1] & 0x30u)) - 32),
+                        float(int((q1[2] >> 4) | (qh[2] & 0x30u)) - 32),
+                        float(int((q1[3] >> 4) | (qh[3] & 0x30u)) - 32));
+{qd2}                }}
+                {{
+                    float dsc = d * float(sc[6]);
+                    float4 w = float4(
+                        float(int((q2[0] >> 4) | ((qh[0] & 0xC0u) >> 2)) - 32),
+                        float(int((q2[1] >> 4) | ((qh[1] & 0xC0u) >> 2)) - 32),
+                        float(int((q2[2] >> 4) | ((qh[2] & 0xC0u) >> 2)) - 32),
+                        float(int((q2[3] >> 4) | ((qh[3] & 0xC0u) >> 2)) - 32));
+{qd3}                }}
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+{s_red}    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+            )
+        }
+    }
+
+    /// Lower a Q4KMatVec program (GGUF block_q4_K, 144 bytes per 256 elements)
+    /// to a statically specialized Metal kernel (Keel Q4_K v2):
+    /// - 4 simdgroups x 4 rows = 16 rows/TG (128 threads/TG).
+    /// - 8 lanes per superblock (4 superblocks per simdgroup/iter): 128-byte coalesced
+    ///   `qs[0..127]` reads (2 x ushort4 per lane), 4x fewer scale unpacks vs 32L.
+    /// - Branchless `uint` scale unpack + prescaled-activation mask dot (157.1 GB/s cold
+    ///   on 12288x4096, 153.2 GB/s cold on 8192x3072 — +69% over v1).
+    /// Dispatch: `q4k_grid(rows)` -> `((rows + 15) / 16, 128)`.
+    pub fn msl_q4k(&self, rows: usize, cols: usize) -> String {
+        assert!(cols % 256 == 0, "q4k cols must be a multiple of 256");
+        assert!(rows > 0, "q4k rows must be > 0");
+        assert!(self.eps().is_none(), "msl_q4k does not yet lower RmsNorm");
+        let nb = cols / 256;
+        let row_bytes = nb * 144;
+        let nsg = 4usize;
+        let nr = 4usize;
+        let fn_name = format!("keel_{}_q4k", self.name);
+        let exact_rows = rows % 16 == 0;
+
+        let mut row_body = String::new();
+        let mut s_write = String::new();
+        for r in 0..nr {
+            let rb_expr = if exact_rows {
+                format!("device const uchar* rb = blk + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rb = w + ulong(rr_{r}) * {row_bytes}ul + ulong(b) * 144ul;",
+                    rows - 1
+                )
+            };
+            row_body.push_str(&format!(
+                r#"        {{
+            {rb_expr}
+            half2 dm = *(device const half2*)rb;
+            uint s0 = *(device const uint*)(rb + 4u);
+            uint s1 = *(device const uint*)(rb + 8u);
+            uint s2 = *(device const uint*)(rb + 12u);
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = is_lo ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = is_lo ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = is_lo ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = is_lo ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            device const ushort4* qp = (device const ushort4*)(rb + q_off);
+            ushort4 qa = qp[0];
+            ushort4 qb = qp[1];
+            float dlo = (ya0 * float(qa.x & 0x000Fu) + ya1 * float(qa.x & 0x0F00u))
+                      + (ya2 * float(qa.y & 0x000Fu) + ya3 * float(qa.y & 0x0F00u))
+                      + (ya4 * float(qa.z & 0x000Fu) + ya5 * float(qa.z & 0x0F00u))
+                      + (ya6 * float(qa.w & 0x000Fu) + ya7 * float(qa.w & 0x0F00u))
+                      + (ya8 * float(qb.x & 0x000Fu) + ya9 * float(qb.x & 0x0F00u))
+                      + (ya10 * float(qb.y & 0x000Fu) + ya11 * float(qb.y & 0x0F00u))
+                      + (ya12 * float(qb.z & 0x000Fu) + ya13 * float(qb.z & 0x0F00u))
+                      + (ya14 * float(qb.w & 0x000Fu) + ya15 * float(qb.w & 0x0F00u));
+            float dhi = (yb0 * float(qa.x & 0x00F0u) + yb1 * float(qa.x & 0xF000u))
+                      + (yb2 * float(qa.y & 0x00F0u) + yb3 * float(qa.y & 0xF000u))
+                      + (yb4 * float(qa.z & 0x00F0u) + yb5 * float(qa.z & 0xF000u))
+                      + (yb6 * float(qa.w & 0x00F0u) + yb7 * float(qa.w & 0xF000u))
+                      + (yb8 * float(qb.x & 0x00F0u) + yb9 * float(qb.x & 0xF000u))
+                      + (yb10 * float(qb.y & 0x00F0u) + yb11 * float(qb.y & 0xF000u))
+                      + (yb12 * float(qb.z & 0x00F0u) + yb13 * float(qb.z & 0xF000u))
+                      + (yb14 * float(qb.w & 0x00F0u) + yb15 * float(qb.w & 0xF000u));
+            sum{r} += float(dm.x) * (dlo * float(sc_lo) + dhi * float(sc_hi))
+                   - float(dm.y) * (sa * float(m_lo) + sb * float(m_hi));
+        }}
+"#
+            ));
+            if exact_rows {
+                s_write.push_str(&format!("        y[first_row + {r}u] = t{r};\n"));
+            } else {
+                s_write.push_str(&format!(
+                    "        if (first_row + {r}u < {rows}u) y[first_row + {r}u] = t{r};\n"
+                ));
+            }
+        }
+        let blk_decl = if exact_rows {
+            format!("        device const uchar* blk = rows_p + ulong(b) * 144ul;\n")
+        } else {
+            String::new()
+        };
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q4_K v2 (8L_reg): 4 simdgroups x 4 rows (16 rows/TG), 8 lanes/superblock
+// (4 blocks/iter), 128B coalesced qs reads, branchless uint scale unpack (157 GB/s cold).
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 3u;
+    const uint lt = lane & 7u;
+    const uint ic = lt >> 1u;
+    const uint il = lt & 1u;
+    const uint q_off = 16u + (ic << 5u) + (il << 4u);
+    const uint x_off = (ic << 6u) + (il << 4u);
+    const uint sh = (ic & 1u) << 4u;
+    const bool is_lo = ic < 2u;
+{rows_p_decl}    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint b = ix; b < {nb}u; b += 4u) {{
+        device const float* xb = x + b * 256u + x_off;
+        float4 xa0 = *(device const float4*)(xb);
+        float4 xa1 = *(device const float4*)(xb + 4u);
+        float4 xa2 = *(device const float4*)(xb + 8u);
+        float4 xa3 = *(device const float4*)(xb + 12u);
+        float4 xb0 = *(device const float4*)(xb + 32u);
+        float4 xb1 = *(device const float4*)(xb + 36u);
+        float4 xb2 = *(device const float4*)(xb + 40u);
+        float4 xb3 = *(device const float4*)(xb + 44u);
+        float sa = (xa0.x+xa0.y+xa0.z+xa0.w)+(xa1.x+xa1.y+xa1.z+xa1.w)+(xa2.x+xa2.y+xa2.z+xa2.w)+(xa3.x+xa3.y+xa3.z+xa3.w);
+        float sb = (xb0.x+xb0.y+xb0.z+xb0.w)+(xb1.x+xb1.y+xb1.z+xb1.w)+(xb2.x+xb2.y+xb2.z+xb2.w)+(xb3.x+xb3.y+xb3.z+xb3.w);
+        float ya0=xa0.x, ya1=xa0.y*0.00390625f, ya2=xa0.z, ya3=xa0.w*0.00390625f;
+        float ya4=xa1.x, ya5=xa1.y*0.00390625f, ya6=xa1.z, ya7=xa1.w*0.00390625f;
+        float ya8=xa2.x, ya9=xa2.y*0.00390625f, ya10=xa2.z, ya11=xa2.w*0.00390625f;
+        float ya12=xa3.x, ya13=xa3.y*0.00390625f, ya14=xa3.z, ya15=xa3.w*0.00390625f;
+        float yb0=xb0.x*0.0625f, yb1=xb0.y*0.000244140625f, yb2=xb0.z*0.0625f, yb3=xb0.w*0.000244140625f;
+        float yb4=xb1.x*0.0625f, yb5=xb1.y*0.000244140625f, yb6=xb1.z*0.0625f, yb7=xb1.w*0.000244140625f;
+        float yb8=xb2.x*0.0625f, yb9=xb2.y*0.000244140625f, yb10=xb2.z*0.0625f, yb11=xb2.w*0.000244140625f;
+        float yb12=xb3.x*0.0625f, yb13=xb3.y*0.000244140625f, yb14=xb3.z*0.0625f, yb15=xb3.w*0.000244140625f;
+{blk_decl}{row_body}    }}
+    float t0 = simd_sum(sum0);
+    float t1 = simd_sum(sum1);
+    float t2 = simd_sum(sum2);
+    float t3 = simd_sum(sum3);
+    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
+    /// Lower a batched Q4KMatVec kernel for `k` positions (`k` in `2..=64`):
+    /// - `k == 2`: barrier-free L1-cached `16L NR=4` (16 rows/TG, 100% FP32 exact).
+    /// - `k in 3..=4`: barrier-free L1-cached `32L NR=4` (16 rows/TG, 100% FP32 exact).
+    /// - `k in 5..=8`: pure-FP32 hardware `simdgroup_float8x8` (`64x8`, 64 rows/TG).
+    /// - `k in 9..=64` with `fp16_mma = true`: `64 x 32/64` `simdgroup_half8x8 -> float8x8`.
+    /// - `k in 9..=32` with `fp16_mma = false`: pure-FP32 `simdgroup_float8x8` (`64x32`).
+    /// Dispatch: `q4k_batch_grid(rows, k)`.
+    pub fn msl_q4k_batch(&self, rows: usize, cols: usize, k: usize) -> String {
+        self.msl_q4k_batch_ex(rows, cols, k, true)
+    }
+
+    pub fn msl_q4k_batch_ex(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> String {
+        assert!(cols % 256 == 0, "q4k_batch cols must be a multiple of 256");
+        assert!(rows > 0 && k >= 2 && k <= 512, "q4k_batch requires rows>0, k in 2..=512");
+        let nb = cols / 256;
+        let row_bytes = nb * 144;
+        let fn_name = format!("keel_{}_q4k_b", self.name);
+
+        if k >= 9 && fp16_mma {
+            let mma_64 = Self::emit_f16_mma_tile_bk64("b * 256u + c * 64u", "b * 256u + c * 64u + 32u");
+            let k_loop = format!(
+                r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 144ul;
+        half2 dm = *(device const half2*)blk;
+        uint s0 = *(device const uint*)(blk + 4u);
+        uint s1 = *(device const uint*)(blk + 8u);
+        uint s2 = *(device const uint*)(blk + 12u);
+
+        #pragma unroll
+        for (uint c = 0u; c < 4u; c++) {{
+            uint sh = (c & 1u) << 4u;
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = (c < 2u) ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = (c < 2u) ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = (c < 2u) ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = (c < 2u) ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            half hd1 = dm.x * half(sc_lo), hmn1 = dm.y * half(m_lo);
+            half hd2 = dm.x * half(sc_hi), hmn2 = dm.y * half(m_hi);
+            uint4 qv = *(device const uint4*)(blk + 16u + c * 32u + t_half * 16u);
+            uchar4 b0 = as_type<uchar4>(qv.x), b1 = as_type<uchar4>(qv.y);
+            uchar4 b2 = as_type<uchar4>(qv.z), b3 = as_type<uchar4>(qv.w);
+            threadgroup half4* d0 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+            threadgroup half4* d1 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
+            d0[0] = fma(half4(b0 & uchar(0x0Fu)), hd1, -hmn1);
+            d0[1] = fma(half4(b1 & uchar(0x0Fu)), hd1, -hmn1);
+            d0[2] = fma(half4(b2 & uchar(0x0Fu)), hd1, -hmn1);
+            d0[3] = fma(half4(b3 & uchar(0x0Fu)), hd1, -hmn1);
+            d1[0] = fma(half4(b0 >> uchar(4u)), hd2, -hmn2);
+            d1[1] = fma(half4(b1 >> uchar(4u)), hd2, -hmn2);
+            d1[2] = fma(half4(b2 >> uchar(4u)), hd2, -hmn2);
+            d1[3] = fma(half4(b3 >> uchar(4u)), hd2, -hmn2);
+{mma_64}        }}
+    }}"#
+            );
+            return Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, 0.0, 64 * 64, &k_loop);
+        }
+
+        if k >= 9 {
+            assert!(k <= 32, "pure-FP32 q4k batch requires k <= 32");
+            // Pure-FP32 hardware `simdgroup_float8x8` (64 rows x 32 batch positions per TG).
+            return format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint tg_row = tg * 64u;
+    const uint r_loc = tid >> 1u;
+    const uint t_half = tid & 1u;
+    device const uchar* row_p = w + ulong(min(tg_row + r_loc, {rows_m1}u)) * {row_bytes}ul;
+
+    threadgroup float sa[64 * 32];
+    threadgroup float sb[32 * 32];
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 144ul;
+        half2 dm = *(device const half2*)blk;
+        float d = float(dm.x), dmin = float(dm.y);
+        uint s0 = *(device const uint*)(blk + 4u);
+        uint s1 = *(device const uint*)(blk + 8u);
+        uint s2 = *(device const uint*)(blk + 12u);
+
+        #pragma unroll
+        for (uint c = 0u; c < 4u; c++) {{
+            uint sh = (c & 1u) << 4u;
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = (c < 2u) ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = (c < 2u) ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = (c < 2u) ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = (c < 2u) ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            float d1 = d * float(sc_lo), mn1 = dmin * float(m_lo);
+            float d2 = d * float(sc_hi), mn2 = dmin * float(m_hi);
+            uint4 qv = *(device const uint4*)(blk + 16u + c * 32u + t_half * 16u);
+            uint w0 = qv.x, w1 = qv.y, w2 = qv.z, w3 = qv.w;
+            uint x_base = b * 256u + c * 64u;
+            {{
+                threadgroup float4* da4 = (threadgroup float4*)(sa + r_loc * 32u + t_half * 16u);
+                da4[0] = float4(w0 & 0xFu, (w0 >> 8u) & 0xFu, (w0 >> 16u) & 0xFu, (w0 >> 24u) & 0xFu) * d1 - mn1;
+                da4[1] = float4(w1 & 0xFu, (w1 >> 8u) & 0xFu, (w1 >> 16u) & 0xFu, (w1 >> 24u) & 0xFu) * d1 - mn1;
+                da4[2] = float4(w2 & 0xFu, (w2 >> 8u) & 0xFu, (w2 >> 16u) & 0xFu, (w2 >> 24u) & 0xFu) * d1 - mn1;
+                da4[3] = float4(w3 & 0xFu, (w3 >> 8u) & 0xFu, (w3 >> 16u) & 0xFu, (w3 >> 24u) & 0xFu) * d1 - mn1;
+                for (uint idx = tid; idx < 32u * 32u; idx += 128u) {{
+                    uint col = idx >> 5u, p = idx & 31u;
+                    sb[idx] = (p < {k}u) ? x[ulong(p) * {cols}ul + x_base + col] : 0.0f;
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint ks = 0u; ks < 32u; ks += 8u) {{
+                    simdgroup_float8x8 ma0, ma1, mb0, mb1, mb2, mb3;
+                    simdgroup_load(ma0, sa + (sg * 16u) * 32u + ks, 32u);
+                    simdgroup_load(ma1, sa + (sg * 16u + 8u) * 32u + ks, 32u);
+                    simdgroup_load(mb0, sb + ks * 32u + 0u, 32u);
+                    simdgroup_load(mb1, sb + ks * 32u + 8u, 32u);
+                    simdgroup_load(mb2, sb + ks * 32u + 16u, 32u);
+                    simdgroup_load(mb3, sb + ks * 32u + 24u, 32u);
+                    simdgroup_multiply_accumulate(c00, ma0, mb0, c00);
+                    simdgroup_multiply_accumulate(c01, ma0, mb1, c01);
+                    simdgroup_multiply_accumulate(c02, ma0, mb2, c02);
+                    simdgroup_multiply_accumulate(c03, ma0, mb3, c03);
+                    simdgroup_multiply_accumulate(c10, ma1, mb0, c10);
+                    simdgroup_multiply_accumulate(c11, ma1, mb1, c11);
+                    simdgroup_multiply_accumulate(c12, ma1, mb2, c12);
+                    simdgroup_multiply_accumulate(c13, ma1, mb3, c13);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+            {{
+                threadgroup float4* da4 = (threadgroup float4*)(sa + r_loc * 32u + t_half * 16u);
+                da4[0] = float4((w0 >> 4u) & 0xFu, (w0 >> 12u) & 0xFu, (w0 >> 20u) & 0xFu, w0 >> 28u) * d2 - mn2;
+                da4[1] = float4((w1 >> 4u) & 0xFu, (w1 >> 12u) & 0xFu, (w1 >> 20u) & 0xFu, w1 >> 28u) * d2 - mn2;
+                da4[2] = float4((w2 >> 4u) & 0xFu, (w2 >> 12u) & 0xFu, (w2 >> 20u) & 0xFu, w2 >> 28u) * d2 - mn2;
+                da4[3] = float4((w3 >> 4u) & 0xFu, (w3 >> 12u) & 0xFu, (w3 >> 20u) & 0xFu, w3 >> 28u) * d2 - mn2;
+                for (uint idx = tid; idx < 32u * 32u; idx += 128u) {{
+                    uint col = idx >> 5u, p = idx & 31u;
+                    sb[idx] = (p < {k}u) ? x[ulong(p) * {cols}ul + x_base + 32u + col] : 0.0f;
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint ks = 0u; ks < 32u; ks += 8u) {{
+                    simdgroup_float8x8 ma0, ma1, mb0, mb1, mb2, mb3;
+                    simdgroup_load(ma0, sa + (sg * 16u) * 32u + ks, 32u);
+                    simdgroup_load(ma1, sa + (sg * 16u + 8u) * 32u + ks, 32u);
+                    simdgroup_load(mb0, sb + ks * 32u + 0u, 32u);
+                    simdgroup_load(mb1, sb + ks * 32u + 8u, 32u);
+                    simdgroup_load(mb2, sb + ks * 32u + 16u, 32u);
+                    simdgroup_load(mb3, sb + ks * 32u + 24u, 32u);
+                    simdgroup_multiply_accumulate(c00, ma0, mb0, c00);
+                    simdgroup_multiply_accumulate(c01, ma0, mb1, c01);
+                    simdgroup_multiply_accumulate(c02, ma0, mb2, c02);
+                    simdgroup_multiply_accumulate(c03, ma0, mb3, c03);
+                    simdgroup_multiply_accumulate(c10, ma1, mb0, c10);
+                    simdgroup_multiply_accumulate(c11, ma1, mb1, c11);
+                    simdgroup_multiply_accumulate(c12, ma1, mb2, c12);
+                    simdgroup_multiply_accumulate(c13, ma1, mb3, c13);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+    }}
+
+    simdgroup_store(c00, sa + (sg * 16u) * 32u + 0u, 32u);
+    simdgroup_store(c01, sa + (sg * 16u) * 32u + 8u, 32u);
+    simdgroup_store(c02, sa + (sg * 16u) * 32u + 16u, 32u);
+    simdgroup_store(c03, sa + (sg * 16u) * 32u + 24u, 32u);
+    simdgroup_store(c10, sa + (sg * 16u + 8u) * 32u + 0u, 32u);
+    simdgroup_store(c11, sa + (sg * 16u + 8u) * 32u + 8u, 32u);
+    simdgroup_store(c12, sa + (sg * 16u + 8u) * 32u + 16u, 32u);
+    simdgroup_store(c13, sa + (sg * 16u + 8u) * 32u + 24u, 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 64u * 32u; idx += 128u) {{
+        uint r = idx >> 5u, p = idx & 31u;
+        if (tg_row + r < {rows}u && p < {k}u) {{
+            y[ulong(p) * {rows}ul + tg_row + r] = sa[idx];
+        }}
+    }}
+}}
+"#,
+                rows_m1 = rows - 1
+            );
+        }
+
+        if k >= 5 {
+            // Pure-FP32 hardware `simdgroup_float8x8` (64 rows x 8 batch positions per TG).
+            return format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint tg_row = tg * 64u;
+    const uint r_loc = tid >> 1u;
+    const uint t_half = tid & 1u;
+    const uint r_abs = tg_row + r_loc;
+    device const uchar* row_p = w + ulong(min(r_abs, {rows_m1}u)) * {row_bytes}ul;
+
+    threadgroup float sa[64 * 32];
+    threadgroup float sb[32 * 8];
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 144ul;
+        half2 dm = *(device const half2*)blk;
+        float d = float(dm.x), dmin = float(dm.y);
+        uint s0 = *(device const uint*)(blk + 4u);
+        uint s1 = *(device const uint*)(blk + 8u);
+        uint s2 = *(device const uint*)(blk + 12u);
+
+        #pragma unroll
+        for (uint c = 0u; c < 4u; c++) {{
+            uint sh = (c & 1u) << 4u;
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = (c < 2u) ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = (c < 2u) ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = (c < 2u) ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = (c < 2u) ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            float d1 = d * float(sc_lo), mn1 = dmin * float(m_lo);
+            float d2 = d * float(sc_hi), mn2 = dmin * float(m_hi);
+
+            uint4 qv = *(device const uint4*)(blk + 16u + c * 32u + t_half * 16u);
+            {{
+                threadgroup float* da = sa + r_loc * 32u + t_half * 16u;
+                uint w0 = qv.x, w1 = qv.y, w2 = qv.z, w3 = qv.w;
+                da[0]  = d1 * float(w0 & 0xFu) - mn1;         da[1]  = d1 * float((w0 >> 8u) & 0xFu) - mn1;
+                da[2]  = d1 * float((w0 >> 16u) & 0xFu) - mn1; da[3]  = d1 * float((w0 >> 24u) & 0xFu) - mn1;
+                da[4]  = d1 * float(w1 & 0xFu) - mn1;         da[5]  = d1 * float((w1 >> 8u) & 0xFu) - mn1;
+                da[6]  = d1 * float((w1 >> 16u) & 0xFu) - mn1; da[7]  = d1 * float((w1 >> 24u) & 0xFu) - mn1;
+                da[8]  = d1 * float(w2 & 0xFu) - mn1;         da[9]  = d1 * float((w2 >> 8u) & 0xFu) - mn1;
+                da[10] = d1 * float((w2 >> 16u) & 0xFu) - mn1; da[11] = d1 * float((w2 >> 24u) & 0xFu) - mn1;
+                da[12] = d1 * float(w3 & 0xFu) - mn1;         da[13] = d1 * float((w3 >> 8u) & 0xFu) - mn1;
+                da[14] = d1 * float((w3 >> 16u) & 0xFu) - mn1; da[15] = d1 * float((w3 >> 24u) & 0xFu) - mn1;
+                uint x_base = b * 256u + c * 64u;
+                for (uint idx = tid; idx < 32u * 8u; idx += 128u) {{
+                    uint col = idx >> 3u, p = idx & 7u;
+                    sb[idx] = (p < {k}u) ? x[ulong(p) * {cols}ul + x_base + col] : 0.0f;
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint ks = 0u; ks < 32u; ks += 8u) {{
+                    simdgroup_float8x8 ma0, ma1, mb;
+                    simdgroup_load(mb, sb + ks * 8u, 8u);
+                    simdgroup_load(ma0, sa + (sg * 16u) * 32u + ks, 32u);
+                    simdgroup_load(ma1, sa + (sg * 16u + 8u) * 32u + ks, 32u);
+                    simdgroup_multiply_accumulate(acc0, ma0, mb, acc0);
+                    simdgroup_multiply_accumulate(acc1, ma1, mb, acc1);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+            {{
+                threadgroup float* da = sa + r_loc * 32u + t_half * 16u;
+                uint w0 = qv.x, w1 = qv.y, w2 = qv.z, w3 = qv.w;
+                da[0]  = d2 * float((w0 >> 4u) & 0xFu) - mn2;  da[1]  = d2 * float((w0 >> 12u) & 0xFu) - mn2;
+                da[2]  = d2 * float((w0 >> 20u) & 0xFu) - mn2; da[3]  = d2 * float(w0 >> 28u) - mn2;
+                da[4]  = d2 * float((w1 >> 4u) & 0xFu) - mn2;  da[5]  = d2 * float((w1 >> 12u) & 0xFu) - mn2;
+                da[6]  = d2 * float((w1 >> 20u) & 0xFu) - mn2; da[7]  = d2 * float(w1 >> 28u) - mn2;
+                da[8]  = d2 * float((w2 >> 4u) & 0xFu) - mn2;  da[9]  = d2 * float((w2 >> 12u) & 0xFu) - mn2;
+                da[10] = d2 * float((w2 >> 20u) & 0xFu) - mn2; da[11] = d2 * float(w2 >> 28u) - mn2;
+                da[12] = d2 * float((w3 >> 4u) & 0xFu) - mn2;  da[13] = d2 * float((w3 >> 12u) & 0xFu) - mn2;
+                da[14] = d2 * float((w3 >> 20u) & 0xFu) - mn2; da[15] = d2 * float(w3 >> 28u) - mn2;
+                uint x_base = b * 256u + c * 64u + 32u;
+                for (uint idx = tid; idx < 32u * 8u; idx += 128u) {{
+                    uint col = idx >> 3u, p = idx & 7u;
+                    sb[idx] = (p < {k}u) ? x[ulong(p) * {cols}ul + x_base + col] : 0.0f;
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint ks = 0u; ks < 32u; ks += 8u) {{
+                    simdgroup_float8x8 ma0, ma1, mb;
+                    simdgroup_load(mb, sb + ks * 8u, 8u);
+                    simdgroup_load(ma0, sa + (sg * 16u) * 32u + ks, 32u);
+                    simdgroup_load(ma1, sa + (sg * 16u + 8u) * 32u + ks, 32u);
+                    simdgroup_multiply_accumulate(acc0, ma0, mb, acc0);
+                    simdgroup_multiply_accumulate(acc1, ma1, mb, acc1);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+    }}
+
+    simdgroup_store(acc0, sa + (sg * 16u) * 8u, 8u);
+    simdgroup_store(acc1, sa + (sg * 16u + 8u) * 8u, 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 64u * {k}u; idx += 128u) {{
+        uint r = idx / {k}u;
+        uint p = idx % {k}u;
+        if (tg_row + r < {rows}u) {{
+            y[ulong(p) * {rows}ul + tg_row + r] = sa[r * 8u + p];
+        }}
+    }}
+}}
+"#,
+                rows_m1 = rows - 1
+            );
+        }
+
+        // k == 2: barrier-free L1-cached 16L NR=4 (ZERO barriers, ZERO TG mem, 1.61x faster than TG-staged!).
+        // k in 3..=4: barrier-free L1-cached 32L NR=4 (ZERO barriers, ZERO TG mem, +14-20% faster than TG-staged!).
+        let lpb = if k == 2 { 16usize } else { 32usize };
+        let nsg = 4usize;
+        let nr = 4usize;
+        let exact_rows = rows % 16 == 0;
+        let mut s_decl = String::new();
+        let mut rbody = String::new();
+        let mut s_red = String::new();
+        let mut s_write = String::new();
+        for r in 0..nr {
+            for p in 0..k {
+                s_decl.push_str(&format!("    float s_{r}_{p} = 0.0f;\n"));
+                let yoff = p * rows;
+                s_red.push_str(&format!("    float t_{r}_{p} = simd_sum(s_{r}_{p});\n"));
+                if exact_rows {
+                    s_write.push_str(&format!(
+                        "        y[{yoff}ul + first_row + {r}u] = t_{r}_{p};\n"
+                    ));
+                } else {
+                    s_write.push_str(&format!(
+                        "        if (first_row + {r}u < {rows}u) y[{yoff}ul + first_row + {r}u] = t_{r}_{p};\n"
+                    ));
+                }
+            }
+            let rb_expr = if exact_rows {
+                format!("device const uchar* rb = blk + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rb = w + ulong(rr_{r}) * {row_bytes}ul + ulong(b) * 144ul;",
+                    rows - 1
+                )
+            };
+            let mut p_body = String::new();
+            for p in 0..k {
+                let xoff = p * cols;
+                if lpb == 16 {
+                    p_body.push_str(&format!(
+                        r#"            {{
+                device const float* xb = x + {xoff}ul + b * 256u + x_off;
+                float4 xa0 = *(device const float4*)(xb);
+                float4 xa1 = *(device const float4*)(xb + 4u);
+                float4 xb0 = *(device const float4*)(xb + 32u);
+                float4 xb1 = *(device const float4*)(xb + 36u);
+                float sa = (xa0.x+xa0.y+xa0.z+xa0.w)+(xa1.x+xa1.y+xa1.z+xa1.w);
+                float sb = (xb0.x+xb0.y+xb0.z+xb0.w)+(xb1.x+xb1.y+xb1.z+xb1.w);
+                xa0.y *= 0.00390625f; xa0.w *= 0.00390625f;
+                xa1.y *= 0.00390625f; xa1.w *= 0.00390625f;
+                xb0 *= float4(0.0625f, 0.000244140625f, 0.0625f, 0.000244140625f);
+                xb1 *= float4(0.0625f, 0.000244140625f, 0.0625f, 0.000244140625f);
+                float dlo = (xa0.x*float(qa.x&0x000Fu)+xa0.y*float(qa.x&0x0F00u))+(xa0.z*float(qa.y&0x000Fu)+xa0.w*float(qa.y&0x0F00u))
+                          + (xa1.x*float(qa.z&0x000Fu)+xa1.y*float(qa.z&0x0F00u))+(xa1.z*float(qa.w&0x000Fu)+xa1.w*float(qa.w&0x0F00u));
+                float dhi = (xb0.x*float(qa.x&0x00F0u)+xb0.y*float(qa.x&0xF000u))+(xb0.z*float(qa.y&0x00F0u)+xb0.w*float(qa.y&0xF000u))
+                          + (xb1.x*float(qa.z&0x00F0u)+xb1.y*float(qa.z&0xF000u))+(xb1.z*float(qa.w&0x00F0u)+xb1.w*float(qa.w&0xF000u));
+                s_{r}_{p} += dlo * d1 + dhi * d2 - (sa * m1 + sb * m2);
+            }}
+"#
+                    ));
+                } else {
+                    p_body.push_str(&format!(
+                        r#"            {{
+                device const float* xb = x + {xoff}ul + b * 256u + x_off;
+                float4 xa = *(device const float4*)(xb);
+                float4 xb4 = *(device const float4*)(xb + 32u);
+                float sa = xa.x + xa.y + xa.z + xa.w;
+                float sb = xb4.x + xb4.y + xb4.z + xb4.w;
+                s_{r}_{p} += dot(xa, wlo) + dot(xb4, whi) - (sa * m1 + sb * m2);
+            }}
+"#
+                    ));
+                }
+            }
+            let q_load = if lpb == 16 {
+                "ushort4 qa = *(device const ushort4*)(rb + q_off);"
+            } else {
+                "uint q = *(device const uint*)(rb + q_off);\n            float4 wlo = float4(q & 0xFu, (q >> 8u) & 0xFu, (q >> 16u) & 0xFu, (q >> 24u) & 0xFu) * d1;\n            float4 whi = float4((q >> 4u) & 0xFu, (q >> 12u) & 0xFu, (q >> 20u) & 0xFu, q >> 28u) * d2;"
+            };
+            rbody.push_str(&format!(
+                r#"        {{
+            {rb_expr}
+            half2 dm = *(device const half2*)rb;
+            uint s0 = *(device const uint*)(rb + 4u);
+            uint s1 = *(device const uint*)(rb + 8u);
+            uint s2 = *(device const uint*)(rb + 12u);
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            float d1 = float(dm.x) * float(is_lo ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u)));
+            float d2 = float(dm.x) * float(is_lo ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u)));
+            float m1 = float(dm.y) * float(is_lo ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u)));
+            float m2 = float(dm.y) * float(is_lo ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u)));
+            {q_load}
+{p_body}        }}
+"#
+            ));
+        }
+        let blk_decl = if exact_rows {
+            format!("        device const uchar* blk = rows_p + ulong(b) * 144ul;\n")
+        } else {
+            String::new()
+        };
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        let (idx_setup, b_step) = if lpb == 16 {
+            (
+                "const uint ix = lane >> 4u, lt = lane & 15u, ic = lt >> 2u, il = lt & 3u;\n    const uint q_off = 16u + (ic << 5u) + (il << 3u);\n    const uint x_off = (ic << 6u) + (il << 3u);",
+                2u32,
+            )
+        } else {
+            (
+                "const uint ix = 0u, ic = lane >> 3u, il = lane & 7u;\n    const uint q_off = 16u + (ic << 5u) + (il << 2u);\n    const uint x_off = (ic << 6u) + (il << 2u);",
+                1u32,
+            )
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    {idx_setup}
+    const uint sh = (ic & 1u) << 4u;
+    const bool is_lo = ic < 2u;
+{rows_p_decl}{s_decl}    for (uint b = ix; b < {nb}u; b += {b_step}u) {{
+{blk_decl}{rbody}    }}
+{s_red}    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
+    /// Lower a Q5KMatVec program (GGUF block_q5_K, 176 bytes per 256 elements)
+    /// to a statically specialized Metal kernel:
+    /// 4 simdgroups x 4 rows = 16 rows/TG (128 threads/TG), 8 lanes/superblock (4 blocks/iter),
+    /// branchless scale + high-bit extraction, 4x activation reuse.
+    /// Dispatch: `q5k_grid(rows)` -> `(rows.div_ceil(16), 128)`.
+    pub fn msl_q5k(&self, rows: usize, cols: usize) -> String {
+        assert!(cols % 256 == 0, "q5k cols must be a multiple of 256");
+        assert!(rows > 0, "q5k rows must be > 0");
+        let nb = cols / 256;
+        let row_bytes = nb * 176;
+        let fn_name = format!("keel_{}_q5k", self.name);
+        let exact_rows = rows % 16 == 0;
+
+        let mut row_body = String::new();
+        let mut s_write = String::new();
+        for r in 0..4 {
+            let rb_expr = if exact_rows {
+                format!("device const uchar* rb = blk + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rb = w + ulong(rr_{r}) * {row_bytes}ul + ulong(b) * 176ul;",
+                    rows - 1
+                )
+            };
+            row_body.push_str(&format!(
+                r#"        {{
+            {rb_expr}
+            half2 dm = *(device const half2*)rb;
+            uint s0 = *(device const uint*)(rb + 4u);
+            uint s1 = *(device const uint*)(rb + 8u);
+            uint s2 = *(device const uint*)(rb + 12u);
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = is_lo ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = is_lo ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = is_lo ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = is_lo ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            device const uchar4* qhp = (device const uchar4*)(rb + h_off);
+            device const uchar4* qsp = (device const uchar4*)(rb + q_off);
+            float dlo = 0.0f, dhi = 0.0f;
+            {{
+                uchar4 qs = qsp[0], qh = qhp[0];
+                dlo += dot(xa0, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
+                dhi += dot(xb0, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
+            }}
+            {{
+                uchar4 qs = qsp[1], qh = qhp[1];
+                dlo += dot(xa1, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
+                dhi += dot(xb1, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
+            }}
+            {{
+                uchar4 qs = qsp[2], qh = qhp[2];
+                dlo += dot(xa2, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
+                dhi += dot(xb2, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
+            }}
+            {{
+                uchar4 qs = qsp[3], qh = qhp[3];
+                dlo += dot(xa3, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
+                dhi += dot(xb3, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
+            }}
+            sum{r} += float(dm.x) * (dlo * float(sc_lo) + dhi * float(sc_hi))
+                   - float(dm.y) * (sa * float(m_lo) + sb * float(m_hi));
+        }}
+"#
+            ));
+            if exact_rows {
+                s_write.push_str(&format!("        y[first_row + {r}u] = t{r};\n"));
+            } else {
+                s_write.push_str(&format!(
+                    "        if (first_row + {r}u < {rows}u) y[first_row + {r}u] = t{r};\n"
+                ));
+            }
+        }
+        let blk_decl = if exact_rows {
+            "        device const uchar* blk = rows_p + ulong(b) * 176ul;\n"
+        } else {
+            ""
+        };
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * 4u + sg) * 4u;
+    const uint ix = lane >> 3u;
+    const uint lt = lane & 7u;
+    const uint ic = lt >> 1u;
+    const uint il = lt & 1u;
+    const uint h_off = 16u + (il << 4u);
+    const uint q_off = 48u + (ic << 5u) + (il << 4u);
+    const uint x_off = (ic << 6u) + (il << 4u);
+    const uint sh = (ic & 1u) << 4u;
+    const bool is_lo = ic < 2u;
+    const uchar sh_lo = uchar(2u * ic);
+    const uchar sh_hi = uchar(2u * ic + 1u);
+{rows_p_decl}    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint b = ix; b < {nb}u; b += 4u) {{
+        device const float* xb = x + b * 256u + x_off;
+        float4 xa0 = *(device const float4*)(xb);
+        float4 xa1 = *(device const float4*)(xb + 4u);
+        float4 xa2 = *(device const float4*)(xb + 8u);
+        float4 xa3 = *(device const float4*)(xb + 12u);
+        float4 xb0 = *(device const float4*)(xb + 32u);
+        float4 xb1 = *(device const float4*)(xb + 36u);
+        float4 xb2 = *(device const float4*)(xb + 40u);
+        float4 xb3 = *(device const float4*)(xb + 44u);
+        float sa = (xa0.x+xa0.y+xa0.z+xa0.w)+(xa1.x+xa1.y+xa1.z+xa1.w)+(xa2.x+xa2.y+xa2.z+xa2.w)+(xa3.x+xa3.y+xa3.z+xa3.w);
+        float sb = (xb0.x+xb0.y+xb0.z+xb0.w)+(xb1.x+xb1.y+xb1.z+xb1.w)+(xb2.x+xb2.y+xb2.z+xb2.w)+(xb3.x+xb3.y+xb3.z+xb3.w);
+{blk_decl}{row_body}    }}
+    float t0 = simd_sum(sum0);
+    float t1 = simd_sum(sum1);
+    float t2 = simd_sum(sum2);
+    float t3 = simd_sum(sum3);
+    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
+    /// Lower a batched Q5KMatVec kernel (`k` in `2..=256`).
+    pub fn msl_q5k_batch(&self, rows: usize, cols: usize, k: usize) -> String {
+        self.msl_q5k_batch_ex(rows, cols, k, true)
+    }
+
+    pub fn msl_q5k_batch_ex(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> String {
+        assert!(cols % 256 == 0, "q5k_batch cols must be a multiple of 256");
+        assert!(rows > 0 && k >= 2 && k <= 512, "q5k_batch requires rows>0, k in 2..=512");
+        let nb = cols / 256;
+        let row_bytes = nb * 176;
+        let fn_name = format!("keel_{}_q5k_b", self.name);
+
+        if k >= 9 && fp16_mma {
+            let mma_64 = Self::emit_f16_mma_tile_bk64("b * 256u + c * 64u", "b * 256u + c * 64u + 32u");
+            let k_loop = format!(
+                r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 176ul;
+        half2 dm = *(device const half2*)blk;
+        uint s0 = *(device const uint*)(blk + 4u);
+        uint s1 = *(device const uint*)(blk + 8u);
+        uint s2 = *(device const uint*)(blk + 12u);
+        uint4 hv = *(device const uint4*)(blk + 16u + t_half * 16u);
+        uchar4 h0 = as_type<uchar4>(hv.x), h1 = as_type<uchar4>(hv.y);
+        uchar4 h2 = as_type<uchar4>(hv.z), h3 = as_type<uchar4>(hv.w);
+
+        #pragma unroll
+        for (uint c = 0u; c < 4u; c++) {{
+            uint sh = (c & 1u) << 4u;
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = (c < 2u) ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = (c < 2u) ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = (c < 2u) ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = (c < 2u) ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            half hd1 = dm.x * half(sc_lo), hmn1 = dm.y * half(m_lo);
+            half hd2 = dm.x * half(sc_hi), hmn2 = dm.y * half(m_hi);
+            uchar sh_lo = uchar(2u * c);
+            uchar sh_hi = uchar(2u * c + 1u);
+            uint4 qv = *(device const uint4*)(blk + 48u + c * 32u + t_half * 16u);
+            uchar4 b0 = as_type<uchar4>(qv.x), b1 = as_type<uchar4>(qv.y);
+            uchar4 b2 = as_type<uchar4>(qv.z), b3 = as_type<uchar4>(qv.w);
+            threadgroup half4* d0 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+            threadgroup half4* d1 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
+            d0[0] = fma(half4((b0 & uchar(0x0Fu)) | (((h0 >> sh_lo) & uchar(1u)) << uchar(4u))), hd1, -hmn1);
+            d0[1] = fma(half4((b1 & uchar(0x0Fu)) | (((h1 >> sh_lo) & uchar(1u)) << uchar(4u))), hd1, -hmn1);
+            d0[2] = fma(half4((b2 & uchar(0x0Fu)) | (((h2 >> sh_lo) & uchar(1u)) << uchar(4u))), hd1, -hmn1);
+            d0[3] = fma(half4((b3 & uchar(0x0Fu)) | (((h3 >> sh_lo) & uchar(1u)) << uchar(4u))), hd1, -hmn1);
+            d1[0] = fma(half4((b0 >> uchar(4u)) | (((h0 >> sh_hi) & uchar(1u)) << uchar(4u))), hd2, -hmn2);
+            d1[1] = fma(half4((b1 >> uchar(4u)) | (((h1 >> sh_hi) & uchar(1u)) << uchar(4u))), hd2, -hmn2);
+            d1[2] = fma(half4((b2 >> uchar(4u)) | (((h2 >> sh_hi) & uchar(1u)) << uchar(4u))), hd2, -hmn2);
+            d1[3] = fma(half4((b3 >> uchar(4u)) | (((h3 >> sh_hi) & uchar(1u)) << uchar(4u))), hd2, -hmn2);
+{mma_64}        }}
+    }}"#
+            );
+            return Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, 0.0, 64 * 64, &k_loop);
+        }
+
+        if k >= 9 {
+            assert!(k <= 32, "pure-FP32 q5k batch requires k <= 32");
+            return format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint tg_row = tg * 64u;
+    const uint r_loc = tid >> 1u, t_half = tid & 1u;
+    device const uchar* row_p = w + ulong(min(tg_row + r_loc, {rows_m1}u)) * {row_bytes}ul;
+    threadgroup float sa[64 * 32];
+    threadgroup float sb[32 * 32];
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 176ul;
+        half2 dm = *(device const half2*)blk;
+        float d = float(dm.x), dmin = float(dm.y);
+        uint s0 = *(device const uint*)(blk + 4u);
+        uint s1 = *(device const uint*)(blk + 8u);
+        uint s2 = *(device const uint*)(blk + 12u);
+        uint4 hv = *(device const uint4*)(blk + 16u + t_half * 16u);
+        uchar4 h0 = as_type<uchar4>(hv.x), h1 = as_type<uchar4>(hv.y);
+        uchar4 h2 = as_type<uchar4>(hv.z), h3 = as_type<uchar4>(hv.w);
+        #pragma unroll
+        for (uint c = 0u; c < 4u; c++) {{
+            uint sh = (c & 1u) << 4u;
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = (c < 2u) ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = (c < 2u) ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = (c < 2u) ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = (c < 2u) ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            float d1 = d * float(sc_lo), mn1 = dmin * float(m_lo);
+            float d2 = d * float(sc_hi), mn2 = dmin * float(m_hi);
+            uchar sh_lo = uchar(2u * c), sh_hi = uchar(2u * c + 1u);
+            uint4 qv = *(device const uint4*)(blk + 48u + c * 32u + t_half * 16u);
+            uchar4 b0 = as_type<uchar4>(qv.x), b1 = as_type<uchar4>(qv.y);
+            uchar4 b2 = as_type<uchar4>(qv.z), b3 = as_type<uchar4>(qv.w);
+            uint x_base = b * 256u + c * 64u;
+            threadgroup float4* da4 = (threadgroup float4*)(sa + r_loc * 32u + t_half * 16u);
+            {{
+                da4[0] = float4((b0 & uchar(0x0Fu)) | (((h0 >> sh_lo) & uchar(1u)) << uchar(4u))) * d1 - mn1;
+                da4[1] = float4((b1 & uchar(0x0Fu)) | (((h1 >> sh_lo) & uchar(1u)) << uchar(4u))) * d1 - mn1;
+                da4[2] = float4((b2 & uchar(0x0Fu)) | (((h2 >> sh_lo) & uchar(1u)) << uchar(4u))) * d1 - mn1;
+                da4[3] = float4((b3 & uchar(0x0Fu)) | (((h3 >> sh_lo) & uchar(1u)) << uchar(4u))) * d1 - mn1;
+                for (uint idx = tid; idx < 32u * 32u; idx += 128u) {{
+                    uint col = idx >> 5u, p = idx & 31u;
+                    sb[idx] = (p < {k}u) ? x[ulong(p) * {cols}ul + x_base + col] : 0.0f;
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint ks = 0u; ks < 32u; ks += 8u) {{
+                    simdgroup_float8x8 ma0, ma1, mb0, mb1, mb2, mb3;
+                    simdgroup_load(ma0, sa + (sg * 16u) * 32u + ks, 32u);
+                    simdgroup_load(ma1, sa + (sg * 16u + 8u) * 32u + ks, 32u);
+                    simdgroup_load(mb0, sb + ks * 32u + 0u, 32u);
+                    simdgroup_load(mb1, sb + ks * 32u + 8u, 32u);
+                    simdgroup_load(mb2, sb + ks * 32u + 16u, 32u);
+                    simdgroup_load(mb3, sb + ks * 32u + 24u, 32u);
+                    simdgroup_multiply_accumulate(c00, ma0, mb0, c00);
+                    simdgroup_multiply_accumulate(c01, ma0, mb1, c01);
+                    simdgroup_multiply_accumulate(c02, ma0, mb2, c02);
+                    simdgroup_multiply_accumulate(c03, ma0, mb3, c03);
+                    simdgroup_multiply_accumulate(c10, ma1, mb0, c10);
+                    simdgroup_multiply_accumulate(c11, ma1, mb1, c11);
+                    simdgroup_multiply_accumulate(c12, ma1, mb2, c12);
+                    simdgroup_multiply_accumulate(c13, ma1, mb3, c13);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+            {{
+                da4[0] = float4((b0 >> uchar(4u)) | (((h0 >> sh_hi) & uchar(1u)) << uchar(4u))) * d2 - mn2;
+                da4[1] = float4((b1 >> uchar(4u)) | (((h1 >> sh_hi) & uchar(1u)) << uchar(4u))) * d2 - mn2;
+                da4[2] = float4((b2 >> uchar(4u)) | (((h2 >> sh_hi) & uchar(1u)) << uchar(4u))) * d2 - mn2;
+                da4[3] = float4((b3 >> uchar(4u)) | (((h3 >> sh_hi) & uchar(1u)) << uchar(4u))) * d2 - mn2;
+                for (uint idx = tid; idx < 32u * 32u; idx += 128u) {{
+                    uint col = idx >> 5u, p = idx & 31u;
+                    sb[idx] = (p < {k}u) ? x[ulong(p) * {cols}ul + x_base + 32u + col] : 0.0f;
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint ks = 0u; ks < 32u; ks += 8u) {{
+                    simdgroup_float8x8 ma0, ma1, mb0, mb1, mb2, mb3;
+                    simdgroup_load(ma0, sa + (sg * 16u) * 32u + ks, 32u);
+                    simdgroup_load(ma1, sa + (sg * 16u + 8u) * 32u + ks, 32u);
+                    simdgroup_load(mb0, sb + ks * 32u + 0u, 32u);
+                    simdgroup_load(mb1, sb + ks * 32u + 8u, 32u);
+                    simdgroup_load(mb2, sb + ks * 32u + 16u, 32u);
+                    simdgroup_load(mb3, sb + ks * 32u + 24u, 32u);
+                    simdgroup_multiply_accumulate(c00, ma0, mb0, c00);
+                    simdgroup_multiply_accumulate(c01, ma0, mb1, c01);
+                    simdgroup_multiply_accumulate(c02, ma0, mb2, c02);
+                    simdgroup_multiply_accumulate(c03, ma0, mb3, c03);
+                    simdgroup_multiply_accumulate(c10, ma1, mb0, c10);
+                    simdgroup_multiply_accumulate(c11, ma1, mb1, c11);
+                    simdgroup_multiply_accumulate(c12, ma1, mb2, c12);
+                    simdgroup_multiply_accumulate(c13, ma1, mb3, c13);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+    }}
+    simdgroup_store(c00, sa + (sg * 16u) * 32u + 0u, 32u);
+    simdgroup_store(c01, sa + (sg * 16u) * 32u + 8u, 32u);
+    simdgroup_store(c02, sa + (sg * 16u) * 32u + 16u, 32u);
+    simdgroup_store(c03, sa + (sg * 16u) * 32u + 24u, 32u);
+    simdgroup_store(c10, sa + (sg * 16u + 8u) * 32u + 0u, 32u);
+    simdgroup_store(c11, sa + (sg * 16u + 8u) * 32u + 8u, 32u);
+    simdgroup_store(c12, sa + (sg * 16u + 8u) * 32u + 16u, 32u);
+    simdgroup_store(c13, sa + (sg * 16u + 8u) * 32u + 24u, 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 64u * 32u; idx += 128u) {{
+        uint r = idx >> 5u, p = idx & 31u;
+        if (tg_row + r < {rows}u && p < {k}u) {{
+            y[ulong(p) * {rows}ul + tg_row + r] = sa[idx];
+        }}
+    }}
+}}
+"#,
+                rows_m1 = rows - 1
+            );
+        }
+
+        // k in 2..=8: barrier-free L1-cached 32L NR=4 (16 rows/TG, 100% FP32 exact).
+        let exact_rows = rows % 16 == 0;
+        let mut s_decl = String::new();
+        let mut rbody = String::new();
+        let mut s_red = String::new();
+        let mut s_write = String::new();
+        for r in 0..4 {
+            for p in 0..k {
+                s_decl.push_str(&format!("    float s_{r}_{p} = 0.0f;\n"));
+                let yoff = p * rows;
+                s_red.push_str(&format!("    float t_{r}_{p} = simd_sum(s_{r}_{p});\n"));
+                if exact_rows {
+                    s_write.push_str(&format!("        y[{yoff}ul + first_row + {r}u] = t_{r}_{p};\n"));
+                } else {
+                    s_write.push_str(&format!(
+                        "        if (first_row + {r}u < {rows}u) y[{yoff}ul + first_row + {r}u] = t_{r}_{p};\n"
+                    ));
+                }
+            }
+            let rb_expr = if exact_rows {
+                format!("device const uchar* rb = blk + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rb = w + ulong(rr_{r}) * {row_bytes}ul + ulong(b) * 176ul;",
+                    rows - 1
+                )
+            };
+            let mut p_body = String::new();
+            for p in 0..k {
+                let xoff = p * cols;
+                p_body.push_str(&format!(
+                    r#"            {{
+                device const float* xb = x + {xoff}ul + b * 256u + x_off;
+                float4 xa = *(device const float4*)(xb);
+                float4 xb4 = *(device const float4*)(xb + 32u);
+                float sa = xa.x + xa.y + xa.z + xa.w;
+                float sb = xb4.x + xb4.y + xb4.z + xb4.w;
+                s_{r}_{p} += dot(xa, wlo) + dot(xb4, whi) - (sa * m1 + sb * m2);
+            }}
+"#
+                ));
+            }
+            rbody.push_str(&format!(
+                r#"        {{
+            {rb_expr}
+            half2 dm = *(device const half2*)rb;
+            uint s0 = *(device const uint*)(rb + 4u);
+            uint s1 = *(device const uint*)(rb + 8u);
+            uint s2 = *(device const uint*)(rb + 12u);
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            float d1 = float(dm.x) * float(is_lo ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u)));
+            float d2 = float(dm.x) * float(is_lo ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u)));
+            float m1 = float(dm.y) * float(is_lo ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u)));
+            float m2 = float(dm.y) * float(is_lo ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u)));
+            uchar4 qs = *(device const uchar4*)(rb + q_off);
+            uchar4 qh = *(device const uchar4*)(rb + h_off);
+            float4 wlo = float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))) * d1;
+            float4 whi = float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))) * d2;
+{p_body}        }}
+"#
+            ));
+        }
+        let blk_decl = if exact_rows {
+            "        device const uchar* blk = rows_p + ulong(b) * 176ul;\n"
+        } else {
+            ""
+        };
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * 4u + sg) * 4u;
+    const uint ic = lane >> 3u, il = lane & 7u;
+    const uint h_off = 16u + (il << 2u);
+    const uint q_off = 48u + (ic << 5u) + (il << 2u);
+    const uint x_off = (ic << 6u) + (il << 2u);
+    const uint sh = (ic & 1u) << 4u;
+    const bool is_lo = ic < 2u;
+    const uchar sh_lo = uchar(2u * ic);
+    const uchar sh_hi = uchar(2u * ic + 1u);
+{rows_p_decl}{s_decl}    for (uint b = 0u; b < {nb}u; b++) {{
+{blk_decl}{rbody}    }}
+{s_red}    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
+    /// Lower an F16 (`is_bf16=false`) or BF16 (`is_bf16=true`) matvec kernel (`n=1`):
+    /// 4 simdgroups x 4 rows = 16 rows/TG (128 threads/TG), 8 elements/lane per step, 4x activation reuse.
+    /// Dispatch: `f16_grid(rows)` -> `(rows.div_ceil(16), 128)`.
+    pub fn msl_f16_or_bf16(&self, rows: usize, cols: usize, is_bf16: bool) -> String {
+        assert!(cols % 32 == 0 && rows > 0, "f16/bf16 requires cols % 32 == 0 and rows > 0");
+        let row_bytes = cols * 2;
+        let suffix = if is_bf16 { "bf16" } else { "f16" };
+        let fn_name = format!("keel_{}_{suffix}", self.name);
+        let exact_rows = rows % 16 == 0;
+        let load_expr = |r_var: &str| {
+            if is_bf16 {
+                format!(
+                    "device const ushort4* wp = (device const ushort4*)({r_var} + ulong(c) * 2ul);\n            float4 w0 = as_type<float4>(uint4(wp[0]) << 16u);\n            float4 w1 = as_type<float4>(uint4(wp[1]) << 16u);"
+                )
+            } else {
+                format!(
+                    "device const half4* wp = (device const half4*)({r_var} + ulong(c) * 2ul);\n            float4 w0 = float4(wp[0]);\n            float4 w1 = float4(wp[1]);"
+                )
+            }
+        };
+        let mut row_body = String::new();
+        let mut s_write = String::new();
+        for r in 0..4 {
+            let rp_expr = if exact_rows {
+                format!("device const uchar* rp = rows_p + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rp = w + ulong(rr_{r}) * {row_bytes}ul;",
+                    rows - 1
+                )
+            };
+            let ld = load_expr("rp");
+            row_body.push_str(&format!(
+                r#"        {{
+            {rp_expr}
+            {ld}
+            sum{r} += dot(x0, w0) + dot(x1, w1);
+        }}
+"#
+            ));
+            if exact_rows {
+                s_write.push_str(&format!("        y[first_row + {r}u] = t{r};\n"));
+            } else {
+                s_write.push_str(&format!(
+                    "        if (first_row + {r}u < {rows}u) y[first_row + {r}u] = t{r};\n"
+                ));
+            }
+        }
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * 4u + sg) * 4u;
+{rows_p_decl}    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint c = lane * 8u; c < {cols}u; c += 256u) {{
+        float4 x0 = *(device const float4*)(x + c);
+        float4 x1 = *(device const float4*)(x + c + 4u);
+{row_body}    }}
+    float t0 = simd_sum(sum0);
+    float t1 = simd_sum(sum1);
+    float t2 = simd_sum(sum2);
+    float t3 = simd_sum(sum3);
+    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
+    pub fn msl_f16(&self, rows: usize, cols: usize) -> String {
+        self.msl_f16_or_bf16(rows, cols, false)
+    }
+
+    pub fn msl_bf16(&self, rows: usize, cols: usize) -> String {
+        self.msl_f16_or_bf16(rows, cols, true)
+    }
+
+    /// Lower a batched F16 (`is_bf16=false`) or BF16 (`is_bf16=true`) matvec (`k` in `2..=512`).
+    pub fn msl_f16_or_bf16_batch_ex(&self, rows: usize, cols: usize, k: usize, is_bf16: bool, fp16_mma: bool) -> String {
+        assert!(cols % 32 == 0 && rows > 0 && k >= 2 && k <= 512);
+        let nb = cols / 32;
+        let row_bytes = cols * 2;
+        let suffix = if is_bf16 { "bf16" } else { "f16" };
+        let fn_name = format!("keel_{}_{suffix}_b", self.name);
+
+        if k >= 9 && fp16_mma {
+            let mma_tile = Self::emit_f16_mma_tile("b * 32u");
+            let load_body = if is_bf16 {
+                r#"        device const ushort4* wp = (device const ushort4*)(row_p + ulong(b * 32u + t_half * 16u) * 2ul);
+        threadgroup half4* da4 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+        da4[0] = half4(as_type<float4>(uint4(wp[0]) << 16u));
+        da4[1] = half4(as_type<float4>(uint4(wp[1]) << 16u));
+        da4[2] = half4(as_type<float4>(uint4(wp[2]) << 16u));
+        da4[3] = half4(as_type<float4>(uint4(wp[3]) << 16u));"#
+            } else {
+                r#"        device const half4* wp = (device const half4*)(row_p + ulong(b * 32u + t_half * 16u) * 2ul);
+        threadgroup half4* da4 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+        da4[0] = wp[0];
+        da4[1] = wp[1];
+        da4[2] = wp[2];
+        da4[3] = wp[3];"#
+            };
+            let k_loop = format!(
+                r#"    for (uint b = 0u; b < {nb}u; b++) {{
+{load_body}
+{mma_tile}    }}"#
+            );
+            return Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, 0.0, 64 * 32, &k_loop);
+        }
+
+        if k >= 9 {
+            assert!(k <= 32, "pure-FP32 f16/bf16 batch requires k <= 32");
+            let load_f32 = if is_bf16 {
+                r#"        device const ushort4* wp = (device const ushort4*)(row_p + ulong(b * 32u + t_half * 16u) * 2ul);
+        threadgroup float4* da4 = (threadgroup float4*)(sa + r_loc * 32u + t_half * 16u);
+        da4[0] = as_type<float4>(uint4(wp[0]) << 16u);
+        da4[1] = as_type<float4>(uint4(wp[1]) << 16u);
+        da4[2] = as_type<float4>(uint4(wp[2]) << 16u);
+        da4[3] = as_type<float4>(uint4(wp[3]) << 16u);"#
+            } else {
+                r#"        device const half4* wp = (device const half4*)(row_p + ulong(b * 32u + t_half * 16u) * 2ul);
+        threadgroup float4* da4 = (threadgroup float4*)(sa + r_loc * 32u + t_half * 16u);
+        da4[0] = float4(wp[0]);
+        da4[1] = float4(wp[1]);
+        da4[2] = float4(wp[2]);
+        da4[3] = float4(wp[3]);"#
+            };
+            return format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint tg_row = tg * 64u;
+    const uint r_loc = tid >> 1u, t_half = tid & 1u;
+    device const uchar* row_p = w + ulong(min(tg_row + r_loc, {rows_m1}u)) * {row_bytes}ul;
+    threadgroup float sa[64 * 32];
+    threadgroup float sb[32 * 32];
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint b = 0u; b < {nb}u; b++) {{
+{load_f32}
+        uint x_base = b * 32u;
+        for (uint idx = tid; idx < 32u * 32u; idx += 128u) {{
+            uint col = idx >> 5u, p = idx & 31u;
+            sb[idx] = (p < {k}u) ? x[ulong(p) * {cols}ul + x_base + col] : 0.0f;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint ks = 0u; ks < 32u; ks += 8u) {{
+            simdgroup_float8x8 ma0, ma1, mb0, mb1, mb2, mb3;
+            simdgroup_load(ma0, sa + (sg * 16u) * 32u + ks, 32u);
+            simdgroup_load(ma1, sa + (sg * 16u + 8u) * 32u + ks, 32u);
+            simdgroup_load(mb0, sb + ks * 32u + 0u, 32u);
+            simdgroup_load(mb1, sb + ks * 32u + 8u, 32u);
+            simdgroup_load(mb2, sb + ks * 32u + 16u, 32u);
+            simdgroup_load(mb3, sb + ks * 32u + 24u, 32u);
+            simdgroup_multiply_accumulate(c00, ma0, mb0, c00);
+            simdgroup_multiply_accumulate(c01, ma0, mb1, c01);
+            simdgroup_multiply_accumulate(c02, ma0, mb2, c02);
+            simdgroup_multiply_accumulate(c03, ma0, mb3, c03);
+            simdgroup_multiply_accumulate(c10, ma1, mb0, c10);
+            simdgroup_multiply_accumulate(c11, ma1, mb1, c11);
+            simdgroup_multiply_accumulate(c12, ma1, mb2, c12);
+            simdgroup_multiply_accumulate(c13, ma1, mb3, c13);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    simdgroup_store(c00, sa + (sg * 16u) * 32u + 0u, 32u);
+    simdgroup_store(c01, sa + (sg * 16u) * 32u + 8u, 32u);
+    simdgroup_store(c02, sa + (sg * 16u) * 32u + 16u, 32u);
+    simdgroup_store(c03, sa + (sg * 16u) * 32u + 24u, 32u);
+    simdgroup_store(c10, sa + (sg * 16u + 8u) * 32u + 0u, 32u);
+    simdgroup_store(c11, sa + (sg * 16u + 8u) * 32u + 8u, 32u);
+    simdgroup_store(c12, sa + (sg * 16u + 8u) * 32u + 16u, 32u);
+    simdgroup_store(c13, sa + (sg * 16u + 8u) * 32u + 24u, 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 64u * 32u; idx += 128u) {{
+        uint r = idx >> 5u, p = idx & 31u;
+        if (tg_row + r < {rows}u && p < {k}u) {{
+            y[ulong(p) * {rows}ul + tg_row + r] = sa[idx];
+        }}
+    }}
+}}
+"#,
+                rows_m1 = rows - 1
+            );
+        }
+
+        // k in 2..=8: barrier-free L1-cached 4 rows/sg (16 rows/TG, 100% FP32 exact).
+        let exact_rows = rows % 16 == 0;
+        let mut s_decl = String::new();
+        let mut rbody = String::new();
+        let mut s_red = String::new();
+        let mut s_write = String::new();
+        for r in 0..4 {
+            for p in 0..k {
+                s_decl.push_str(&format!("    float s_{r}_{p} = 0.0f;\n"));
+                let yoff = p * rows;
+                s_red.push_str(&format!("    float t_{r}_{p} = simd_sum(s_{r}_{p});\n"));
+                if exact_rows {
+                    s_write.push_str(&format!("        y[{yoff}ul + first_row + {r}u] = t_{r}_{p};\n"));
+                } else {
+                    s_write.push_str(&format!(
+                        "        if (first_row + {r}u < {rows}u) y[{yoff}ul + first_row + {r}u] = t_{r}_{p};\n"
+                    ));
+                }
+            }
+            let rp_expr = if exact_rows {
+                format!("device const uchar* rp = rows_p + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rp = w + ulong(rr_{r}) * {row_bytes}ul;",
+                    rows - 1
+                )
+            };
+            let ld = if is_bf16 {
+                "device const ushort4* wp = (device const ushort4*)(rp + ulong(c) * 2ul);\n            float4 w0 = as_type<float4>(uint4(wp[0]) << 16u);\n            float4 w1 = as_type<float4>(uint4(wp[1]) << 16u);"
+            } else {
+                "device const half4* wp = (device const half4*)(rp + ulong(c) * 2ul);\n            float4 w0 = float4(wp[0]);\n            float4 w1 = float4(wp[1]);"
+            };
+            let mut p_body = String::new();
+            for p in 0..k {
+                let xoff = p * cols;
+                p_body.push_str(&format!(
+                    "            {{ float4 x0 = *(device const float4*)(x + {xoff}ul + c); float4 x1 = *(device const float4*)(x + {xoff}ul + c + 4u); s_{r}_{p} += dot(x0, w0) + dot(x1, w1); }}\n"
+                ));
+            }
+            rbody.push_str(&format!("        {{\n            {rp_expr}\n            {ld}\n{p_body}        }}\n"));
+        }
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * 4u + sg) * 4u;
+{rows_p_decl}{s_decl}    for (uint c = lane * 8u; c < {cols}u; c += 256u) {{
+{rbody}    }}
+{s_red}    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
+    pub fn msl_f16_batch_ex(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> String {
+        self.msl_f16_or_bf16_batch_ex(rows, cols, k, false, fp16_mma)
+    }
+
+    pub fn msl_bf16_batch_ex(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> String {
+        self.msl_f16_or_bf16_batch_ex(rows, cols, k, true, fp16_mma)
+    }
+
+    /// Lower a Q8_0MatVec program (GGUF block_q8_0, 34 bytes per 32 elements)
+    /// to a statically specialized Metal kernel:
+    /// - 4 simdgroups x 4 rows = 16 rows/TG (128 threads/TG, max_tg=1024).
+    /// - 4 lanes per block (8 blocks per simdgroup/iter), 8 int8 weights per lane
+    ///   via alignment-safe `packed_char4` loads, 4x activation reuse across 4 rows.
+    /// Dispatch: `q8_0_grid(rows)` -> `((rows + 15) / 16, 128)`.
+    pub fn msl_q8_0(&self, rows: usize, cols: usize) -> String {
+        assert!(cols % 32 == 0, "q8_0 cols must be a multiple of 32");
+        assert!(rows > 0, "q8_0 rows must be > 0");
+        assert!(self.eps().is_none(), "msl_q8_0 does not yet lower RmsNorm");
+        let nb = cols / 32;
+        let row_bytes = nb * 34;
+        let nsg = 4usize;
+        let nr = 4usize;
+        let fn_name = format!("keel_{}_q8_0", self.name);
+        let exact_rows = rows % 16 == 0;
+
+        let mut row_body = String::new();
+        let mut s_write = String::new();
+        for r in 0..nr {
+            let rb_expr = if exact_rows {
+                format!("device const uchar* rb = blk + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rb = w + ulong(rr_{r}) * {row_bytes}ul + ulong(b) * 34ul;",
+                    rows - 1
+                )
+            };
+            row_body.push_str(&format!(
+                r#"        {{
+            {rb_expr}
+            float d = float(*(device const half*)rb);
+            packed_char4 q0 = *(device const packed_char4*)(rb + 2u + il);
+            packed_char4 q1 = *(device const packed_char4*)(rb + 6u + il);
+            sum{r} += d * (dot(x0, float4(q0)) + dot(x1, float4(q1)));
+        }}
+"#
+            ));
+            if exact_rows {
+                s_write.push_str(&format!("        y[first_row + {r}u] = t{r};\n"));
+            } else {
+                s_write.push_str(&format!(
+                    "        if (first_row + {r}u < {rows}u) y[first_row + {r}u] = t{r};\n"
+                ));
+            }
+        }
+        let blk_decl = if exact_rows {
+            format!("        device const uchar* blk = rows_p + ulong(b) * 34ul;\n")
+        } else {
+            String::new()
+        };
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q8_0 v1: 4 simdgroups x 4 rows (16 rows/TG), 4 lanes/block (8 blocks/iter),
+// coalesced packed_char4 loads, 4x activation reuse.
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 3u;
+{rows_p_decl}    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint b = ix; b < {nb}u; b += 8u) {{
+        device const float* xb = x + b * 32u + il;
+        float4 x0 = *(device const float4*)(xb);
+        float4 x1 = *(device const float4*)(xb + 4u);
+{blk_decl}{row_body}    }}
+    float t0 = simd_sum(sum0);
+    float t1 = simd_sum(sum1);
+    float t2 = simd_sum(sum2);
+    float t3 = simd_sum(sum3);
+    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
+    /// Lower a batched Q8_0MatVec kernel for `k` positions (`k` in `2..=64`):
+    /// - `k in 2..=8`: TG-staged NR=4 (`k<=4`) or NR=2 (`k<=8`), 100% FP32 exact.
+    /// - `k in 9..=64` with `fp16_mma = true`: `64 x 32/64` `simdgroup_half8x8 -> float8x8`.
+    /// - `k in 9..=32` with `fp16_mma = false`: pure-FP32 `simdgroup_float8x8` (`64x32`).
+    /// Dispatch: `q8_0_batch_grid(rows, k)`.
+    pub fn msl_q8_0_batch(&self, rows: usize, cols: usize, k: usize) -> String {
+        self.msl_q8_0_batch_ex(rows, cols, k, true)
+    }
+
+    pub fn msl_q8_0_batch_ex(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> String {
+        assert!(cols % 32 == 0, "q8_0_batch cols must be a multiple of 32");
+        assert!(rows > 0 && k >= 2 && k <= 512, "q8_0_batch requires rows>0, k in 2..=512");
+        let nb = cols / 32;
+        let row_bytes = nb * 34;
+        let fn_name = format!("keel_{}_q8_0_b", self.name);
+
+        if k >= 9 && fp16_mma {
+            let mma_tile = Self::emit_f16_mma_tile("b * 32u");
+            // Alignment-safe 2B ushort loads (Q8_0 block stride = 34 bytes) -> 3.09 TFLOP/s!
+            let k_loop = format!(
+                r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 34ul;
+        half hd = *(device const half*)blk;
+        device const ushort* q0 = (device const ushort*)(blk + 2u + t_half * 16u);
+        threadgroup half4* da4 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+        da4[0] = half4(as_type<char4>(ushort2(q0[0], q0[1]))) * hd;
+        da4[1] = half4(as_type<char4>(ushort2(q0[2], q0[3]))) * hd;
+        da4[2] = half4(as_type<char4>(ushort2(q0[4], q0[5]))) * hd;
+        da4[3] = half4(as_type<char4>(ushort2(q0[6], q0[7]))) * hd;
+{mma_tile}    }}"#
+            );
+            return Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, 0.0, 64 * 32, &k_loop);
+        }
+
+        if k >= 9 {
+            assert!(k <= 32, "pure-FP32 q8_0 batch requires k <= 32");
+            return format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint tg_row = tg * 64u;
+    const uint r_loc = tid >> 1u, t_half = tid & 1u;
+    device const uchar* row_p = w + ulong(min(tg_row + r_loc, {rows_m1}u)) * {row_bytes}ul;
+
+    threadgroup float sa[64 * 32];
+    threadgroup float sb[32 * 32];
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 34ul;
+        float d = float(*(device const half*)blk);
+        device const uchar* qp = blk + 2u + t_half * 16u;
+        threadgroup float4* da4 = (threadgroup float4*)(sa + r_loc * 32u + t_half * 16u);
+        da4[0] = float4(*(device const packed_char4*)(qp + 0u)) * d;
+        da4[1] = float4(*(device const packed_char4*)(qp + 4u)) * d;
+        da4[2] = float4(*(device const packed_char4*)(qp + 8u)) * d;
+        da4[3] = float4(*(device const packed_char4*)(qp + 12u)) * d;
+        uint x_base = b * 32u;
+        for (uint idx = tid; idx < 32u * 32u; idx += 128u) {{
+            uint col = idx >> 5u, p = idx & 31u;
+            sb[idx] = (p < {k}u) ? x[ulong(p) * {cols}ul + x_base + col] : 0.0f;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint ks = 0u; ks < 32u; ks += 8u) {{
+            simdgroup_float8x8 ma0, ma1, mb0, mb1, mb2, mb3;
+            simdgroup_load(ma0, sa + (sg * 16u) * 32u + ks, 32u);
+            simdgroup_load(ma1, sa + (sg * 16u + 8u) * 32u + ks, 32u);
+            simdgroup_load(mb0, sb + ks * 32u + 0u, 32u);
+            simdgroup_load(mb1, sb + ks * 32u + 8u, 32u);
+            simdgroup_load(mb2, sb + ks * 32u + 16u, 32u);
+            simdgroup_load(mb3, sb + ks * 32u + 24u, 32u);
+            simdgroup_multiply_accumulate(c00, ma0, mb0, c00);
+            simdgroup_multiply_accumulate(c01, ma0, mb1, c01);
+            simdgroup_multiply_accumulate(c02, ma0, mb2, c02);
+            simdgroup_multiply_accumulate(c03, ma0, mb3, c03);
+            simdgroup_multiply_accumulate(c10, ma1, mb0, c10);
+            simdgroup_multiply_accumulate(c11, ma1, mb1, c11);
+            simdgroup_multiply_accumulate(c12, ma1, mb2, c12);
+            simdgroup_multiply_accumulate(c13, ma1, mb3, c13);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+
+    simdgroup_store(c00, sa + (sg * 16u) * 32u + 0u, 32u);
+    simdgroup_store(c01, sa + (sg * 16u) * 32u + 8u, 32u);
+    simdgroup_store(c02, sa + (sg * 16u) * 32u + 16u, 32u);
+    simdgroup_store(c03, sa + (sg * 16u) * 32u + 24u, 32u);
+    simdgroup_store(c10, sa + (sg * 16u + 8u) * 32u + 0u, 32u);
+    simdgroup_store(c11, sa + (sg * 16u + 8u) * 32u + 8u, 32u);
+    simdgroup_store(c12, sa + (sg * 16u + 8u) * 32u + 16u, 32u);
+    simdgroup_store(c13, sa + (sg * 16u + 8u) * 32u + 24u, 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 64u * 32u; idx += 128u) {{
+        uint r = idx >> 5u, p = idx & 31u;
+        if (tg_row + r < {rows}u && p < {k}u) {{
+            y[ulong(p) * {rows}ul + tg_row + r] = sa[idx];
+        }}
+    }}
+}}
+"#,
+                rows_m1 = rows - 1
+            );
+        }
+
+        let nsg = 4usize;
+        let nr = if k <= 4 { 4usize } else { 2usize };
+        let rpt = nsg * nr;
+        let nt = nsg * 32;
+        let exact_rows = rows % rpt == 0;
+
+        let mut s_decl = String::new();
+        let mut row_body = String::new();
+        let mut s_red = String::new();
+        let mut s_write = String::new();
+        for r in 0..nr {
+            for p in 0..k {
+                s_decl.push_str(&format!("    float s_{r}_{p} = 0.0f;\n"));
+                let yoff = p * rows;
+                s_red.push_str(&format!("    float t_{r}_{p} = simd_sum(s_{r}_{p});\n"));
+                if exact_rows {
+                    s_write.push_str(&format!(
+                        "        y[{yoff}ul + first_row + {r}u] = t_{r}_{p};\n"
+                    ));
+                } else {
+                    s_write.push_str(&format!(
+                        "        if (first_row + {r}u < {rows}u) y[{yoff}ul + first_row + {r}u] = t_{r}_{p};\n"
+                    ));
+                }
+            }
+            let rb_expr = if exact_rows {
+                format!("device const uchar* rb = blk + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n                device const uchar* rb = w + ulong(rr_{r}) * {row_bytes}ul + ulong(b) * 34ul;",
+                    rows - 1
+                )
+            };
+            row_body.push_str(&format!(
+                r#"            {{
+                {rb_expr}
+                float d = float(*(device const half*)rb);
+                float4 q0 = float4(*(device const packed_char4*)(rb + 2u + il));
+                float4 q1 = float4(*(device const packed_char4*)(rb + 6u + il));
+"#
+            ));
+            for p in 0..k {
+                row_body.push_str(&format!(
+                    r#"                {{
+                    threadgroup const float4* yp = (threadgroup const float4*)(y_sh + ({p}u * 32u + lane) * 8u);
+                    s_{r}_{p} += d * (dot(q0, yp[0]) + dot(q1, yp[1]));
+                }}
+"#
+                ));
+            }
+            row_body.push_str("            }\n");
+        }
+        let blk_decl = if exact_rows {
+            format!("            device const uchar* blk = rows_p + ulong(b) * 34ul;\n")
+        } else {
+            String::new()
+        };
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_position_in_threadgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 3u;
+{rows_p_decl}    threadgroup float y_sh[{k} * 32 * 8];
+{s_decl}    for (uint b0 = 0u; b0 < {nb}u; b0 += 8u) {{
+        for (uint idx = tid; idx < {k}u * 32u; idx += {nt}u) {{
+            uint p = idx >> 5u;
+            uint ln = idx & 31u;
+            uint blk_i = b0 + (ln >> 2u);
+            if (blk_i < {nb}u) {{
+                uint l_il = (ln & 3u) << 3u;
+                device const float* xb = x + ulong(p) * {cols}ul + blk_i * 32u + l_il;
+                threadgroup float4* yd = (threadgroup float4*)(y_sh + idx * 8u);
+                yd[0] = *(device const float4*)(xb);
+                yd[1] = *(device const float4*)(xb + 4u);
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint b = b0 + ix;
+        if (b < {nb}u) {{
+{blk_decl}{row_body}        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+{s_red}    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
+    /// v0 Q4 lowering (correctness baseline): one simdgroup per
+    /// row, lane = element-within-block. Kept as the fallback
+    /// for row counts the v1 tiling cannot cover (rows % 8 != 0)
+    /// and as the A/B reference for the v1 port.
+    fn msl_q4_v0(&self, rows: usize, cols: usize) -> String {
+        let nb = cols / 32;
+        let row_bytes = nb * 18;
+        let _ = rows;
+        let fn_name = format!("keel_{}_q4", self.name);
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    device const uchar* rp = w + ulong(row) * {row_bytes}ul;
+    float acc = 0.0f;
+    for (uint b = 0; b < {nb}u; b++) {{
+        device const uchar* blk = rp + b * 18;
+        float d = float(*(device const half*)blk);
+        uint bi = (lane < 16u) ? lane : lane - 16u;
+        uint byte = blk[2 + bi];
+        float q = (lane < 16u) ? float(byte & 0x0Fu) - 8.0f : float(byte >> 4u) - 8.0f;
+        acc += d * q * x[b * 32 + lane];
+    }}
+    float tot = simd_sum(acc);
+    if (lane == 0u) {{ y[row] = tot; }}
+}}
+"#
+        )
+    }
+
+    /// Lower to a specialized Metal kernel: shapes, group size, and
+    /// the fusion chain are baked in as literals so the GPU compiler
+    /// can unroll and constant-fold. Buffers follow the existing
+    /// bonsai-forge convention (see metal_codegen.rs).
+    pub fn msl(&self, rows: usize, cols: usize) -> String {
+        let group = self.group();
+        let dual = self.is_dual();
+        let norm = self.eps();
+        let fn_name = format!("keel_{}", self.name);
+        let mut src = String::new();
+        src.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        src.push_str(&format!(
+            "// Generated by Keel v0 — do not hand-edit.\n// Program: {}\n// Specialized: rows={} cols={} group={} dual={} fused_norm={}\n",
+            self.describe(),
+            rows,
+            cols,
+            group,
+            dual,
+            norm.is_some()
+        ));
+        src.push_str(&format!("kernel void {fn_name}(\n"));
+        src.push_str("    device const uchar* packed_a [[buffer(0)]],\n");
+        src.push_str("    device const float* scales_a [[buffer(1)]],\n");
+        if dual {
+            src.push_str("    device const uchar* packed_b [[buffer(2)]],\n");
+            src.push_str("    device const float* scales_b [[buffer(3)]],\n");
+        }
+        src.push_str("    device const float* x [[buffer(4)]],\n");
+        if norm.is_some() {
+            src.push_str("    device const float* norm_w [[buffer(5)]],\n");
+        }
+        src.push_str("    device float* y [[buffer(6)]],\n");
+        src.push_str("    uint row [[thread_position_in_grid]]) {\n");
+        src.push_str(&format!(
+            "    const uint ROWS = {rows}u; const uint COLS = {cols}u; const uint GROUP = {group}u;\n"
+        ));
+        src.push_str("    if (row >= ROWS) return;\n");
+        src.push_str(
+            "    const uint row_bytes = (COLS + 3u) / 4u; const uint gpr = (COLS + GROUP - 1u) / GROUP;\n",
+        );
+        if let Some(eps) = norm {
+            // v0 tradeoff (KEEL.md): rms inverse recomputed per thread;
+            // x is hidden-size and stays resident in L2.
+            src.push_str("    float ss = 0.0f;\n");
+            src.push_str(
+                "    for (uint j = 0; j < COLS; j++) { float v = x[j]; ss += v * v; }\n",
+            );
+            src.push_str(&format!(
+                "    const float inv_rms = rsqrt(ss / float(COLS) + {eps:.8e}f);\n"
+            ));
+        }
+        src.push_str("    float acc_a = 0.0f;\n");
+        if dual {
+            src.push_str("    float acc_b = 0.0f;\n");
+        }
+        src.push_str("    for (uint j = 0; j < COLS; j++) {\n");
+        if norm.is_some() {
+            src.push_str("        const float xj = x[j] * inv_rms * norm_w[j];\n");
+        } else {
+            src.push_str("        const float xj = x[j];\n");
+        }
+        src.push_str(
+            "        const uint code_a = (packed_a[row * row_bytes + j / 4u] >> ((j % 4u) * 2u)) & 3u;\n",
+        );
+        src.push_str(
+            "        const float sa = scales_a[row * gpr + j / GROUP];\n",
+        );
+        src.push_str(
+            "        if (code_a == 2u) acc_a += xj * sa; else if (code_a == 0u) acc_a -= xj * sa;\n",
+        );
+        if dual {
+            src.push_str(
+                "        const uint code_b = (packed_b[row * row_bytes + j / 4u] >> ((j % 4u) * 2u)) & 3u;\n",
+            );
+            src.push_str(
+                "        const float sb = scales_b[row * gpr + j / GROUP];\n",
+            );
+            src.push_str(
+                "        if (code_b == 2u) acc_b += xj * sb; else if (code_b == 0u) acc_b -= xj * sb;\n",
+            );
+        }
+        src.push_str("    }\n");
+        if dual {
+            src.push_str(
+                "    y[row] = (acc_a / (1.0f + exp(-acc_a))) * acc_b; // fused silu_mul\n",
+            );
+        } else {
+            src.push_str("    y[row] = acc_a;\n");
+        }
+        src.push_str("}\n");
+        src
+    }
+
+    /// Lower to the v1 Metal kernel: one simdgroup (32 lanes) per row.
+    ///
+    /// Differences from v0 (`msl`): lanes stride the row cooperatively
+    /// and reduce with `simd_sum`; packed weights load as `uchar4`
+    /// (16 weights per load) when cols % 16 == 0, scalar lane-strided
+    /// loads otherwise. The fused norm, when present, is a simdgroup
+    /// reduction instead of a per-thread recompute, so v1 removes the
+    /// v0 tradeoff as well as the idle lanes. Same buffer layout as
+    /// v0; dispatch is one threadgroup of 32 threads per row.
+    pub fn msl_v1(&self, rows: usize, cols: usize) -> String {
+        let group = self.group();
+        let dual = self.is_dual();
+        let norm = self.eps();
+        // uchar4 chunking is exact only when a 16-weight chunk can
+        // never cross a scale-group boundary: group % 16 == 0.
+        let vec4 = cols % 16 == 0 && group % 16 == 0;
+        let fn_name = format!("keel_{}_v1", self.name);
+        let mut src = String::new();
+        src.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        src.push_str(&format!(
+            "// Generated by Keel v1 — do not hand-edit.\n// Program: {}\n// Specialized: rows={} cols={} group={} dual={} fused_norm={} vec4={}\n",
+            self.describe(),
+            rows,
+            cols,
+            group,
+            dual,
+            norm.is_some(),
+            vec4
+        ));
+        src.push_str(&format!("kernel void {fn_name}(\n"));
+        src.push_str("    device const uchar* packed_a [[buffer(0)]],\n");
+        src.push_str("    device const float* scales_a [[buffer(1)]],\n");
+        if dual {
+            src.push_str("    device const uchar* packed_b [[buffer(2)]],\n");
+            src.push_str("    device const float* scales_b [[buffer(3)]],\n");
+        }
+        src.push_str("    device const float* x [[buffer(4)]],\n");
+        if norm.is_some() {
+            src.push_str("    device const float* norm_w [[buffer(5)]],\n");
+        }
+        src.push_str("    device float* y [[buffer(6)]],\n");
+        src.push_str(
+            "    uint row [[threadgroup_position_in_grid]],\n    uint lane [[thread_index_in_simdgroup]]) {\n",
+        );
+        src.push_str(&format!(
+            "    const uint ROWS = {rows}u; const uint COLS = {cols}u; const uint GROUP = {group}u;\n"
+        ));
+        src.push_str("    if (row >= ROWS) return;\n");
+        src.push_str(
+            "    const uint row_bytes = (COLS + 3u) / 4u; const uint gpr = (COLS + GROUP - 1u) / GROUP;\n",
+        );
+        if let Some(eps) = norm {
+            src.push_str("    float ss = 0.0f;\n");
+            src.push_str(
+                "    for (uint j = lane; j < COLS; j += 32u) { float v = x[j]; ss += v * v; }\n",
+            );
+            src.push_str(&format!(
+                "    const float inv_rms = rsqrt(simd_sum(ss) / float(COLS) + {eps:.8e}f);\n"
+            ));
+        }
+        src.push_str("    float acc_a = 0.0f;\n");
+        if dual {
+            src.push_str("    float acc_b = 0.0f;\n");
+        }
+        if vec4 {
+            // uchar4 path: each lane loads 4 packed bytes (16 weights)
+            // per step, striding 32 lanes over the row's byte range.
+            src.push_str(
+                "    const uint row4 = row * (row_bytes / 4u); const uint n4 = row_bytes / 4u;\n",
+            );
+            src.push_str(
+                "    device const uchar4* pa4 = (device const uchar4*)packed_a;\n",
+            );
+            if dual {
+                src.push_str(
+                    "    device const uchar4* pb4 = (device const uchar4*)packed_b;\n",
+                );
+            }
+            src.push_str("    for (uint b4 = lane; b4 < n4; b4 += 32u) {\n");
+            src.push_str("        const uchar4 ca = pa4[row4 + b4];\n");
+            if dual {
+                src.push_str("        const uchar4 cb = pb4[row4 + b4];\n");
+            }
+            src.push_str("        const uint j0 = b4 * 16u;\n");
+            src.push_str("        const float sa = scales_a[row * gpr + j0 / GROUP];\n");
+            if dual {
+                src.push_str("        const float sb = scales_b[row * gpr + j0 / GROUP];\n");
+            }
+            // GROUP=128 in the flagship: a 16-weight chunk never crosses
+            // a group boundary (16 divides 128), so one scale per chunk
+            // is exact for the programs Keel v1 targets. The scalar
+            // path below stays exact for any group.
+            src.push_str("        #pragma unroll\n");
+            src.push_str("        for (uint k = 0; k < 16u; k++) {\n");
+            src.push_str("            const uint j = j0 + k;\n");
+            if norm.is_some() {
+                src.push_str(
+                    "            const float xj = x[j] * inv_rms * norm_w[j];\n",
+                );
+            } else {
+                src.push_str("            const float xj = x[j];\n");
+            }
+            src.push_str(
+                "            const uint byte_a = (k < 4u) ? ca.x : (k < 8u) ? ca.y : (k < 12u) ? ca.z : ca.w;\n",
+            );
+            src.push_str(
+                "            const uint code_a = (byte_a >> ((k % 4u) * 2u)) & 3u;\n",
+            );
+            src.push_str(
+                "            if (code_a == 2u) acc_a += xj * sa; else if (code_a == 0u) acc_a -= xj * sa;\n",
+            );
+            if dual {
+                src.push_str(
+                    "            const uint byte_b = (k < 4u) ? cb.x : (k < 8u) ? cb.y : (k < 12u) ? cb.z : cb.w;\n",
+                );
+                src.push_str(
+                    "            const uint code_b = (byte_b >> ((k % 4u) * 2u)) & 3u;\n",
+                );
+                src.push_str(
+                    "            if (code_b == 2u) acc_b += xj * sb; else if (code_b == 0u) acc_b -= xj * sb;\n",
+                );
+            }
+            src.push_str("        }\n    }\n");
+        } else {
+            src.push_str("    for (uint j = lane; j < COLS; j += 32u) {\n");
+            if norm.is_some() {
+                src.push_str(
+                    "        const float xj = x[j] * inv_rms * norm_w[j];\n",
+                );
+            } else {
+                src.push_str("        const float xj = x[j];\n");
+            }
+            src.push_str(
+                "        const uint code_a = (packed_a[row * row_bytes + j / 4u] >> ((j % 4u) * 2u)) & 3u;\n",
+            );
+            src.push_str(
+                "        const float sa = scales_a[row * gpr + j / GROUP];\n",
+            );
+            src.push_str(
+                "        if (code_a == 2u) acc_a += xj * sa; else if (code_a == 0u) acc_a -= xj * sa;\n",
+            );
+            if dual {
+                src.push_str(
+                    "        const uint code_b = (packed_b[row * row_bytes + j / 4u] >> ((j % 4u) * 2u)) & 3u;\n",
+                );
+                src.push_str(
+                    "        const float sb = scales_b[row * gpr + j / GROUP];\n",
+                );
+                src.push_str(
+                    "        if (code_b == 2u) acc_b += xj * sb; else if (code_b == 0u) acc_b -= xj * sb;\n",
+                );
+            }
+            src.push_str("    }\n");
+        }
+        src.push_str("    const float tot_a = simd_sum(acc_a);\n");
+        if dual {
+            src.push_str("    const float tot_b = simd_sum(acc_b);\n");
+            src.push_str(
+                "    if (lane == 0u) y[row] = (tot_a / (1.0f + exp(-tot_a))) * tot_b; // fused silu_mul\n",
+            );
+        } else {
+            src.push_str("    if (lane == 0u) y[row] = tot_a;\n");
+        }
+        src.push_str("}\n");
+        src
+    }
+
+    /// Lower to the v2 Metal kernel: threadgroup tiling.
+    ///
+    /// The v1 bench diagnosis (KEEL.md): at rows=1024, cols=5120 the
+    /// weights are 2.6 MB but every row re-read the full 20 KB input
+    /// from device memory, ~20 MB of re-reads per dispatch, and that
+    /// is what the ~1 ms was paying for. v2 fixes the traffic, not
+    /// the lanes: one threadgroup (8 simdgroups, 256 threads) loads
+    /// the (optionally normalized) input into threadgroup memory
+    /// ONCE, then each simdgroup computes one row against the shared
+    /// copy. Input device traffic per dispatch drops from
+    /// rows x cols x 4 B to cols x 4 B.
+    ///
+    /// Limits, stated in the generated source: cols x 4 B must fit
+    /// the 32 KB threadgroup memory budget alongside the reduction
+    /// scratch, so cols <= 7936 in this form (Bonsai hidden 5120
+    /// fits with room). Dispatch: threadgroups = ceil(rows / 8),
+    /// 256 threads per threadgroup.
+    pub fn msl_v2(&self, rows: usize, cols: usize) -> String {
+        let group = self.group();
+        let dual = self.is_dual();
+        let norm = self.eps();
+        let vec4 = cols % 16 == 0 && group % 16 == 0;
+        let fn_name = format!("keel_{}_v2", self.name);
+        let mut src = String::new();
+        src.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        src.push_str(&format!(
+            "// Generated by Keel v2 — do not hand-edit.\n// Program: {}\n// Specialized: rows={} cols={} group={} dual={} fused_norm={} vec4={} rows_per_tg=8\n// Requires cols*4 + 64 <= 32768 threadgroup bytes (cols <= 7936).\n",
+            self.describe(),
+            rows,
+            cols,
+            group,
+            dual,
+            norm.is_some(),
+            vec4
+        ));
+        src.push_str(&format!("kernel void {fn_name}(\n"));
+        src.push_str("    device const uchar* packed_a [[buffer(0)]],\n");
+        src.push_str("    device const float* scales_a [[buffer(1)]],\n");
+        if dual {
+            src.push_str("    device const uchar* packed_b [[buffer(2)]],\n");
+            src.push_str("    device const float* scales_b [[buffer(3)]],\n");
+        }
+        src.push_str("    device const float* x [[buffer(4)]],\n");
+        if norm.is_some() {
+            src.push_str("    device const float* norm_w [[buffer(5)]],\n");
+        }
+        src.push_str("    device float* y [[buffer(6)]],\n");
+        src.push_str(
+            "    uint tg [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]]) {\n",
+        );
+        src.push_str(&format!(
+            "    const uint ROWS = {rows}u; const uint COLS = {cols}u; const uint GROUP = {group}u;\n"
+        ));
+        src.push_str(&format!(
+            "    threadgroup float xs[{cols}];\n    threadgroup float red[8];\n    threadgroup float inv_sh;\n"
+        ));
+        src.push_str(
+            "    const uint row_bytes = (COLS + 3u) / 4u; const uint gpr = (COLS + GROUP - 1u) / GROUP;\n",
+        );
+        if let Some(eps) = norm {
+            src.push_str("    float ss = 0.0f;\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 256u) { float v = x[j]; ss += v * v; }\n",
+            );
+            src.push_str("    const float sg_sum = simd_sum(ss);\n");
+            src.push_str("    if (lane == 0u) red[sg] = sg_sum;\n");
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(&format!(
+                "    if (tid == 0u) {{ float t = 0.0f; for (uint i = 0; i < 8u; i++) t += red[i]; inv_sh = rsqrt(t / float(COLS) + {eps:.8e}f); }}\n"
+            ));
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 256u) xs[j] = x[j] * inv_sh * norm_w[j];\n",
+            );
+        } else {
+            src.push_str("    for (uint j = tid; j < COLS; j += 256u) xs[j] = x[j];\n");
+        }
+        src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        src.push_str("    const uint row = tg * 8u + sg;\n");
+        src.push_str("    if (row >= ROWS) return;\n");
+        src.push_str("    float acc_a = 0.0f;\n");
+        if dual {
+            src.push_str("    float acc_b = 0.0f;\n");
+        }
+        if vec4 {
+            src.push_str(
+                "    const uint row4 = row * (row_bytes / 4u); const uint n4 = row_bytes / 4u;\n",
+            );
+            src.push_str(
+                "    device const uchar4* pa4 = (device const uchar4*)packed_a;\n",
+            );
+            if dual {
+                src.push_str(
+                    "    device const uchar4* pb4 = (device const uchar4*)packed_b;\n",
+                );
+            }
+            src.push_str("    for (uint b4 = lane; b4 < n4; b4 += 32u) {\n");
+            src.push_str("        const uchar4 ca = pa4[row4 + b4];\n");
+            if dual {
+                src.push_str("        const uchar4 cb = pb4[row4 + b4];\n");
+            }
+            src.push_str("        const uint j0 = b4 * 16u;\n");
+            src.push_str("        const float sa = scales_a[row * gpr + j0 / GROUP];\n");
+            if dual {
+                src.push_str("        const float sb = scales_b[row * gpr + j0 / GROUP];\n");
+            }
+            src.push_str("        #pragma unroll\n");
+            src.push_str("        for (uint k = 0; k < 16u; k++) {\n");
+            src.push_str("            const float xj = xs[j0 + k];\n");
+            src.push_str(
+                "            const uint byte_a = (k < 4u) ? ca.x : (k < 8u) ? ca.y : (k < 12u) ? ca.z : ca.w;\n",
+            );
+            src.push_str(
+                "            const uint code_a = (byte_a >> ((k % 4u) * 2u)) & 3u;\n",
+            );
+            src.push_str(
+                "            if (code_a == 2u) acc_a += xj * sa; else if (code_a == 0u) acc_a -= xj * sa;\n",
+            );
+            if dual {
+                src.push_str(
+                    "            const uint byte_b = (k < 4u) ? cb.x : (k < 8u) ? cb.y : (k < 12u) ? cb.z : cb.w;\n",
+                );
+                src.push_str(
+                    "            const uint code_b = (byte_b >> ((k % 4u) * 2u)) & 3u;\n",
+                );
+                src.push_str(
+                    "            if (code_b == 2u) acc_b += xj * sb; else if (code_b == 0u) acc_b -= xj * sb;\n",
+                );
+            }
+            src.push_str("        }\n    }\n");
+        } else {
+            src.push_str("    for (uint j = lane; j < COLS; j += 32u) {\n");
+            src.push_str("        const float xj = xs[j];\n");
+            src.push_str(
+                "        const uint code_a = (packed_a[row * row_bytes + j / 4u] >> ((j % 4u) * 2u)) & 3u;\n",
+            );
+            src.push_str(
+                "        const float sa = scales_a[row * gpr + j / GROUP];\n",
+            );
+            src.push_str(
+                "        if (code_a == 2u) acc_a += xj * sa; else if (code_a == 0u) acc_a -= xj * sa;\n",
+            );
+            if dual {
+                src.push_str(
+                    "        const uint code_b = (packed_b[row * row_bytes + j / 4u] >> ((j % 4u) * 2u)) & 3u;\n",
+                );
+                src.push_str(
+                    "        const float sb = scales_b[row * gpr + j / GROUP];\n",
+                );
+                src.push_str(
+                    "        if (code_b == 2u) acc_b += xj * sb; else if (code_b == 0u) acc_b -= xj * sb;\n",
+                );
+            }
+            src.push_str("    }\n");
+        }
+        src.push_str("    const float tot_a = simd_sum(acc_a);\n");
+        if dual {
+            src.push_str("    const float tot_b = simd_sum(acc_b);\n");
+            src.push_str(
+                "    if (lane == 0u) y[row] = (tot_a / (1.0f + exp(-tot_a))) * tot_b; // fused silu_mul\n",
+            );
+        } else {
+            src.push_str("    if (lane == 0u) y[row] = tot_a;\n");
+        }
+        src.push_str("}\n");
+        src
+    }
+
+    /// Lower to the v3 Metal kernel: v2 tiling, branchless inner loop.
+    ///
+    /// Changes from v2, each aimed at the bound the v2 bench exposed
+    /// (per-weight unpack + branch work, now that input traffic is
+    /// fixed):
+    /// - Branchless sign: a ternary code IS its sign plus one
+    ///   (0 -> -1, 1 -> 0, 2 -> +1), so `float(int(code)) - 1.0`
+    ///   replaces both branches with arithmetic. Code 3 never
+    ///   occurs in Keel packing.
+    /// - The shared input is read as float4: a 16-weight chunk is
+    ///   4 float4 loads, not 16 scalar threadgroup reads.
+    /// - Two uchar4 chunks in flight per lane step (b4 and b4+32)
+    ///   for instruction-level parallelism.
+    /// - 16 rows per threadgroup (512 threads), halving the shared
+    ///   input staging cost per row vs v2's 8.
+    /// Falls back to the v2 form (scalar, branched) when the vec4
+    /// conditions do not hold, so v3 is never less exact than v2.
+    pub fn msl_v3(&self, rows: usize, cols: usize) -> String {
+        self.msl_v3_rpt(rows, cols, 16)
+    }
+
+    /// v3 with a chosen rows-per-threadgroup (occupancy sweep:
+    /// threadgroup memory is dominated by the shared input, so rpt
+    /// trades staging cost per row against resident threadgroups).
+    pub fn msl_v3_rpt(&self, rows: usize, cols: usize, rpt: usize) -> String {
+        let group = self.group();
+        let vec4_ok = cols % 16 == 0 && group % 16 == 0;
+        if !vec4_ok {
+            return self.msl_v2(rows, cols);
+        }
+        let dual = self.is_dual();
+        let norm = self.eps();
+        let rpt32 = rpt * 32;
+        let _ = rpt32;
+        let fn_name = format!("keel_{}_v3", self.name);
+        // MSL for one 16-weight chunk starting at byte-chunk index
+        // `b4e` (an expression, so the unrolled pair can reuse it).
+        let chunk = |b4e: &str| -> String {
+            let mut c = String::new();
+            // NOTE (v3 first-run bug, KEEL.md): the inner index must
+            // NOT be named b4 — `const uint b4 = b4;` initializes the
+            // new variable from itself in MSL/C++, producing garbage
+            // indices and inf outputs. It is cb4 here on purpose.
+            c.push_str(&format!("        {{ const uint cb4 = {b4e};\n"));
+            c.push_str("        const uchar4 ca = pa4[row4 + cb4];\n");
+            if dual {
+                c.push_str("        const uchar4 cb = pb4[row4 + cb4];\n");
+            }
+            c.push_str("        const uint j0 = cb4 * 16u;\n");
+            c.push_str("        const float sa = scales_a[row * gpr + j0 / GROUP];\n");
+            if dual {
+                c.push_str("        const float sb = scales_b[row * gpr + j0 / GROUP];\n");
+            }
+            c.push_str("        #pragma unroll\n");
+            c.push_str("        for (uint q = 0; q < 4u; q++) {\n");
+            c.push_str("            const float4 xv = xs4[j0 / 4u + q];\n");
+            c.push_str(
+                "            const uint ba = (q == 0u) ? ca.x : (q == 1u) ? ca.y : (q == 2u) ? ca.z : ca.w;\n",
+            );
+            if dual {
+                c.push_str(
+                    "            const uint bb = (q == 0u) ? cb.x : (q == 1u) ? cb.y : (q == 2u) ? cb.z : cb.w;\n",
+                );
+            }
+            c.push_str("            #pragma unroll\n");
+            c.push_str("            for (uint r = 0; r < 4u; r++) {\n");
+            c.push_str(
+                "                const float xj = (r == 0u) ? xv.x : (r == 1u) ? xv.y : (r == 2u) ? xv.z : xv.w;\n",
+            );
+            c.push_str(
+                "                const float sgn_a = float(int((ba >> (r * 2u)) & 3u)) - 1.0f;\n",
+            );
+            c.push_str("                acc_a += sgn_a * xj * sa;\n");
+            if dual {
+                c.push_str(
+                    "                    const float sgn_b = float(int((bb >> (r * 2u)) & 3u)) - 1.0f;\n",
+                );
+                c.push_str("                    acc_b += sgn_b * xj * sb;\n");
+            }
+            c.push_str("            }\n        }\n        }\n");
+            c
+        };
+        let mut src = String::new();
+        src.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        src.push_str(&format!(
+            "// Generated by Keel v3 — do not hand-edit.\n// Program: {}\n// Specialized: rows={} cols={} group={} dual={} fused_norm={} rows_per_tg={rpt} branchless=true float4_x=true\n// Requires cols*4 + 128 <= 32768 threadgroup bytes (cols <= 7936).\n",
+            self.describe(),
+            rows,
+            cols,
+            group,
+            dual,
+            norm.is_some()
+        ));
+        src.push_str(&format!("kernel void {fn_name}(\n"));
+        src.push_str("    device const uchar* packed_a [[buffer(0)]],\n");
+        src.push_str("    device const float* scales_a [[buffer(1)]],\n");
+        if dual {
+            src.push_str("    device const uchar* packed_b [[buffer(2)]],\n");
+            src.push_str("    device const float* scales_b [[buffer(3)]],\n");
+        }
+        src.push_str("    device const float* x [[buffer(4)]],\n");
+        if norm.is_some() {
+            src.push_str("    device const float* norm_w [[buffer(5)]],\n");
+        }
+        src.push_str("    device float* y [[buffer(6)]],\n");
+        src.push_str(
+            "    uint tg [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]]) {\n",
+        );
+        src.push_str(&format!(
+            "    const uint ROWS = {rows}u; const uint COLS = {cols}u; const uint GROUP = {group}u;\n"
+        ));
+        src.push_str(&format!(
+            "    threadgroup float xs[{cols}];\n    threadgroup float red[{rpt}];\n    threadgroup float inv_sh;\n"
+        ));
+        src.push_str(
+            "    const uint row_bytes = (COLS + 3u) / 4u; const uint gpr = (COLS + GROUP - 1u) / GROUP;\n",
+        );
+        if let Some(eps) = norm {
+            src.push_str("    float ss = 0.0f;\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += {rpt32}u) { float v = x[j]; ss += v * v; }\n",
+            );
+            // simd_sum must be called by every lane in the simdgroup,
+            // unconditionally — v3's first run inlined it under the
+            // lane==0 store guard and got a garbage norm (max diff
+            // 618 vs the reference). Compute first, guard the store.
+            src.push_str("    const float sg_sum = simd_sum(ss);\n");
+            src.push_str("    if (lane == 0u) red[sg] = sg_sum;\n");
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(&format!(
+                "    if (tid == 0u) {{ float t = 0.0f; for (uint i = 0; i < {rpt}u; i++) t += red[i]; inv_sh = rsqrt(t / float(COLS) + {eps:.8e}f); }}\n"
+            ));
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += {rpt32}u) xs[j] = x[j] * inv_sh * norm_w[j];\n",
+            );
+        } else {
+            src.push_str("    for (uint j = tid; j < COLS; j += {rpt32}u) xs[j] = x[j];\n");
+        }
+        src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        src.push_str("    const uint row = tg * {rpt}u + sg;\n");
+        src.push_str("    if (row >= ROWS) return;\n");
+        src.push_str("    float acc_a = 0.0f;\n");
+        if dual {
+            src.push_str("    float acc_b = 0.0f;\n");
+        }
+        src.push_str(
+            "    const uint row4 = row * (row_bytes / 4u); const uint n4 = row_bytes / 4u;\n",
+        );
+        src.push_str("    device const uchar4* pa4 = (device const uchar4*)packed_a;\n");
+        if dual {
+            src.push_str("    device const uchar4* pb4 = (device const uchar4*)packed_b;\n");
+        }
+        src.push_str(
+            "    threadgroup const float4* xs4 = (threadgroup const float4*)xs;\n",
+        );
+        src.push_str("    for (uint b4 = lane; b4 < n4; b4 += 64u) {\n");
+        src.push_str(&chunk("b4"));
+        src.push_str("        if (b4 + 32u < n4) {\n");
+        src.push_str(&chunk("b4 + 32u"));
+        src.push_str("        }\n    }\n");
+        src.push_str("    const float tot_a = simd_sum(acc_a);\n");
+        if dual {
+            src.push_str("    const float tot_b = simd_sum(acc_b);\n");
+            src.push_str(
+                "    if (lane == 0u) y[row] = (tot_a / (1.0f + exp(-tot_a))) * tot_b; // fused silu_mul\n",
+            );
+        } else {
+            src.push_str("    if (lane == 0u) y[row] = tot_a;\n");
+        }
+        src.push_str("}\n");
+        // Plain push_str fragments above carry literal {rpt} /
+        // {rpt32} placeholders; format! fragments captured the
+        // locals directly. Resolve any literals left.
+        src.replace("{rpt32}", &rpt32.to_string())
+            .replace("{rpt}", &rpt.to_string())
+    }
+
+
+    /// Lower to the v10 Metal kernel: the barrier-free dual
+    /// matvec. Geometry follows the engine incumbent
+    /// matvec_mlx_q2, the in-graph winner of In-LLM test 1 (see
+    /// KEEL.md): 64-thread threadgroups, 8 rows each, every lane
+    /// holding a 64-float slice of the input in registers, no
+    /// threadgroup memory, no barriers. Keel's addition is the
+    /// fusion: the register-held slice and its group sum are
+    /// loaded once and shared by gate AND up, and silu_mul is
+    /// the epilogue - one dispatch where the unfused sequence
+    /// needs three. Full MLX form (sc*a + bi*sumy per group);
+    /// no norm stage (the graph keeps its RmsNorm op). Weight
+    /// offsets and dims arrive in a params struct, the engine
+    /// idiom, so one compiled pipeline serves every layer.
+    /// Requires the dual program at group 128 without a norm
+    /// stage (see dual_silu_program()).
+    pub fn msl_v10(&self) -> String {
+        assert!(self.is_dual(), "v10 needs the dual matvec program");
+        assert!(self.eps().is_none(), "v10 fuses no norm stage");
+        assert_eq!(self.group(), 128, "v10 is specialized to group 128");
+        let fn_name = format!("keel_{}_v10", self.name);
+        let mut src = String::new();
+        src.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        src.push_str(&format!(
+            "// Generated by Keel v10 - do not hand-edit.\n// Program: {}\n",
+            self.describe()
+        ));
+        src.push_str("struct KeelP10 { ulong gw; ulong gs; ulong gb; ulong uw; ulong us; ulong ub; uint groups; uint out_rows; };\n");
+        src.push_str("inline float keel_f16(device const uchar* p, ulong i) { ushort bits = *(device const ushort*)(p + 2 * i); return float(as_type<half>(bits)); }\n");
+        src.push_str(&format!("kernel void {fn_name}(\n"));
+        src.push_str("    device const uchar* w [[buffer(0)]],\n");
+        src.push_str("    device const float* x [[buffer(1)]],\n");
+        src.push_str("    device float* y [[buffer(2)]],\n");
+        src.push_str("    constant KeelP10& prm [[buffer(3)]],\n");
+        src.push_str(
+            "    uint tg [[threadgroup_position_in_grid]],\n    uint sg [[simdgroup_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]]) {\n",
+        );
+        src.push_str("    const uint first_row = (tg * 2u + sg) * 4u;\n");
+        src.push_str("    const uint ix = lane / 2u;\n");
+        src.push_str("    const uint il = (lane % 2u) * 64u;\n");
+        src.push_str("    const ulong row_words = ulong(prm.groups) * 8ul;\n");
+        src.push_str("    float qg0 = 0.0f, qg1 = 0.0f, qg2 = 0.0f, qg3 = 0.0f;\n");
+        src.push_str("    float qu0 = 0.0f, qu1 = 0.0f, qu2 = 0.0f, qu3 = 0.0f;\n");
+        src.push_str("    for (uint ib = ix; ib < prm.groups; ib += 16u) {\n");
+        src.push_str("        const uint base = ib * 128u + il;\n");
+        src.push_str("        float yl[64];\n        float sumy = 0.0f;\n");
+        src.push_str("        for (uint e = 0; e < 64u; e++) { yl[e] = x[base + e]; sumy += yl[e]; }\n");
+        src.push_str("        device const uint* wpg = (device const uint*)(w + prm.gw) + ulong(ib) * 8ul + il / 16u;\n");
+        src.push_str("        device const uint* wpu = (device const uint*)(w + prm.uw) + ulong(ib) * 8ul + il / 16u;\n");
+        for r in 0..4 {
+            src.push_str(&format!("        if (first_row + {r}u < prm.out_rows) {{\n"));
+            src.push_str(&format!("            device const uint* wrg = wpg + ulong(first_row + {r}u) * row_words;\n"));
+            src.push_str(&format!("            device const uint* wru = wpu + ulong(first_row + {r}u) * row_words;\n"));
+            src.push_str("            float ag = 0.0f; float au = 0.0f;\n");
+            for wd in 0..4 {
+                for (acc, wr) in [("ag", "wrg"), ("au", "wru")] {
+                    let mut terms = String::new();
+                    for e in 0..16 {
+                        if e > 0 {
+                            terms.push_str(" + ");
+                        }
+                        terms.push_str(&format!(
+                            "float((word >> {}u) & 3u) * yl[{}]",
+                            e * 2,
+                            wd * 16 + e
+                        ));
+                    }
+                    src.push_str(&format!(
+                        "            {{ uint word = {wr}[{wd}]; {acc} += {terms}; }}\n"
+                    ));
+                }
+            }
+            src.push_str(&format!("            qg{r} += keel_f16(w + prm.gs, ulong(first_row + {r}u) * prm.groups + ib) * ag + keel_f16(w + prm.gb, ulong(first_row + {r}u) * prm.groups + ib) * sumy;\n"));
+            src.push_str(&format!("            qu{r} += keel_f16(w + prm.us, ulong(first_row + {r}u) * prm.groups + ib) * au + keel_f16(w + prm.ub, ulong(first_row + {r}u) * prm.groups + ib) * sumy;\n"));
+            src.push_str("        }\n");
+        }
+        src.push_str("    }\n");
+        for r in 0..4 {
+            src.push_str(&format!("    {{ float tg_ = simd_sum(qg{r}); float tu_ = simd_sum(qu{r}); if (lane == 0u && first_row + {r}u < prm.out_rows) {{ y[first_row + {r}u] = (tg_ / (1.0f + exp(-tg_))) * tu_; }} }}\n"));
+        }
+        src.push_str("}\n");
+        src
+    }
+
+    /// Engine variant of the v3 kernel (see msl_v3_rpt): the same
+    /// schedule, retargeted at the core runtime arena layout -
+    /// MLX f16 scale tensors instead of f32 scale buffers, so scale
+    /// reads convert half -> float, and the entry point is renamed
+    /// keel_<name>_v3e. Packing, group size, the ternary sign map,
+    /// the fused norm and the fused silu_mul are byte-identical to
+    /// the standalone harness kernel, which is what makes the
+    /// harness rankings carry over. Only valid on the v3 path
+    /// (cols % 16 == 0, group % 16 == 0); the engine calls it with
+    /// the Bonsai dims only.
+    pub fn msl_v3_engine(&self, rows: usize, cols: usize, rpt: usize) -> String {
+        let mut s = self.msl_v3_rpt(rows, cols, rpt);
+        s = s.replace(
+            "device const float* scales_a",
+            "device const half* scales_a",
+        );
+        s = s.replace(
+            "device const float* scales_b",
+            "device const half* scales_b",
+        );
+        s = s.replace(
+            "const float sa = scales_a[",
+            "const float sa = float(scales_a[",
+        );
+        s = s.replace(
+            "const float sb = scales_b[",
+            "const float sb = float(scales_b[",
+        );
+        s = s.replace("j0 / GROUP];", "j0 / GROUP]);");
+        s = s.replace("_v3(", "_v3e(");
+        s
+    }
+
+    /// Lower to the v4 Metal kernel: v3 at 32 simdgroups per
+    /// threadgroup, with each simdgroup computing TWO rows.
+    ///
+    /// Why: the v3 occupancy sweep (rpt 8 / 16 / 32 -> 31.6 / 43.6 /
+    /// 48.4 GB/s) showed rows-per-shared-input is the lever, and
+    /// 1024 threads is Apple's threadgroup cap, so the only way to
+    /// get more rows per staging is more rows per simdgroup. Bonus:
+    /// each shared-input element is loaded once and used for both
+    /// rows (weights differ, input does not), doubling the work per
+    /// threadgroup-memory read. Falls back to v3 when the vec4
+    /// conditions do not hold.
+    pub fn msl_v4(&self, rows: usize, cols: usize) -> String {
+        let group = self.group();
+        if cols % 16 != 0 || group % 16 != 0 {
+            return self.msl_v3(rows, cols);
+        }
+        let dual = self.is_dual();
+        let norm = self.eps();
+        let fn_name = format!("keel_{}_v4", self.name);
+        // One 16-weight chunk for one row `re` (row expression),
+        // accumulator suffix `sfx`. The shared-input float4 is loaded
+        // by the caller into xv0..xv3 names per row pair — here each
+        // row reloads it; threadgroup loads are cheap and the
+        // compiler CSEs the pair (verified pattern from v3).
+        let chunk = |re: &str, sfx: &str| -> String {
+            let mut c = String::new();
+            c.push_str(&format!(
+                "        {{ const uint r4 = ({re}) * (row_bytes / 4u);\n"
+            ));
+            c.push_str(&format!(
+                "        const uchar4 ca{sfx} = pa4[r4 + cb4];\n"
+            ));
+            if dual {
+                c.push_str(&format!(
+                    "        const uchar4 cb{sfx} = pb4[r4 + cb4];\n"
+                ));
+            }
+            c.push_str(&format!(
+                "        const float sa{sfx} = scales_a[({re}) * gpr + j0 / GROUP];\n"
+            ));
+            if dual {
+                c.push_str(&format!(
+                    "        const float sb{sfx} = scales_b[({re}) * gpr + j0 / GROUP];\n"
+                ));
+            }
+            c.push_str("        #pragma unroll\n");
+            c.push_str("        for (uint q = 0; q < 4u; q++) {\n");
+            c.push_str("            const float4 xv = xs4[j0 / 4u + q];\n");
+            c.push_str(&format!(
+                "            const uint ba{sfx} = (q == 0u) ? ca{sfx}.x : (q == 1u) ? ca{sfx}.y : (q == 2u) ? ca{sfx}.z : ca{sfx}.w;\n"
+            ));
+            if dual {
+                c.push_str(&format!(
+                    "            const uint bb{sfx} = (q == 0u) ? cb{sfx}.x : (q == 1u) ? cb{sfx}.y : (q == 2u) ? cb{sfx}.z : cb{sfx}.w;\n"
+                ));
+            }
+            c.push_str("            #pragma unroll\n");
+            c.push_str("            for (uint r = 0; r < 4u; r++) {\n");
+            c.push_str(
+                "                const float xj = (r == 0u) ? xv.x : (r == 1u) ? xv.y : (r == 2u) ? xv.z : xv.w;\n",
+            );
+            c.push_str(&format!(
+                "                const float sgn_a = float(int((ba{sfx} >> (r * 2u)) & 3u)) - 1.0f;\n"
+            ));
+            c.push_str(&format!("                acc_a{sfx} += sgn_a * xj * sa{sfx};\n"));
+            if dual {
+                c.push_str(&format!(
+                    "                const float sgn_b = float(int((bb{sfx} >> (r * 2u)) & 3u)) - 1.0f;\n"
+                ));
+                c.push_str(&format!(
+                    "                acc_b{sfx} += sgn_b * xj * sb{sfx};\n"
+                ));
+            }
+            c.push_str("            }\n        }\n        }\n");
+            c
+        };
+        let mut src = String::new();
+        src.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        src.push_str(&format!(
+            "// Generated by Keel v4 — do not hand-edit.\n// Program: {}\n// Specialized: rows={} cols={} group={} dual={} fused_norm={} rows_per_tg=64 rows_per_sg=2 branchless=true\n// Requires cols*4 + 128 <= 32768 threadgroup bytes (cols <= 7936).\n",
+            self.describe(),
+            rows,
+            cols,
+            group,
+            dual,
+            norm.is_some()
+        ));
+        src.push_str(&format!("kernel void {fn_name}(\n"));
+        src.push_str("    device const uchar* packed_a [[buffer(0)]],\n");
+        src.push_str("    device const float* scales_a [[buffer(1)]],\n");
+        if dual {
+            src.push_str("    device const uchar* packed_b [[buffer(2)]],\n");
+            src.push_str("    device const float* scales_b [[buffer(3)]],\n");
+        }
+        src.push_str("    device const float* x [[buffer(4)]],\n");
+        if norm.is_some() {
+            src.push_str("    device const float* norm_w [[buffer(5)]],\n");
+        }
+        src.push_str("    device float* y [[buffer(6)]],\n");
+        src.push_str(
+            "    uint tg [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]]) {\n",
+        );
+        src.push_str(&format!(
+            "    const uint ROWS = {rows}u; const uint COLS = {cols}u; const uint GROUP = {group}u;\n"
+        ));
+        src.push_str(&format!(
+            "    threadgroup float xs[{cols}];\n    threadgroup float red[32];\n    threadgroup float inv_sh;\n"
+        ));
+        src.push_str(
+            "    const uint row_bytes = (COLS + 3u) / 4u; const uint gpr = (COLS + GROUP - 1u) / GROUP;\n",
+        );
+        if let Some(eps) = norm {
+            src.push_str("    float ss = 0.0f;\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) { float v = x[j]; ss += v * v; }\n",
+            );
+            src.push_str("    const float sg_sum = simd_sum(ss);\n");
+            src.push_str("    if (lane == 0u) red[sg] = sg_sum;\n");
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(&format!(
+                "    if (tid == 0u) {{ float t = 0.0f; for (uint i = 0; i < 32u; i++) t += red[i]; inv_sh = rsqrt(t / float(COLS) + {eps:.8e}f); }}\n"
+            ));
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) xs[j] = x[j] * inv_sh * norm_w[j];\n",
+            );
+        } else {
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) xs[j] = x[j];\n",
+            );
+        }
+        src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        src.push_str("    const uint row0 = tg * 64u + sg * 2u;\n");
+        src.push_str("    const uint row1 = row0 + 1u;\n");
+        src.push_str("    float acc_a0 = 0.0f; float acc_a1 = 0.0f;\n");
+        if dual {
+            src.push_str("    float acc_b0 = 0.0f; float acc_b1 = 0.0f;\n");
+        }
+        src.push_str("    device const uchar4* pa4 = (device const uchar4*)packed_a;\n");
+        if dual {
+            src.push_str("    device const uchar4* pb4 = (device const uchar4*)packed_b;\n");
+        }
+        src.push_str(
+            "    threadgroup const float4* xs4 = (threadgroup const float4*)xs;\n",
+        );
+        src.push_str("    const uint n4 = row_bytes / 4u;\n");
+        src.push_str("    for (uint b4 = lane; b4 < n4; b4 += 32u) {\n");
+        src.push_str("        const uint cb4 = b4;\n");
+        src.push_str("        const uint j0 = cb4 * 16u;\n");
+        src.push_str(&chunk("row0", "0"));
+        src.push_str(&chunk("row1", "1"));
+        src.push_str("    }\n");
+        src.push_str("    const float ta0 = simd_sum(acc_a0);\n");
+        src.push_str("    const float ta1 = simd_sum(acc_a1);\n");
+        if dual {
+            src.push_str("    const float tb0 = simd_sum(acc_b0);\n");
+            src.push_str("    const float tb1 = simd_sum(acc_b1);\n");
+            src.push_str(
+                "    if (lane == 0u) { if (row0 < ROWS) y[row0] = (ta0 / (1.0f + exp(-ta0))) * tb0; if (row1 < ROWS) y[row1] = (ta1 / (1.0f + exp(-ta1))) * tb1; } // fused silu_mul\n",
+            );
+        } else {
+            src.push_str(
+                "    if (lane == 0u) { if (row0 < ROWS) y[row0] = ta0; if (row1 < ROWS) y[row1] = ta1; }\n",
+            );
+        }
+        src.push_str("}\n");
+        src
+    }
+
+    /// Lower to the v5 Metal kernel: vectorized unpack + dot().
+    ///
+    /// The loop-1 plateau diagnosis: the bound is the per-element
+    /// unpack rate, and v3/v4 unpack scalar-ly — shift, mask, and a
+    /// ternary component-select per weight, which the compiler
+    /// cannot widen. v5 reformulates the same math in vector ops
+    /// the hardware actually has: per packed byte, one uint4 shift /
+    /// mask extracts all 4 codes at once, one float4 conversion
+    /// makes the sign vector, and one `dot()` folds 4 weights into
+    /// the accumulator. Per 16-weight chunk: 4 vector unpacks and
+    /// 4 dots per matrix, instead of 16 scalar select chains.
+    /// Shape is v3's rpt32 (1024 threads, one row per simdgroup).
+    /// Falls back to v3 when the vec4 conditions do not hold.
+    pub fn msl_v5(&self, rows: usize, cols: usize) -> String {
+        let group = self.group();
+        if cols % 16 != 0 || group % 16 != 0 {
+            return self.msl_v3(rows, cols);
+        }
+        let dual = self.is_dual();
+        let norm = self.eps();
+        let fn_name = format!("keel_{}_v5", self.name);
+        // MSL for one matrix's contribution over one byte of a chunk.
+        // `m` is a or b (buffer suffix), `q` the byte index expr.
+        let byte_dot = |m: &str, q: &str| -> String {
+            let mut c = String::new();
+            c.push_str(&format!(
+                "            {{ const uint4 cd = (uint4(c{m}.{}) >> uint4(0u, 2u, 4u, 6u)) & 3u;\n",
+                match q { "0" => "x", "1" => "y", "2" => "z", _ => "w" }
+            ));
+            c.push_str(&format!(
+                "            acc_{m} += dot(xs4[j0 / 4u + {q}u], (float4(cd) - 1.0f) * s{m}); }}\n"
+            ));
+            c
+        };
+        let mut src = String::new();
+        src.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        src.push_str(&format!(
+            "// Generated by Keel v5 — do not hand-edit.\n// Program: {}\n// Specialized: rows={} cols={} group={} dual={} fused_norm={} rows_per_tg=32 vec_unpack_dot=true\n// Requires cols*4 + 128 <= 32768 threadgroup bytes (cols <= 7936).\n",
+            self.describe(),
+            rows,
+            cols,
+            group,
+            dual,
+            norm.is_some()
+        ));
+        src.push_str(&format!("kernel void {fn_name}(\n"));
+        src.push_str("    device const uchar* packed_a [[buffer(0)]],\n");
+        src.push_str("    device const float* scales_a [[buffer(1)]],\n");
+        if dual {
+            src.push_str("    device const uchar* packed_b [[buffer(2)]],\n");
+            src.push_str("    device const float* scales_b [[buffer(3)]],\n");
+        }
+        src.push_str("    device const float* x [[buffer(4)]],\n");
+        if norm.is_some() {
+            src.push_str("    device const float* norm_w [[buffer(5)]],\n");
+        }
+        src.push_str("    device float* y [[buffer(6)]],\n");
+        src.push_str(
+            "    uint tg [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]]) {\n",
+        );
+        src.push_str(&format!(
+            "    const uint ROWS = {rows}u; const uint COLS = {cols}u; const uint GROUP = {group}u;\n"
+        ));
+        src.push_str(&format!(
+            "    threadgroup float xs[{cols}];\n    threadgroup float red[32];\n    threadgroup float inv_sh;\n"
+        ));
+        src.push_str(
+            "    const uint row_bytes = (COLS + 3u) / 4u; const uint gpr = (COLS + GROUP - 1u) / GROUP;\n",
+        );
+        if let Some(eps) = norm {
+            src.push_str("    float ss = 0.0f;\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) { float v = x[j]; ss += v * v; }\n",
+            );
+            src.push_str("    const float sg_sum = simd_sum(ss);\n");
+            src.push_str("    if (lane == 0u) red[sg] = sg_sum;\n");
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(&format!(
+                "    if (tid == 0u) {{ float t = 0.0f; for (uint i = 0; i < 32u; i++) t += red[i]; inv_sh = rsqrt(t / float(COLS) + {eps:.8e}f); }}\n"
+            ));
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) xs[j] = x[j] * inv_sh * norm_w[j];\n",
+            );
+        } else {
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) xs[j] = x[j];\n",
+            );
+        }
+        src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        src.push_str("    const uint row = tg * 32u + sg;\n");
+        src.push_str("    if (row >= ROWS) return;\n");
+        src.push_str("    float acc_a = 0.0f;\n");
+        if dual {
+            src.push_str("    float acc_b = 0.0f;\n");
+        }
+        src.push_str(
+            "    const uint row4 = row * (row_bytes / 4u); const uint n4 = row_bytes / 4u;\n",
+        );
+        src.push_str("    device const uchar4* pa4 = (device const uchar4*)packed_a;\n");
+        if dual {
+            src.push_str("    device const uchar4* pb4 = (device const uchar4*)packed_b;\n");
+        }
+        src.push_str(
+            "    threadgroup const float4* xs4 = (threadgroup const float4*)xs;\n",
+        );
+        src.push_str("    for (uint b4 = lane; b4 < n4; b4 += 32u) {\n");
+        src.push_str("        const uchar4 ca = pa4[row4 + b4];\n");
+        if dual {
+            src.push_str("        const uchar4 cb = pb4[row4 + b4];\n");
+        }
+        src.push_str("        const uint j0 = b4 * 16u;\n");
+        src.push_str("        const float sa = scales_a[row * gpr + j0 / GROUP];\n");
+        if dual {
+            src.push_str("        const float sb = scales_b[row * gpr + j0 / GROUP];\n");
+        }
+        for q in 0..4 {
+            src.push_str(&byte_dot("a", &q.to_string()));
+            if dual {
+                src.push_str(&byte_dot("b", &q.to_string()));
+            }
+        }
+        src.push_str("    }\n");
+        src.push_str("    const float tot_a = simd_sum(acc_a);\n");
+        if dual {
+            src.push_str("    const float tot_b = simd_sum(acc_b);\n");
+            src.push_str(
+                "    if (lane == 0u) y[row] = (tot_a / (1.0f + exp(-tot_a))) * tot_b; // fused silu_mul\n",
+            );
+        } else {
+            src.push_str("    if (lane == 0u) y[row] = tot_a;\n");
+        }
+        src.push_str("}\n");
+        src
+    }
+
+    /// Lower to the v6 Metal kernel: v3's branchless chunk loop and
+    /// rpt32 shape, but the shared input is staged in TWO HALVES.
+    ///
+    /// Why: threadgroup memory is the occupancy budget. Full input
+    /// staging costs 20 KB per threadgroup at Bonsai dims; staging
+    /// half at a time costs 10 KB, so more threadgroups can be
+    /// resident per GPU core and hide DRAM latency better. The
+    /// accumulators live in registers across both halves, so the
+    /// math is identical; only the staging schedule changes.
+    /// Falls back to v3 rpt32 when cols is not an even vec4 shape.
+    pub fn msl_v6(&self, rows: usize, cols: usize) -> String {
+        let group = self.group();
+        if cols % 32 != 0 || group % 16 != 0 {
+            return self.msl_v3_rpt(rows, cols, 32);
+        }
+        let dual = self.is_dual();
+        let norm = self.eps();
+        let half = cols / 2;
+        let fn_name = format!("keel_{}_v6", self.name);
+        // One 16-weight chunk, local to a staged half. `b4l` is the
+        // chunk index within the half; `hb` is the half's global
+        // chunk base. Mirrors the v3 chunk (cb4 naming included).
+        let chunk = |m: &str| -> String {
+            let mut c = String::new();
+            c.push_str(&format!(
+                "        {{ const uint gb4 = hb + b4l; const uint j0 = gb4 * 16u;\n"
+            ));
+            c.push_str(&format!(
+                "        const uchar4 c{m} = p{m}4[row4 + gb4];\n"
+            ));
+            c.push_str(&format!(
+                "        const float s{m} = scales_{m}[row * gpr + j0 / GROUP];\n"
+            ));
+            c.push_str("        #pragma unroll\n");
+            c.push_str("        for (uint q = 0; q < 4u; q++) {\n");
+            c.push_str("            const float4 xv = xs4[b4l * 4u + q];\n");
+            c.push_str(&format!(
+                "            const uint b{m} = (q == 0u) ? c{m}.x : (q == 1u) ? c{m}.y : (q == 2u) ? c{m}.z : c{m}.w;\n"
+            ));
+            c.push_str("            #pragma unroll\n");
+            c.push_str("            for (uint r = 0; r < 4u; r++) {\n");
+            c.push_str(
+                "                const float xj = (r == 0u) ? xv.x : (r == 1u) ? xv.y : (r == 2u) ? xv.z : xv.w;\n",
+            );
+            c.push_str(&format!(
+                "                const float sgn = float(int((b{m} >> (r * 2u)) & 3u)) - 1.0f;\n"
+            ));
+            c.push_str(&format!("                acc_{m} += sgn * xj * s{m};\n"));
+            c.push_str("            }\n        }\n        }\n");
+            c
+        };
+        let mut src = String::new();
+        src.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        src.push_str(&format!(
+            "// Generated by Keel v6 — do not hand-edit.\n// Program: {}\n// Specialized: rows={} cols={} group={} dual={} fused_norm={} rows_per_tg=32 split_cols=2 branchless=true\n// Threadgroup staging: {} floats ({} KB) per half.\n",
+            self.describe(),
+            rows,
+            cols,
+            group,
+            dual,
+            norm.is_some(),
+            half,
+            half * 4 / 1024
+        ));
+        src.push_str(&format!("kernel void {fn_name}(\n"));
+        src.push_str("    device const uchar* packed_a [[buffer(0)]],\n");
+        src.push_str("    device const float* scales_a [[buffer(1)]],\n");
+        if dual {
+            src.push_str("    device const uchar* packed_b [[buffer(2)]],\n");
+            src.push_str("    device const float* scales_b [[buffer(3)]],\n");
+        }
+        src.push_str("    device const float* x [[buffer(4)]],\n");
+        if norm.is_some() {
+            src.push_str("    device const float* norm_w [[buffer(5)]],\n");
+        }
+        src.push_str("    device float* y [[buffer(6)]],\n");
+        src.push_str(
+            "    uint tg [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]]) {\n",
+        );
+        src.push_str(&format!(
+            "    const uint ROWS = {rows}u; const uint COLS = {cols}u; const uint GROUP = {group}u; const uint HALF = {half}u;\n"
+        ));
+        src.push_str(&format!(
+            "    threadgroup float xs[{half}];\n    threadgroup float red[32];\n    threadgroup float inv_sh;\n"
+        ));
+        src.push_str(
+            "    const uint row_bytes = (COLS + 3u) / 4u; const uint gpr = (COLS + GROUP - 1u) / GROUP;\n",
+        );
+        if let Some(eps) = norm {
+            src.push_str("    float ss = 0.0f;\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) { float v = x[j]; ss += v * v; }\n",
+            );
+            src.push_str("    const float sg_sum = simd_sum(ss);\n");
+            src.push_str("    if (lane == 0u) red[sg] = sg_sum;\n");
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(&format!(
+                "    if (tid == 0u) {{ float t = 0.0f; for (uint i = 0; i < 32u; i++) t += red[i]; inv_sh = rsqrt(t / float(COLS) + {eps:.8e}f); }}\n"
+            ));
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        }
+        src.push_str("    const uint row = tg * 32u + sg;\n");
+        src.push_str("    float acc_a = 0.0f;\n");
+        if dual {
+            src.push_str("    float acc_b = 0.0f;\n");
+        }
+        src.push_str(
+            "    const uint row4 = row * (row_bytes / 4u); const uint n4h = (HALF / 4u) / 4u;\n",
+        );
+        src.push_str("    device const uchar4* pa4 = (device const uchar4*)packed_a;\n");
+        if dual {
+            src.push_str("    device const uchar4* pb4 = (device const uchar4*)packed_b;\n");
+        }
+        src.push_str(
+            "    threadgroup const float4* xs4 = (threadgroup const float4*)xs;\n",
+        );
+        src.push_str("    for (uint h = 0u; h < 2u; h++) {\n");
+        src.push_str("        const uint base = h * HALF;\n");
+        if norm.is_some() {
+            src.push_str(
+                "        for (uint j = tid; j < HALF; j += 1024u) xs[j] = x[base + j] * inv_sh * norm_w[base + j];\n",
+            );
+        } else {
+            src.push_str(
+                "        for (uint j = tid; j < HALF; j += 1024u) xs[j] = x[base + j];\n",
+            );
+        }
+        src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        src.push_str("        if (row < ROWS) {\n");
+        src.push_str("        const uint hb = h * n4h;\n");
+        src.push_str("        for (uint b4l = lane; b4l < n4h; b4l += 32u) {\n");
+        src.push_str(&chunk("a"));
+        if dual {
+            src.push_str(&chunk("b"));
+        }
+        src.push_str("        }\n        }\n");
+        src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        src.push_str("    }\n");
+        src.push_str("    if (row >= ROWS) return;\n");
+        src.push_str("    const float tot_a = simd_sum(acc_a);\n");
+        if dual {
+            src.push_str("    const float tot_b = simd_sum(acc_b);\n");
+            src.push_str(
+                "    if (lane == 0u) y[row] = (tot_a / (1.0f + exp(-tot_a))) * tot_b; // fused silu_mul\n",
+            );
+        } else {
+            src.push_str("    if (lane == 0u) y[row] = tot_a;\n");
+        }
+        src.push_str("}\n");
+        src
+    }
+
+    /// Lower to the v7 Metal kernel: v3's winning shape and chunk
+    /// math (rpt32, branchless scalar unpack) plus explicit
+    /// software pipelining — the next chunk's packed weights are
+    /// loaded into registers BEFORE the current chunk computes,
+    /// so DRAM latency overlaps arithmetic instead of serializing
+    /// with it. v5 (vector dot) and v6 (split staging) both lost
+    /// to plain v3r32; v7 changes only the load schedule, nothing
+    /// about the math or the shape, to isolate that variable.
+    /// Falls back to v3 rpt32 when the vec4 conditions fail.
+    pub fn msl_v7(&self, rows: usize, cols: usize) -> String {
+        let group = self.group();
+        if cols % 16 != 0 || group % 16 != 0 {
+            return self.msl_v3_rpt(rows, cols, 32);
+        }
+        let dual = self.is_dual();
+        let norm = self.eps();
+        let fn_name = format!("keel_{}_v7", self.name);
+        // Compute one chunk whose packed values are already in
+        // registers named ca / cb, at chunk index expression `b4e`.
+        let compute = |b4e: &str| -> String {
+            let mut c = String::new();
+            c.push_str(&format!("        {{ const uint j0 = ({b4e}) * 16u;\n"));
+            c.push_str("        const float sa = scales_a[row * gpr + j0 / GROUP];\n");
+            if dual {
+                c.push_str("        const float sb = scales_b[row * gpr + j0 / GROUP];\n");
+            }
+            c.push_str("        #pragma unroll\n");
+            c.push_str("        for (uint q = 0; q < 4u; q++) {\n");
+            c.push_str("            const float4 xv = xs4[j0 / 4u + q];\n");
+            c.push_str(
+                "            const uint ba = (q == 0u) ? ca.x : (q == 1u) ? ca.y : (q == 2u) ? ca.z : ca.w;\n",
+            );
+            if dual {
+                c.push_str(
+                    "            const uint bb = (q == 0u) ? cb.x : (q == 1u) ? cb.y : (q == 2u) ? cb.z : cb.w;\n",
+                );
+            }
+            c.push_str("            #pragma unroll\n");
+            c.push_str("            for (uint r = 0; r < 4u; r++) {\n");
+            c.push_str(
+                "                const float xj = (r == 0u) ? xv.x : (r == 1u) ? xv.y : (r == 2u) ? xv.z : xv.w;\n",
+            );
+            c.push_str(
+                "                const float sgn_a = float(int((ba >> (r * 2u)) & 3u)) - 1.0f;\n",
+            );
+            c.push_str("                acc_a += sgn_a * xj * sa;\n");
+            if dual {
+                c.push_str(
+                    "                const float sgn_b = float(int((bb >> (r * 2u)) & 3u)) - 1.0f;\n",
+                );
+                c.push_str("                acc_b += sgn_b * xj * sb;\n");
+            }
+            c.push_str("            }\n        }\n        }\n");
+            c
+        };
+        let mut src = String::new();
+        src.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        src.push_str(&format!(
+            "// Generated by Keel v7 — do not hand-edit.\n// Program: {}\n// Specialized: rows={} cols={} group={} dual={} fused_norm={} rows_per_tg=32 branchless=true prefetch=1\n// Requires cols*4 + 128 <= 32768 threadgroup bytes (cols <= 7936).\n",
+            self.describe(),
+            rows,
+            cols,
+            group,
+            dual,
+            norm.is_some()
+        ));
+        src.push_str(&format!("kernel void {fn_name}(\n"));
+        src.push_str("    device const uchar* packed_a [[buffer(0)]],\n");
+        src.push_str("    device const float* scales_a [[buffer(1)]],\n");
+        if dual {
+            src.push_str("    device const uchar* packed_b [[buffer(2)]],\n");
+            src.push_str("    device const float* scales_b [[buffer(3)]],\n");
+        }
+        src.push_str("    device const float* x [[buffer(4)]],\n");
+        if norm.is_some() {
+            src.push_str("    device const float* norm_w [[buffer(5)]],\n");
+        }
+        src.push_str("    device float* y [[buffer(6)]],\n");
+        src.push_str(
+            "    uint tg [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]]) {\n",
+        );
+        src.push_str(&format!(
+            "    const uint ROWS = {rows}u; const uint COLS = {cols}u; const uint GROUP = {group}u;\n"
+        ));
+        src.push_str(&format!(
+            "    threadgroup float xs[{cols}];\n    threadgroup float red[32];\n    threadgroup float inv_sh;\n"
+        ));
+        src.push_str(
+            "    const uint row_bytes = (COLS + 3u) / 4u; const uint gpr = (COLS + GROUP - 1u) / GROUP;\n",
+        );
+        if let Some(eps) = norm {
+            src.push_str("    float ss = 0.0f;\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) { float v = x[j]; ss += v * v; }\n",
+            );
+            src.push_str("    const float sg_sum = simd_sum(ss);\n");
+            src.push_str("    if (lane == 0u) red[sg] = sg_sum;\n");
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(&format!(
+                "    if (tid == 0u) {{ float t = 0.0f; for (uint i = 0; i < 32u; i++) t += red[i]; inv_sh = rsqrt(t / float(COLS) + {eps:.8e}f); }}\n"
+            ));
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) xs[j] = x[j] * inv_sh * norm_w[j];\n",
+            );
+        } else {
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) xs[j] = x[j];\n",
+            );
+        }
+        src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        src.push_str("    const uint row = tg * 32u + sg;\n");
+        src.push_str("    if (row >= ROWS) return;\n");
+        src.push_str("    float acc_a = 0.0f;\n");
+        if dual {
+            src.push_str("    float acc_b = 0.0f;\n");
+        }
+        src.push_str(
+            "    const uint row4 = row * (row_bytes / 4u); const uint n4 = row_bytes / 4u;\n",
+        );
+        src.push_str("    device const uchar4* pa4 = (device const uchar4*)packed_a;\n");
+        if dual {
+            src.push_str("    device const uchar4* pb4 = (device const uchar4*)packed_b;\n");
+        }
+        src.push_str(
+            "    threadgroup const float4* xs4 = (threadgroup const float4*)xs;\n",
+        );
+        // Pipelined loop: preload chunk 0, then each iteration
+        // issues the next load before computing the current chunk.
+        src.push_str("    uint b4 = lane;\n");
+        src.push_str("    uchar4 ca = pa4[row4 + min(b4, n4 - 1u)];\n");
+        if dual {
+            src.push_str("    uchar4 cb = pb4[row4 + min(b4, n4 - 1u)];\n");
+        }
+        src.push_str("    for (; b4 < n4; b4 += 32u) {\n");
+        src.push_str("        const bool has_next = b4 + 32u < n4;\n");
+        src.push_str(
+            "        const uchar4 ca_n = has_next ? pa4[row4 + b4 + 32u] : ca;\n",
+        );
+        if dual {
+            src.push_str(
+                "        const uchar4 cb_n = has_next ? pb4[row4 + b4 + 32u] : cb;\n",
+            );
+        }
+        src.push_str(&compute("b4"));
+        src.push_str("        ca = ca_n;\n");
+        if dual {
+            src.push_str("        cb = cb_n;\n");
+        }
+        src.push_str("    }\n");
+        src.push_str("    const float tot_a = simd_sum(acc_a);\n");
+        if dual {
+            src.push_str("    const float tot_b = simd_sum(acc_b);\n");
+            src.push_str(
+                "    if (lane == 0u) y[row] = (tot_a / (1.0f + exp(-tot_a))) * tot_b; // fused silu_mul\n",
+            );
+        } else {
+            src.push_str("    if (lane == 0u) y[row] = tot_a;\n");
+        }
+        src.push_str("}\n");
+        src
+    }
+
+    /// Lower to the v8 Metal kernel: table-lookup unpack.
+    ///
+    /// Loop 2's pattern so far: v5 (vector dot), v6 (split
+    /// staging), v7 (explicit prefetch) all LOST to plain v3r32 —
+    /// the compiler's own scheduling of the simple loop beats
+    /// hand restructuring. The one classic trick not yet tried:
+    /// replace the per-element shift/mask/convert unpack chain
+    /// with a threadgroup-resident lookup table. 256 entries, one
+    /// float4 of signs per packed byte, built cooperatively once
+    /// per threadgroup. Per byte the inner loop becomes one table
+    /// load and one dot — the ALU unpack chain disappears.
+    /// Shape is v3's rpt32. Falls back to v3 when the vec4
+    /// conditions do not hold.
+    pub fn msl_v8(&self, rows: usize, cols: usize) -> String {
+        let group = self.group();
+        if cols % 16 != 0 || group % 16 != 0 {
+            return self.msl_v3_rpt(rows, cols, 32);
+        }
+        let dual = self.is_dual();
+        let norm = self.eps();
+        let fn_name = format!("keel_{}_v8", self.name);
+        let byte_dot = |m: &str, comp: &str, q: usize| -> String {
+            format!(
+                "            acc_{m} += dot(xs4[j0 / 4u + {q}u], lut[c{m}.{comp}] * s{m});\n"
+            )
+        };
+        let mut src = String::new();
+        src.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        src.push_str(&format!(
+            "// Generated by Keel v8 — do not hand-edit.\n// Program: {}\n// Specialized: rows={} cols={} group={} dual={} fused_norm={} rows_per_tg=32 lut_unpack=true\n// Requires cols*4 + 4096 + 128 <= 32768 threadgroup bytes (cols <= 6912).\n",
+            self.describe(),
+            rows,
+            cols,
+            group,
+            dual,
+            norm.is_some()
+        ));
+        src.push_str(&format!("kernel void {fn_name}(\n"));
+        src.push_str("    device const uchar* packed_a [[buffer(0)]],\n");
+        src.push_str("    device const float* scales_a [[buffer(1)]],\n");
+        if dual {
+            src.push_str("    device const uchar* packed_b [[buffer(2)]],\n");
+            src.push_str("    device const float* scales_b [[buffer(3)]],\n");
+        }
+        src.push_str("    device const float* x [[buffer(4)]],\n");
+        if norm.is_some() {
+            src.push_str("    device const float* norm_w [[buffer(5)]],\n");
+        }
+        src.push_str("    device float* y [[buffer(6)]],\n");
+        src.push_str(
+            "    uint tg [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]]) {\n",
+        );
+        src.push_str(&format!(
+            "    const uint ROWS = {rows}u; const uint COLS = {cols}u; const uint GROUP = {group}u;\n"
+        ));
+        src.push_str(&format!(
+            "    threadgroup float xs[{cols}];\n    threadgroup float4 lut[256];\n    threadgroup float red[32];\n    threadgroup float inv_sh;\n"
+        ));
+        src.push_str(
+            "    const uint row_bytes = (COLS + 3u) / 4u; const uint gpr = (COLS + GROUP - 1u) / GROUP;\n",
+        );
+        // Build the LUT: entry i holds the 4 signs packed in byte i.
+        src.push_str("    if (tid < 256u) {\n");
+        src.push_str(
+            "        const uint i = tid;\n        lut[i] = float4(float(int(i & 3u)), float(int((i >> 2u) & 3u)), float(int((i >> 4u) & 3u)), float(int((i >> 6u) & 3u))) - 1.0f;\n    }\n",
+        );
+        if let Some(eps) = norm {
+            src.push_str("    float ss = 0.0f;\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) { float v = x[j]; ss += v * v; }\n",
+            );
+            src.push_str("    const float sg_sum = simd_sum(ss);\n");
+            src.push_str("    if (lane == 0u) red[sg] = sg_sum;\n");
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(&format!(
+                "    if (tid == 0u) {{ float t = 0.0f; for (uint i = 0; i < 32u; i++) t += red[i]; inv_sh = rsqrt(t / float(COLS) + {eps:.8e}f); }}\n"
+            ));
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) xs[j] = x[j] * inv_sh * norm_w[j];\n",
+            );
+        } else {
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 1024u) xs[j] = x[j];\n",
+            );
+        }
+        src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        src.push_str("    const uint row = tg * 32u + sg;\n");
+        src.push_str("    if (row >= ROWS) return;\n");
+        src.push_str("    float acc_a = 0.0f;\n");
+        if dual {
+            src.push_str("    float acc_b = 0.0f;\n");
+        }
+        src.push_str(
+            "    const uint row4 = row * (row_bytes / 4u); const uint n4 = row_bytes / 4u;\n",
+        );
+        src.push_str("    device const uchar4* pa4 = (device const uchar4*)packed_a;\n");
+        if dual {
+            src.push_str("    device const uchar4* pb4 = (device const uchar4*)packed_b;\n");
+        }
+        src.push_str(
+            "    threadgroup const float4* xs4 = (threadgroup const float4*)xs;\n",
+        );
+        src.push_str("    for (uint b4 = lane; b4 < n4; b4 += 32u) {\n");
+        src.push_str("        const uchar4 ca = pa4[row4 + b4];\n");
+        if dual {
+            src.push_str("        const uchar4 cb = pb4[row4 + b4];\n");
+        }
+        src.push_str("        const uint j0 = b4 * 16u;\n");
+        src.push_str("        const float sa = scales_a[row * gpr + j0 / GROUP];\n");
+        if dual {
+            src.push_str("        const float sb = scales_b[row * gpr + j0 / GROUP];\n");
+        }
+        for (q, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+            src.push_str(&byte_dot("a", comp, q));
+            if dual {
+                src.push_str(&byte_dot("b", comp, q));
+            }
+        }
+        src.push_str("    }\n");
+        src.push_str("    const float tot_a = simd_sum(acc_a);\n");
+        if dual {
+            src.push_str("    const float tot_b = simd_sum(acc_b);\n");
+            src.push_str(
+                "    if (lane == 0u) y[row] = (tot_a / (1.0f + exp(-tot_a))) * tot_b; // fused silu_mul\n",
+            );
+        } else {
+            src.push_str("    if (lane == 0u) y[row] = tot_a;\n");
+        }
+        src.push_str("}\n");
+        src
+    }
+
+    /// Lower to the v9 Metal kernel: two simdgroups cooperate on
+    /// ONE row, splitting the columns in half.
+    ///
+    /// The last structurally distinct shape loop 2 had not tried:
+    /// v4 put 2 rows in one simdgroup; v9 puts 2 simdgroups in
+    /// one row. Each lane's sequential chain halves (10 chunks to
+    /// 5), and the pair's partial sums combine through
+    /// threadgroup memory before the fused silu. v5 through v8
+    /// all lost to plain v3r32 by changing the inner loop or the
+    /// staging; v9 keeps v3's exact chunk math and changes only
+    /// the parallel decomposition. Falls back to v3 rpt32 when
+    /// the chunk count is not evenly splittable.
+    pub fn msl_v9(&self, rows: usize, cols: usize) -> String {
+        let group = self.group();
+        let n4 = cols / 16;
+        if cols % 32 != 0 || group % 16 != 0 || n4 % 2 != 0 {
+            return self.msl_v3_rpt(rows, cols, 32);
+        }
+        let dual = self.is_dual();
+        let norm = self.eps();
+        let fn_name = format!("keel_{}_v9", self.name);
+        let chunk = |m: &str| -> String {
+            let mut c = String::new();
+            c.push_str(&format!(
+                "        {{ const uchar4 c{m} = p{m}4[row4 + b4]; const uint j0 = b4 * 16u;\n"
+            ));
+            c.push_str(&format!(
+                "        const float s{m} = scales_{m}[row * gpr + j0 / GROUP];\n"
+            ));
+            c.push_str("        #pragma unroll\n");
+            c.push_str("        for (uint q = 0; q < 4u; q++) {\n");
+            c.push_str("            const float4 xv = xs4[j0 / 4u + q];\n");
+            c.push_str(&format!(
+                "            const uint b{m} = (q == 0u) ? c{m}.x : (q == 1u) ? c{m}.y : (q == 2u) ? c{m}.z : c{m}.w;\n"
+            ));
+            c.push_str("            #pragma unroll\n");
+            c.push_str("            for (uint r = 0; r < 4u; r++) {\n");
+            c.push_str(
+                "                const float xj = (r == 0u) ? xv.x : (r == 1u) ? xv.y : (r == 2u) ? xv.z : xv.w;\n",
+            );
+            c.push_str(&format!(
+                "                const float sgn = float(int((b{m} >> (r * 2u)) & 3u)) - 1.0f;\n"
+            ));
+            c.push_str(&format!("                acc_{m} += sgn * xj * s{m};\n"));
+            c.push_str("            }\n        }\n        }\n");
+            c
+        };
+        let mut src = String::new();
+        src.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        src.push_str(&format!(
+            "// Generated by Keel v9 — do not hand-edit.\n// Program: {}\n// Specialized: rows={} cols={} group={} dual={} fused_norm={} rows_per_tg=8 sg_per_row=2 branchless=true\n// Requires cols*4 + 256 <= 32768 threadgroup bytes (cols <= 7936).\n",
+            self.describe(),
+            rows,
+            cols,
+            group,
+            dual,
+            norm.is_some()
+        ));
+        src.push_str(&format!("kernel void {fn_name}(\n"));
+        src.push_str("    device const uchar* packed_a [[buffer(0)]],\n");
+        src.push_str("    device const float* scales_a [[buffer(1)]],\n");
+        if dual {
+            src.push_str("    device const uchar* packed_b [[buffer(2)]],\n");
+            src.push_str("    device const float* scales_b [[buffer(3)]],\n");
+        }
+        src.push_str("    device const float* x [[buffer(4)]],\n");
+        if norm.is_some() {
+            src.push_str("    device const float* norm_w [[buffer(5)]],\n");
+        }
+        src.push_str("    device float* y [[buffer(6)]],\n");
+        src.push_str(
+            "    uint tg [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]]) {\n",
+        );
+        src.push_str(&format!(
+            "    const uint ROWS = {rows}u; const uint COLS = {cols}u; const uint GROUP = {group}u;\n"
+        ));
+        src.push_str(&format!(
+            "    threadgroup float xs[{cols}];\n    threadgroup float red[16];\n    threadgroup float part_a[16];\n    threadgroup float part_b[16];\n    threadgroup float inv_sh;\n"
+        ));
+        src.push_str(
+            "    const uint row_bytes = (COLS + 3u) / 4u; const uint gpr = (COLS + GROUP - 1u) / GROUP;\n",
+        );
+        if let Some(eps) = norm {
+            src.push_str("    float ss = 0.0f;\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 512u) { float v = x[j]; ss += v * v; }\n",
+            );
+            src.push_str("    const float sg_sum = simd_sum(ss);\n");
+            src.push_str("    if (lane == 0u) red[sg] = sg_sum;\n");
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(&format!(
+                "    if (tid == 0u) {{ float t = 0.0f; for (uint i = 0; i < 16u; i++) t += red[i]; inv_sh = rsqrt(t / float(COLS) + {eps:.8e}f); }}\n"
+            ));
+            src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 512u) xs[j] = x[j] * inv_sh * norm_w[j];\n",
+            );
+        } else {
+            src.push_str(
+                "    for (uint j = tid; j < COLS; j += 512u) xs[j] = x[j];\n",
+            );
+        }
+        src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        src.push_str("    const uint row = tg * 8u + sg / 2u;\n");
+        src.push_str("    float acc_a = 0.0f;\n");
+        if dual {
+            src.push_str("    float acc_b = 0.0f;\n");
+        }
+        src.push_str(
+            "    const uint row4 = row * (row_bytes / 4u); const uint n4 = row_bytes / 4u;\n",
+        );
+        src.push_str("    device const uchar4* pa4 = (device const uchar4*)packed_a;\n");
+        if dual {
+            src.push_str("    device const uchar4* pb4 = (device const uchar4*)packed_b;\n");
+        }
+        src.push_str(
+            "    threadgroup const float4* xs4 = (threadgroup const float4*)xs;\n",
+        );
+        src.push_str(
+            "    const uint hn4 = n4 / 2u; const uint base = (sg % 2u) * hn4;\n",
+        );
+        src.push_str("    if (row < ROWS) {\n");
+        src.push_str(
+            "    for (uint b4 = base + lane; b4 < base + hn4; b4 += 32u) {\n",
+        );
+        src.push_str(&chunk("a"));
+        if dual {
+            src.push_str(&chunk("b"));
+        }
+        src.push_str("    }\n    }\n");
+        src.push_str("    const float tot_a = simd_sum(acc_a);\n");
+        if dual {
+            src.push_str("    const float tot_b = simd_sum(acc_b);\n");
+        }
+        src.push_str("    if (lane == 0u) { part_a[sg] = tot_a; ");
+        if dual {
+            src.push_str("part_b[sg] = tot_b; ");
+        }
+        src.push_str("}\n");
+        src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        src.push_str("    if (sg % 2u == 0u && lane == 0u && row < ROWS) {\n");
+        src.push_str("        const float ta = part_a[sg] + part_a[sg + 1u];\n");
+        if dual {
+            src.push_str("        const float tb = part_b[sg] + part_b[sg + 1u];\n");
+            src.push_str(
+                "        y[row] = (ta / (1.0f + exp(-ta))) * tb; // fused silu_mul\n",
+            );
+        } else {
+            src.push_str("        y[row] = ta;\n");
+        }
+        src.push_str("    }\n");
+        src.push_str("}\n");
+        src
+    }
+}
+
+/// The v0 flagship program: the Bonsai MLP middle as one kernel.
+/// Decode an IEEE 754 half-precision bit pattern. Local to
+/// keel.rs so the DSL has no dependency on a specific model's
+/// staging module.
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) & 1) as u32;
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let frac = (h & 0x3FF) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign << 31
+        } else {
+            // Subnormal half: normalize into a normal f32.
+            let mut e = -14i32;
+            let mut f = frac;
+            while f & 0x400 == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x3FF;
+            (sign << 31) | (((e + 127) as u32) << 23) | (f << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | (0xFF << 23) | (frac << 13)
+    } else {
+        (sign << 31) | (((exp - 15 + 127) as u32) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// The Gemma-format Keel program: a single GGUF Q4_0 matvec.
+/// Building block for Gemma-shaped programs (norm + q4 chains
+/// come as the graph wiring is proven out).
+pub fn q4_matvec_program() -> KernelProgram {
+    KernelBuilder::new("q4_matvec")
+        .stage(Stage::Q4MatVec)
+        .build()
+        .expect("q4 program is valid")
+}
+
+/// Dispatch geometry for the kernel emitted by
+/// `KernelProgram::msl_q4`: (threadgroups, threads per
+/// threadgroup). rows % 8 == 0 selects the v1 tiling
+/// (rows/8 threadgroups of 64); anything else falls back to
+/// the v0 mapping (rows threadgroups of 32).
+pub fn q4_grid(rows: usize) -> (usize, usize) {
+    if rows % 16 == 0 {
+        (rows / 16, 128)
+    } else if rows % 8 == 0 {
+        (rows / 8, 64)
+    } else {
+        (rows, 32)
+    }
+}
+
+/// Shared transpose + FP32->FP16 kernel feeding DIRECT_B FP16-MMA prefill GEMMs:
+/// converts `x[k_len][cols]` (`float`) -> `x_ht[cols][k_pad]` (`half`, `k_pad = ceil64(k_len)`),
+/// zero-padding `p >= k_len` once so every GEMM reads `x_ht` via non-transposed `simdgroup_load`
+/// with zero bounds checks, zero `sb` SRAM, and L2/SLC sharing across Q/K/V and Gate/Up!
+/// Dispatch: `grid = (cols.div_ceil(32), k_pad / 32, 1)`, `threads = (32, 8, 1)`.
+pub const MSL_F32_TO_F16_T: &str = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void keel_f32_to_f16_t(
+    device const float* x [[buffer(0)]],
+    device half* x_ht [[buffer(1)]],
+    constant uint3& dims [[buffer(2)]], // k_len, cols, k_pad
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]])
+{
+    const uint p_base = tg.y * 32u;
+    const uint c_base = tg.x * 32u;
+    const uint k_len = dims.x;
+    const uint cols = dims.y;
+    const uint k_pad = dims.z;
+    threadgroup half tile[32][33];
+    #pragma unroll
+    for (uint dy = 0u; dy < 32u; dy += 8u) {
+        uint py = tid.y + dy;
+        uint p = p_base + py;
+        uint c = c_base + tid.x;
+        tile[py][tid.x] = (p < k_len && c < cols) ? half(x[ulong(p) * cols + c]) : 0.0h;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint dy = 0u; dy < 32u; dy += 8u) {
+        uint cy = tid.y + dy;
+        uint co = c_base + cy;
+        uint po = p_base + tid.x;
+        if (co < cols && po < k_pad) {
+            x_ht[ulong(co) * k_pad + po] = tile[tid.x][cy];
+        }
+    }
+}
+"#;
+
+/// 2D dispatch geometry `(tg_x, tg_y, threads)` for DIRECT_B FP16-MMA `k >= 9` prefill kernels:
+/// Swapped grid `tg.x = ceil(rows/64)` (M-tiles), `tg.y = ceil(k/64)` (N-tiles) so all GPU cores
+/// concurrently share the same 64-token slice of `x_ht` hot in L2/SLC!
+pub fn mma_f16_grid_2d(rows: usize, k: usize) -> (usize, usize, usize) {
+    (rows.div_ceil(64), k.div_ceil(64), 128)
+}
+
+/// Dispatch geometry for `KernelProgram::msl_q4_batch`:
+/// - `k >= 9`: 2D-grid (`mma_f16_grid_2d`).
+/// - `k <= 8`: 4 simdgroups x 4 rows = 16 rows/TG.
+pub fn q4_batch_grid(rows: usize, k: usize) -> (usize, usize) {
+    if k >= 9 {
+        (rows.div_ceil(64), 128)
+    } else {
+        assert!(rows % 16 == 0, "q4_batch_grid k<=8 requires rows % 16 == 0");
+        (rows / 16, 128)
+    }
+}
+
+/// Decode one (scale, min) 6-bit pair from GGUF block_q4_K `scales[12]`.
+#[inline]
+pub fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+/// Dequantize one GGUF Q4_K row (`cols % 256 == 0`) into `dst[..cols]`.
+pub fn dequant_q4k_row(row: &[u8], dst: &mut [f32]) {
+    let nb = dst.len() / 256;
+    for b in 0..nb {
+        let blk = &row[b * 144..(b + 1) * 144];
+        let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let sc_b = &blk[4..16];
+        let qs = &blk[16..144];
+        let out = &mut dst[b * 256..(b + 1) * 256];
+        for c in 0..4 {
+            let (sc0, m0) = get_scale_min_k4(2 * c, sc_b);
+            let (sc1, m1) = get_scale_min_k4(2 * c + 1, sc_b);
+            let d1 = d * sc0 as f32;
+            let min1 = dmin * m0 as f32;
+            let d2 = d * sc1 as f32;
+            let min2 = dmin * m1 as f32;
+            let q = &qs[c * 32..(c + 1) * 32];
+            for l in 0..32 {
+                out[c * 64 + l] = d1 * (q[l] & 0x0F) as f32 - min1;
+                out[c * 64 + 32 + l] = d2 * (q[l] >> 4) as f32 - min2;
+            }
+        }
+    }
+}
+
+/// Dequantize one GGUF Q5_K row (`cols % 256 == 0`) into `dst[..cols]`.
+pub fn dequant_q5k_row(row: &[u8], dst: &mut [f32]) {
+    let nb = dst.len() / 256;
+    for b in 0..nb {
+        let blk = &row[b * 176..(b + 1) * 176];
+        let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let sc_b = &blk[4..16];
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+        let out = &mut dst[b * 256..(b + 1) * 256];
+        for c in 0..4 {
+            let (sc0, m0) = get_scale_min_k4(2 * c, sc_b);
+            let (sc1, m1) = get_scale_min_k4(2 * c + 1, sc_b);
+            let d1 = d * sc0 as f32;
+            let min1 = dmin * m0 as f32;
+            let d2 = d * sc1 as f32;
+            let min2 = dmin * m1 as f32;
+            let u1 = 1u8 << (2 * c);
+            let u2 = 1u8 << (2 * c + 1);
+            let q = &qs[c * 32..(c + 1) * 32];
+            for l in 0..32 {
+                let h = qh[l];
+                let v0 = (q[l] & 0x0F) + if (h & u1) != 0 { 16 } else { 0 };
+                let v1 = (q[l] >> 4) + if (h & u2) != 0 { 16 } else { 0 };
+                out[c * 64 + l] = d1 * v0 as f32 - min1;
+                out[c * 64 + 32 + l] = d2 * v1 as f32 - min2;
+            }
+        }
+    }
+}
+
+/// Dequantize one GGUF Q8_0 row (`cols % 32 == 0`) into `dst[..cols]`.
+pub fn dequant_q8_0_row(row: &[u8], dst: &mut [f32]) {
+    let nb = dst.len() / 32;
+    for b in 0..nb {
+        let blk = &row[b * 34..(b + 1) * 34];
+        let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for i in 0..32 {
+            out[i] = d * (blk[2 + i] as i8) as f32;
+        }
+    }
+}
+
+/// Dequantize one GGUF Q6_K row (`cols % 256 == 0`) into `dst[..cols]`.
+pub fn dequant_q6k_row(row: &[u8], dst: &mut [f32]) {
+    let nb = dst.len() / 256;
+    for b in 0..nb {
+        let blk = &row[b * 210..(b + 1) * 210];
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let sc = &blk[192..208];
+        let d = f16_bits_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        let out = &mut dst[b * 256..(b + 1) * 256];
+        for n in 0..2 {
+            let qlp = &ql[n * 64..(n + 1) * 64];
+            let qhp = &qh[n * 32..(n + 1) * 32];
+            let scp = &sc[n * 8..(n + 1) * 8];
+            let y = &mut out[n * 128..(n + 1) * 128];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = ((qlp[l] & 0x0F) | ((qhp[l] & 0x03) << 4)) as i32 - 32;
+                let q2 = ((qlp[l + 32] & 0x0F) | (((qhp[l] >> 2) & 0x03) << 4)) as i32 - 32;
+                let q3 = ((qlp[l] >> 4) | (((qhp[l] >> 4) & 0x03) << 4)) as i32 - 32;
+                let q4 = ((qlp[l + 32] >> 4) | (((qhp[l] >> 6) & 0x03) << 4)) as i32 - 32;
+                y[l] = d * (scp[is] as i8) as f32 * q1 as f32;
+                y[l + 32] = d * (scp[is + 2] as i8) as f32 * q2 as f32;
+                y[l + 64] = d * (scp[is + 4] as i8) as f32 * q3 as f32;
+                y[l + 96] = d * (scp[is + 6] as i8) as f32 * q4 as f32;
+            }
+        }
+    }
+}
+
+/// Dequantize one GGUF Q4_0 row (`cols % 32 == 0`) into `dst[..cols]`.
+pub fn dequant_q4_0_row(row: &[u8], dst: &mut [f32]) {
+    let nb = dst.len() / 32;
+    for b in 0..nb {
+        let blk = &row[b * 18..(b + 1) * 18];
+        let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for i in 0..16 {
+            let byte = blk[2 + i];
+            out[i] = d * ((byte & 0x0F) as i32 - 8) as f32;
+            out[i + 16] = d * ((byte >> 4) as i32 - 8) as f32;
+        }
+    }
+}
+
+/// The GGUF Q4_K Keel program: a single block_q4_K matvec.
+pub fn q4k_matvec_program() -> KernelProgram {
+    KernelBuilder::new("q4k_matvec")
+        .stage(Stage::Q4KMatVec)
+        .build()
+        .expect("q4k program is valid")
+}
+
+/// Dispatch geometry for `KernelProgram::msl_q4k`: 4 simdgroups x 4 rows = 16 rows/TG.
+pub fn q4k_grid(rows: usize) -> (usize, usize) {
+    (rows.div_ceil(16), 128)
+}
+
+/// Dispatch geometry for `KernelProgram::msl_q4k_batch`:
+/// - k <= 4: 32L TG-staged (16 rows/TG, 128 threads)
+/// - k >= 5: pure-FP32 simdgroup_float8x8 (64 rows/TG, 128 threads)
+pub fn q4k_batch_grid(rows: usize, k: usize) -> (usize, usize) {
+    let rpt = if k >= 5 { 64 } else { 16 };
+    (rows.div_ceil(rpt), 128)
+}
+
+/// The GGUF Q5_K Keel program: a single block_q5_K matvec.
+pub fn q5k_matvec_program() -> KernelProgram {
+    KernelBuilder::new("q5k_matvec")
+        .stage(Stage::Q5KMatVec)
+        .build()
+        .expect("q5k program is valid")
+}
+
+/// Dispatch geometry for `KernelProgram::msl_q5k`: 4 simdgroups x 4 rows = 16 rows/TG.
+pub fn q5k_grid(rows: usize) -> (usize, usize) {
+    (rows.div_ceil(16), 128)
+}
+
+/// Dispatch geometry for `KernelProgram::msl_q5k_batch`.
+pub fn q5k_batch_grid(rows: usize, k: usize) -> (usize, usize) {
+    let rpt = if k >= 9 { 64 } else { 16 };
+    (rows.div_ceil(rpt), 128)
+}
+
+/// The GGUF F16 Keel program.
+pub fn f16_matvec_program() -> KernelProgram {
+    KernelBuilder::new("f16_matvec")
+        .stage(Stage::F16MatVec)
+        .build()
+        .expect("f16 program is valid")
+}
+
+/// The GGUF BF16 Keel program.
+pub fn bf16_matvec_program() -> KernelProgram {
+    KernelBuilder::new("bf16_matvec")
+        .stage(Stage::BF16MatVec)
+        .build()
+        .expect("bf16 program is valid")
+}
+
+/// Dispatch geometry for `msl_f16` / `msl_bf16`.
+pub fn f16_grid(rows: usize) -> (usize, usize) {
+    (rows.div_ceil(16), 128)
+}
+
+/// Dispatch geometry for `msl_f16_batch_ex` / `msl_bf16_batch_ex`.
+pub fn f16_batch_grid(rows: usize, k: usize) -> (usize, usize) {
+    let rpt = if k >= 9 { 64 } else { 16 };
+    (rows.div_ceil(rpt), 128)
+}
+
+/// The GGUF Q8_0 Keel program: a single block_q8_0 matvec.
+pub fn q8_0_matvec_program() -> KernelProgram {
+    KernelBuilder::new("q8_0_matvec")
+        .stage(Stage::Q8_0MatVec)
+        .build()
+        .expect("q8_0 program is valid")
+}
+
+/// Dispatch geometry for `KernelProgram::msl_q8_0`: 4 simdgroups x 4 rows = 16 rows/TG.
+pub fn q8_0_grid(rows: usize) -> (usize, usize) {
+    (rows.div_ceil(16), 128)
+}
+
+/// Dispatch geometry for `KernelProgram::msl_q8_0_batch`.
+pub fn q8_0_batch_grid(rows: usize, k: usize) -> (usize, usize) {
+    let rpt = if k >= 9 {
+        64
+    } else if k <= 4 {
+        16
+    } else {
+        8
+    };
+    (rows.div_ceil(rpt), 128)
+}
+
+/// The Gemma lm_head Keel program: a single GGUF Q6_K matvec.
+pub fn q6k_matvec_program() -> KernelProgram {
+    KernelBuilder::new("q6k_matvec")
+        .stage(Stage::Q6KMatVec)
+        .build()
+        .expect("q6k program is valid")
+}
+
+/// Dispatch geometry for `KernelProgram::msl_q6k`:
+/// 4 simdgroups x 2 rows = 8 rows/TG (128 threads) when rows % 8 == 0,
+/// else 2 simdgroups x 2 rows = 4 rows/TG (64 threads).
+pub fn q6k_grid(rows: usize) -> (usize, usize) {
+    assert!(rows % 4 == 0, "q6k_grid requires rows % 4 == 0");
+    if rows % 8 == 0 {
+        (rows / 8, 128)
+    } else {
+        (rows / 4, 64)
+    }
+}
+
+/// Dispatch geometry for `KernelProgram::msl_q6k_batch`.
+pub fn q6k_batch_grid(rows: usize, k: usize, fp16_act: bool) -> (usize, usize) {
+    if k >= 9 || (!fp16_act && k >= 5) {
+        (rows.div_ceil(64), 128)
+    } else {
+        q6k_grid(rows)
+    }
+}
+
+pub fn mlp_block_program() -> KernelProgram {
+    KernelBuilder::new("mlp_block")
+        .stage(Stage::RmsNorm { eps: 1e-6 })
+        .stage(Stage::DualTernaryMatVec { group: 128 })
+        .stage(Stage::SiluMul)
+        .build()
+        .expect("flagship program is valid")
+}
+
+
+/// The v10 program: dual ternary matvec + silu_mul, no norm
+/// stage (the graph keeps its RmsNorm op; In-LLM test 1 showed
+/// the fused-norm staging is what the incumbent beats). See
+/// KEEL.md, "In-LLM test 1".
+pub fn dual_silu_program() -> KernelProgram {
+    KernelBuilder::new("dual_silu")
+        .stage(Stage::DualTernaryMatVec { group: 128 })
+        .stage(Stage::SiluMul)
+        .build()
+        .expect("dual silu program is valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic(rows: usize, cols: usize) -> (Vec<i8>, Vec<i8>, Vec<f32>) {
+        // Deterministic pseudo-random ternary weights and input.
+        let mut s: u64 = 0x9e3779b97f4a7c15;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let w: Vec<i8> = (0..rows * cols).map(|_| (next() % 3) as i8 - 1).collect();
+        let w2: Vec<i8> = (0..rows * cols).map(|_| (next() % 3) as i8 - 1).collect();
+        let x: Vec<f32> = (0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02).collect();
+        (w, w2, x)
+    }
+
+    #[test]
+    fn builder_rejects_silu_mul_without_dual() {
+        let r = KernelBuilder::new("bad")
+            .stage(Stage::TernaryMatVec { group: 128 })
+            .stage(Stage::SiluMul)
+            .build();
+        assert!(matches!(r, Err(KeelError::BadStageOrder(_))));
+    }
+
+    #[test]
+    fn builder_rejects_late_norm_and_zero_group() {
+        let r = KernelBuilder::new("bad")
+            .stage(Stage::TernaryMatVec { group: 128 })
+            .stage(Stage::RmsNorm { eps: 1e-6 })
+            .build();
+        assert!(matches!(r, Err(KeelError::BadStageOrder(_))));
+        let r2 = KernelBuilder::new("bad2")
+            .stage(Stage::TernaryMatVec { group: 0 })
+            .build();
+        assert!(matches!(r2, Err(KeelError::BadGroup(0))));
+    }
+
+    #[test]
+    fn msl_is_specialized() {
+        let p = mlp_block_program();
+        let src = p.msl(12288, 5120);
+        assert!(src.contains("kernel void keel_mlp_block"));
+        assert!(src.contains("const uint COLS = 5120u"));
+        assert!(src.contains("const uint GROUP = 128u"));
+        assert!(src.contains("fused silu_mul"));
+    }
+
+    #[test]
+    fn q4_cpu_matches_hand_dequant() {
+        // Synthetic GGUF Q4_0 tensor, packed by hand in the test:
+        // rows=3, cols=64 (2 blocks/row), scales 0.0625 / 0.125
+        // (f16 bits 0x2C00 / 0x3000, both exact).
+        let (rows, cols) = (3usize, 64usize);
+        let nb = cols / 32;
+        let mut packed = vec![0u8; rows * nb * 18];
+        let mut ints = vec![0i32; rows * cols];
+        for r in 0..rows {
+            for b in 0..nb {
+                let base = (r * nb + b) * 18;
+                let d_bits: u16 = if (r + b) % 2 == 0 { 0x2C00 } else { 0x3000 };
+                packed[base..base + 2].copy_from_slice(&d_bits.to_le_bytes());
+                for i in 0..16 {
+                    let lo = ((r * 7 + b * 3 + i) % 16) as u8;
+                    let hi = ((r * 5 + b * 11 + i * 3) % 16) as u8;
+                    packed[base + 2 + i] = lo | (hi << 4);
+                    ints[r * cols + b * 32 + i] = lo as i32;
+                    ints[r * cols + b * 32 + i + 16] = hi as i32;
+                }
+            }
+        }
+        let x: Vec<f32> = (0..cols).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05).collect();
+        let p = q4_matvec_program();
+        assert!(p.describe().contains("q4_matvec"));
+        let y = p.run_cpu_q4(&x, None, &packed, rows, cols).unwrap();
+        for r in 0..rows {
+            let mut expect = 0f32;
+            for b in 0..nb {
+                let d = if (r + b) % 2 == 0 { 0.0625f32 } else { 0.125f32 };
+                for i in 0..32 {
+                    expect += d * (ints[r * cols + b * 32 + i] - 8) as f32 * x[b * 32 + i];
+                }
+            }
+            assert!(
+                (y[r] - expect).abs() < 1e-4,
+                "row {r}: got {} expect {expect}",
+                y[r]
+            );
+        }
+        // Shape discipline: cols not a multiple of 32 is rejected.
+        assert!(p.run_cpu_q4(&x, None, &packed, rows, 48).is_err());
+    }
+
+    #[test]
+    fn q4_msl_is_specialized() {
+        let p = q4_matvec_program();
+        let src = p.msl_q4(14336, 3840);
+        assert!(src.contains("kernel void keel_q4_matvec_q4"));
+        assert!(src.contains("120u")); // 3840/32 blocks, baked in
+        assert!(src.contains("2160ul")); // row stride bytes, baked in
+        assert!(src.contains("simd_sum"));
+    }
+
+    #[test]
+    fn q4k_and_q8_0_cpu_and_metal_match() {
+        // Synthetic Q4_K (rows=20 [non-mul-16!], cols=512 [2 blocks]) and Q8_0 (rows=20, cols=256 [8 blocks]).
+        let mut s: u64 = 0xdeadbeefcafebabe;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (rows, cols_k, cols_8) = (20usize, 512usize, 256usize);
+        let nb_k = cols_k / 256;
+        let mut w_q4k = vec![0u8; rows * nb_k * 144];
+        for r in 0..rows {
+            for b in 0..nb_k {
+                let base = (r * nb_k + b) * 144;
+                // f16 0.0625 (0x2C00), dmin 0.03125 (0x2800)
+                w_q4k[base..base + 2].copy_from_slice(&0x2C00u16.to_le_bytes());
+                w_q4k[base + 2..base + 4].copy_from_slice(&0x2800u16.to_le_bytes());
+                for i in 0..12 {
+                    w_q4k[base + 4 + i] = (next() & 0xFF) as u8;
+                }
+                for i in 0..128 {
+                    w_q4k[base + 16 + i] = (next() & 0xFF) as u8;
+                }
+            }
+        }
+        let nb_8 = cols_8 / 32;
+        let mut w_q8 = vec![0u8; rows * nb_8 * 34];
+        for r in 0..rows {
+            for b in 0..nb_8 {
+                let base = (r * nb_8 + b) * 34;
+                w_q8[base..base + 2].copy_from_slice(&0x2C00u16.to_le_bytes());
+                for i in 0..32 {
+                    w_q8[base + 2 + i] = ((next() % 200) as i32 - 100) as i8 as u8;
+                }
+            }
+        }
+        let k = 4usize;
+        let x_k: Vec<f32> = (0..k * cols_k).map(|i| ((i * 19 % 41) as f32 - 20.0) * 0.05).collect();
+        let x_8: Vec<f32> = (0..k * cols_8).map(|i| ((i * 23 % 37) as f32 - 18.0) * 0.05).collect();
+
+        let p4k = q4k_matvec_program();
+        let p8 = q8_0_matvec_program();
+        let mut ref_4k = Vec::new();
+        let mut ref_8 = Vec::new();
+        for p in 0..k {
+            let yk = p4k.run_cpu_q4k(&x_k[p * cols_k..(p + 1) * cols_k], None, &w_q4k, rows, cols_k).unwrap();
+            let y8 = p8.run_cpu_q8_0(&x_8[p * cols_8..(p + 1) * cols_8], None, &w_q8, rows, cols_8).unwrap();
+            // Verify CPU dequant agrees with run_cpu.
+            let mut row_f = vec![0f32; cols_k];
+            dequant_q4k_row(&w_q4k[0..nb_k * 144], &mut row_f);
+            let dot0: f32 = row_f.iter().zip(&x_k[p * cols_k..(p + 1) * cols_k]).map(|(a, b)| a * b).sum();
+            assert!((dot0 - yk[0]).abs() < 1e-3, "q4k dequant mismatch: {dot0} vs {}", yk[0]);
+            ref_4k.extend_from_slice(&yk);
+            ref_8.extend_from_slice(&y8);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use metal::*;
+            if let Some(dev) = Device::system_default() {
+                let q = dev.new_command_queue();
+                let run_msl = |src: &str, fn_name: &str, wb: &[u8], xb: &[f32], out_len: usize, grid: (usize, usize)| -> Vec<f32> {
+                    let lib = dev.new_library_with_source(src, &CompileOptions::new()).expect(fn_name);
+                    let f = lib.get_function(fn_name, None).expect(fn_name);
+                    let pipe = dev.new_compute_pipeline_state_with_function(&f).expect(fn_name);
+                    let bw = dev.new_buffer_with_data(wb.as_ptr() as *const _, wb.len() as u64, MTLResourceOptions::StorageModeShared);
+                    let bx = dev.new_buffer_with_data(xb.as_ptr() as *const _, (xb.len() * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let by = dev.new_buffer((out_len * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let cmd = q.new_command_buffer();
+                    let enc = cmd.new_compute_command_encoder();
+                    enc.set_compute_pipeline_state(&pipe);
+                    enc.set_buffer(0, Some(&bw), 0);
+                    enc.set_buffer(1, Some(&bx), 0);
+                    enc.set_buffer(2, Some(&by), 0);
+                    enc.dispatch_thread_groups(MTLSize::new(grid.0 as u64, 1, 1), MTLSize::new(grid.1 as u64, 1, 1));
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    let mut out = vec![0f32; out_len];
+                    unsafe { std::ptr::copy_nonoverlapping(by.contents() as *const f32, out.as_mut_ptr(), out_len); }
+                    out
+                };
+                let tr_lib = dev.new_library_with_source(MSL_F32_TO_F16_T, &CompileOptions::new()).expect("keel_f32_to_f16_t");
+                let tr_pipe = dev.new_compute_pipeline_state_with_function(&tr_lib.get_function("keel_f32_to_f16_t", None).unwrap()).expect("tr_pipe");
+                let run_msl_2d = |src: &str, fn_name: &str, wb: &[u8], xb: &[f32], out_len: usize, k_len: usize, grid: (usize, usize, usize)| -> Vec<f32> {
+                    let cols_in = xb.len() / k_len;
+                    let k_pad = (k_len + 63) & !63;
+                    let lib = dev.new_library_with_source(src, &CompileOptions::new()).expect(fn_name);
+                    let f = lib.get_function(fn_name, None).expect(fn_name);
+                    let pipe = dev.new_compute_pipeline_state_with_function(&f).expect(fn_name);
+                    let bw = dev.new_buffer_with_data(wb.as_ptr() as *const _, wb.len() as u64, MTLResourceOptions::StorageModeShared);
+                    let bx = dev.new_buffer_with_data(xb.as_ptr() as *const _, (xb.len() * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let bx_ht = dev.new_buffer((cols_in * k_pad * 2) as u64, MTLResourceOptions::StorageModePrivate);
+                    let by = dev.new_buffer((out_len * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let tr_dims = [k_len as u32, cols_in as u32, k_pad as u32];
+                    let kp = [k_len as u32, k_pad as u32];
+                    let cmd = q.new_command_buffer();
+                    let enc = cmd.new_compute_command_encoder();
+                    enc.set_compute_pipeline_state(&tr_pipe);
+                    enc.set_buffer(0, Some(&bx), 0);
+                    enc.set_buffer(1, Some(&bx_ht), 0);
+                    enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+                    enc.dispatch_thread_groups(MTLSize::new(cols_in.div_ceil(32) as u64, (k_pad / 32) as u64, 1), MTLSize::new(32, 8, 1));
+                    enc.set_compute_pipeline_state(&pipe);
+                    enc.set_buffer(0, Some(&bw), 0);
+                    enc.set_buffer(1, Some(&bx_ht), 0);
+                    enc.set_buffer(2, Some(&by), 0);
+                    enc.set_bytes(3, 8, kp.as_ptr() as *const _);
+                    enc.dispatch_thread_groups(MTLSize::new(grid.0 as u64, grid.1 as u64, 1), MTLSize::new(grid.2 as u64, 1, 1));
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    let mut out = vec![0f32; out_len];
+                    unsafe { std::ptr::copy_nonoverlapping(by.contents() as *const f32, out.as_mut_ptr(), out_len); }
+                    out
+                };
+
+                // Exact IEEE-754 f32 -> f16 -> f32 round-to-nearest-even helper to verify FP16-MMA kernels to <1e-3!
+                let round_f16 = |v: f32| -> f32 {
+                    let bits = v.to_bits();
+                    let sign = ((bits >> 16) & 0x8000) as u16;
+                    let exp = ((bits >> 23) & 0xFF) as i32;
+                    let mant = bits & 0x7F_FFFF;
+                    let h: u16 = if exp == 255 {
+                        sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 }
+                    } else if exp > 142 {
+                        sign | 0x7C00
+                    } else if exp < 113 {
+                        if exp < 102 {
+                            sign
+                        } else {
+                            let shift = (126 - exp) as u32;
+                            let m = (0x80_0000u32 | mant) >> shift;
+                            sign | (m as u16)
+                        }
+                    } else {
+                        let half_exp = ((exp - 112) as u16) << 10;
+                        let round = (mant + 0x0FFF + ((mant >> 13) & 1)) >> 13;
+                        sign | (half_exp + round as u16)
+                    };
+                    f16_bits_to_f32(h)
+                };
+
+                // Test Q4_K n=1 and batched k=2, 3, 4, 6, 32, 64 (non-multiple-of-16/64 rows!).
+                let y4k_1 = run_msl(&p4k.msl_q4k(rows, cols_k), "keel_q4k_matvec_q4k", &w_q4k, &x_k[..cols_k], rows, q4k_grid(rows));
+                let max_d1 = y4k_1.iter().zip(&ref_4k[..rows]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(max_d1 < 1e-3, "q4k n=1 gpu max_diff={max_d1}");
+                for &kk in &[2usize, 3, 4] {
+                    let y4k_b = run_msl(&p4k.msl_q4k_batch(rows, cols_k, kk), "keel_q4k_matvec_q4k_b", &w_q4k, &x_k[..kk * cols_k], kk * rows, q4k_batch_grid(rows, kk));
+                    let max_db = y4k_b.iter().zip(&ref_4k[..kk * rows]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    assert!(max_db < 1e-3, "q4k batch k={kk} gpu max_diff={max_db}");
+                }
+                let mut row_4k = vec![0f32; cols_k];
+                for &kk in &[6usize, 32, 64, 75] {
+                    let x_kk: Vec<f32> = (0..kk * cols_k).map(|i| ((i * 19 % 41) as f32 - 20.0) * 0.05).collect();
+                    let mut ref_kk = Vec::new();
+                    let mut ref_kk_f16 = Vec::new();
+                    let rb4k = nb_k * 144;
+                    for p in 0..kk {
+                        let xp = &x_kk[p * cols_k..(p + 1) * cols_k];
+                        ref_kk.extend_from_slice(&p4k.run_cpu_q4k(xp, None, &w_q4k, rows, cols_k).unwrap());
+                        for r in 0..rows {
+                            dequant_q4k_row(&w_q4k[r * rb4k..(r + 1) * rb4k], &mut row_4k);
+                            ref_kk_f16.push(row_4k.iter().zip(xp).map(|(&a, &b)| round_f16(a) * round_f16(b)).sum::<f32>());
+                        }
+                    }
+                    if kk >= 9 {
+                        let y4k_bk = run_msl_2d(&p4k.msl_q4k_batch(rows, cols_k, kk), "keel_q4k_matvec_q4k_b", &w_q4k, &x_kk, kk * rows, kk, mma_f16_grid_2d(rows, kk));
+                        let max_f16 = y4k_bk.iter().zip(&ref_kk_f16).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        assert!(max_f16 < 5e-2, "q4k batch k={kk} fp16-mma vs exact f16-ref max_diff={max_f16}");
+                    } else {
+                        let y4k_bk = run_msl(&p4k.msl_q4k_batch(rows, cols_k, kk), "keel_q4k_matvec_q4k_b", &w_q4k, &x_kk, kk * rows, q4k_batch_grid(rows, kk));
+                        let max_dbk = y4k_bk.iter().zip(&ref_kk).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        assert!(max_dbk < 1e-3, "q4k batch k={kk} sgmm gpu max_diff={max_dbk}");
+                    }
+                    if kk == 32 {
+                        let y4k_fp32 = run_msl(&p4k.msl_q4k_batch_ex(rows, cols_k, kk, false), "keel_q4k_matvec_q4k_b", &w_q4k, &x_kk, kk * rows, q4k_batch_grid(rows, kk));
+                        let max_fp32 = y4k_fp32.iter().zip(&ref_kk).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        assert!(max_fp32 < 1e-3, "q4k batch k=32 fp32 gpu max_diff={max_fp32}");
+                    }
+                }
+
+                // Test Q6_K batched k=6, k=32, k=64, k=75 (FP16-MMA 2D-grid and pure-FP32 paths on non-multiple-of-64 rows!).
+                let mut w_q6 = vec![0u8; rows * (cols_k / 256) * 210];
+                for i in 0..w_q6.len() { w_q6[i] = (next() & 0xFF) as u8; }
+                for r in 0..rows {
+                    for b in 0..(cols_k / 256) {
+                        let base = (r * (cols_k / 256) + b) * 210 + 208;
+                        w_q6[base..base + 2].copy_from_slice(&0x2C00u16.to_le_bytes());
+                    }
+                }
+                let p6k = q6k_matvec_program();
+                let mut row_tmp = vec![0f32; cols_k];
+                for &kk in &[6usize, 32, 64, 75] {
+                    let x_kk: Vec<f32> = (0..kk * cols_k).map(|i| ((i * 13 % 37) as f32 - 18.0) * 0.05).collect();
+                    let mut ref_6 = Vec::new();
+                    let mut ref_6_f16 = Vec::new();
+                    let rb6 = (cols_k / 256) * 210;
+                    for p in 0..kk {
+                        let xp = &x_kk[p * cols_k..(p + 1) * cols_k];
+                        for r in 0..rows {
+                            dequant_q6k_row(&w_q6[r * rb6..(r + 1) * rb6], &mut row_tmp);
+                            ref_6.push(row_tmp.iter().zip(xp).map(|(a, b)| a * b).sum::<f32>());
+                            ref_6_f16.push(row_tmp.iter().zip(xp).map(|(&a, &b)| round_f16(a) * round_f16(b)).sum::<f32>());
+                        }
+                    }
+                    if kk >= 9 {
+                        let y6_b = run_msl_2d(&p6k.msl_q6k_batch(rows, cols_k, 0.0, kk, false), "keel_q6k_matvec_q6k_b", &w_q6, &x_kk, kk * rows, kk, mma_f16_grid_2d(rows, kk));
+                        let max_f16 = y6_b.iter().zip(&ref_6_f16).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        assert!(max_f16 < 5e-2, "q6k batch k={kk} fp16-mma vs exact f16-ref max_diff={max_f16}");
+                    } else {
+                        let y6_b = run_msl(&p6k.msl_q6k_batch(rows, cols_k, 0.0, kk, false), "keel_q6k_matvec_q6k_b", &w_q6, &x_kk, kk * rows, q6k_batch_grid(rows, kk, false));
+                        let max_d6 = y6_b.iter().zip(&ref_6).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        assert!(max_d6 < 2e-3, "q6k batch k={kk} sgmm gpu max_diff={max_d6}");
+                    }
+                }
+
+                // Test Q8_0 n=1 and batched k=4, k=32, k=75!
+                let y8_1 = run_msl(&p8.msl_q8_0(rows, cols_8), "keel_q8_0_matvec_q8_0", &w_q8, &x_8[..cols_8], rows, q8_0_grid(rows));
+                let max_d81 = y8_1.iter().zip(&ref_8[..rows]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(max_d81 < 1e-3, "q8_0 n=1 gpu max_diff={max_d81}");
+                let y8_b = run_msl(&p8.msl_q8_0_batch(rows, cols_8, k), "keel_q8_0_matvec_q8_0_b", &w_q8, &x_8, k * rows, q8_0_batch_grid(rows, k));
+                let max_d8b = y8_b.iter().zip(&ref_8).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(max_d8b < 1e-3, "q8_0 batch k=4 gpu max_diff={max_d8b}");
+                let mut row_8 = vec![0f32; cols_8];
+                for &kk in &[32usize, 75] {
+                    let x_8_k: Vec<f32> = (0..kk * cols_8).map(|i| ((i * 23 % 47) as f32 - 23.0) * 0.04).collect();
+                    let mut ref_8_f16 = Vec::new();
+                    let rb8 = nb_8 * 34;
+                    for p in 0..kk {
+                        let xp = &x_8_k[p * cols_8..(p + 1) * cols_8];
+                        for r in 0..rows {
+                            dequant_q8_0_row(&w_q8[r * rb8..(r + 1) * rb8], &mut row_8);
+                            ref_8_f16.push(row_8.iter().zip(xp).map(|(&a, &b)| round_f16(a) * round_f16(b)).sum::<f32>());
+                        }
+                    }
+                    let y8_bk = run_msl_2d(&p8.msl_q8_0_batch(rows, cols_8, kk), "keel_q8_0_matvec_q8_0_b", &w_q8, &x_8_k, kk * rows, kk, mma_f16_grid_2d(rows, kk));
+                    let max_d8k = y8_bk.iter().zip(&ref_8_f16).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    assert!(max_d8k < 5e-2, "q8_0 batch k={kk} fp16-mma vs exact f16-ref max_diff={max_d8k}");
+                }
+
+                // Test Q4_0 batched k=32 and k=75 FP16-MMA (including non-multiple-of-64 cols=288!).
+                let cols_q4 = 288usize;
+                let nb_q4 = cols_q4 / 32;
+                let mut w_q4 = vec![0u8; rows * nb_q4 * 18];
+                for r in 0..rows {
+                    for b in 0..nb_q4 {
+                        let base = (r * nb_q4 + b) * 18;
+                        w_q4[base..base + 2].copy_from_slice(&0x2C00u16.to_le_bytes());
+                        for i in 0..16 { w_q4[base + 2 + i] = (next() & 0xFF) as u8; }
+                    }
+                }
+                let p4 = q4_matvec_program();
+                let mut row_q4 = vec![0f32; cols_q4];
+                for &kk in &[32usize, 75] {
+                    let x_4_k: Vec<f32> = (0..kk * cols_q4).map(|i| ((i * 17 % 43) as f32 - 21.0) * 0.04).collect();
+                    let mut ref_4_f16 = Vec::new();
+                    let rb4 = nb_q4 * 18;
+                    for p in 0..kk {
+                        let xp = &x_4_k[p * cols_q4..(p + 1) * cols_q4];
+                        for r in 0..rows {
+                            dequant_q4_0_row(&w_q4[r * rb4..(r + 1) * rb4], &mut row_q4);
+                            ref_4_f16.push(row_q4.iter().zip(xp).map(|(&a, &b)| round_f16(a) * round_f16(b)).sum::<f32>());
+                        }
+                    }
+                    let y4_bk = run_msl_2d(&p4.msl_q4_batch(rows, cols_q4, kk, false), "keel_q4_matvec_q4_b", &w_q4, &x_4_k, kk * rows, kk, mma_f16_grid_2d(rows, kk));
+                    let max_d4k = y4_bk.iter().zip(&ref_4_f16).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    assert!(max_d4k < 5e-2, "q4_0 batch k={kk} fp16-mma vs exact f16-ref max_diff={max_d4k}");
+                }
+
+                // Exact-multiple rows (rows=32) path too!
+                let (rows32, cols32) = (32usize, 512usize);
+                let mut w32 = vec![0u8; rows32 * (cols32 / 256) * 144];
+                for i in 0..w32.len() { w32[i] = (next() & 0xFF) as u8; }
+                for r in 0..rows32 {
+                    for b in 0..(cols32 / 256) {
+                        let base = (r * (cols32 / 256) + b) * 144;
+                        w32[base..base + 2].copy_from_slice(&0x2C00u16.to_le_bytes());
+                        w32[base + 2..base + 4].copy_from_slice(&0x2800u16.to_le_bytes());
+                    }
+                }
+                let r32 = p4k.run_cpu_q4k(&x_k[..cols32], None, &w32, rows32, cols32).unwrap();
+                let g32 = run_msl(&p4k.msl_q4k(rows32, cols32), "keel_q4k_matvec_q4k", &w32, &x_k[..cols32], rows32, q4k_grid(rows32));
+                let max_32 = g32.iter().zip(&r32).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(max_32 < 1e-3, "q4k rows=32 gpu max_diff={max_32}");
+
+                // Test Q5_K n=1, k=4, k=32 (FP32), k=75 (2D-grid FP16-MMA)!
+                let mut w_q5k = vec![0u8; rows * nb_k * 176];
+                for r in 0..rows {
+                    for b in 0..nb_k {
+                        let base = (r * nb_k + b) * 176;
+                        w_q5k[base..base + 2].copy_from_slice(&0x2C00u16.to_le_bytes());
+                        w_q5k[base + 2..base + 4].copy_from_slice(&0x2800u16.to_le_bytes());
+                        for i in 4..176 { w_q5k[base + i] = (next() & 0xFF) as u8; }
+                    }
+                }
+                let p5k = q5k_matvec_program();
+                let r5_1 = p5k.run_cpu_q5k(&x_k[..cols_k], &w_q5k, rows, cols_k).unwrap();
+                let g5_1 = run_msl(&p5k.msl_q5k(rows, cols_k), "keel_q5k_matvec_q5k", &w_q5k, &x_k[..cols_k], rows, q5k_grid(rows));
+                let max_51 = g5_1.iter().zip(&r5_1).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(max_51 < 2e-3, "q5k n=1 gpu max_diff={max_51}");
+                let mut r5_4 = Vec::new();
+                for p in 0..4 {
+                    r5_4.extend_from_slice(&p5k.run_cpu_q5k(&x_k[p * cols_k..(p + 1) * cols_k], &w_q5k, rows, cols_k).unwrap());
+                }
+                let g5_4 = run_msl(&p5k.msl_q5k_batch(rows, cols_k, 4), "keel_q5k_matvec_q5k_b", &w_q5k, &x_k[..4 * cols_k], 4 * rows, q5k_batch_grid(rows, 4));
+                let max_54 = g5_4.iter().zip(&r5_4).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(max_54 < 2e-3, "q5k batch k=4 gpu max_diff={max_54}");
+                let mut row_5k = vec![0f32; cols_k];
+                let rb5k = nb_k * 176;
+                for &kk in &[32usize, 75] {
+                    let x_kk: Vec<f32> = (0..kk * cols_k).map(|i| ((i * 19 % 41) as f32 - 20.0) * 0.04).collect();
+                    let mut ref_f32 = Vec::new();
+                    let mut ref_f16 = Vec::new();
+                    for p in 0..kk {
+                        let xp = &x_kk[p * cols_k..(p + 1) * cols_k];
+                        for r in 0..rows {
+                            dequant_q5k_row(&w_q5k[r * rb5k..(r + 1) * rb5k], &mut row_5k);
+                            ref_f32.push(row_5k.iter().zip(xp).map(|(a, b)| a * b).sum::<f32>());
+                            ref_f16.push(row_5k.iter().zip(xp).map(|(&a, &b)| round_f16(a) * round_f16(b)).sum::<f32>());
+                        }
+                    }
+                    let g5_mma = run_msl_2d(&p5k.msl_q5k_batch(rows, cols_k, kk), "keel_q5k_matvec_q5k_b", &w_q5k, &x_kk, kk * rows, kk, mma_f16_grid_2d(rows, kk));
+                    let max_5m = g5_mma.iter().zip(&ref_f16).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    assert!(max_5m < 5e-2, "q5k batch k={kk} fp16-mma max_diff={max_5m}");
+                    if kk == 32 {
+                        let g5_fp32 = run_msl(&p5k.msl_q5k_batch_ex(rows, cols_k, kk, false), "keel_q5k_matvec_q5k_b", &w_q5k, &x_kk, kk * rows, q5k_batch_grid(rows, kk));
+                        let max_5f = g5_fp32.iter().zip(&ref_f32).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        assert!(max_5f < 2e-3, "q5k batch k=32 fp32 max_diff={max_5f}");
+                    }
+                }
+
+                // Test F16 & BF16 n=1, k=4, k=32 (FP32), and k=75 (2D-grid FP16-MMA)!
+                let cols_f = 256usize;
+                let mut w_f16 = vec![0u8; rows * cols_f * 2];
+                let mut w_bf16 = vec![0u8; rows * cols_f * 2];
+                for i in 0..rows * cols_f {
+                    let v = (((next() % 200) as i32) - 100) as f32 * 0.015;
+                    // Encode F16 via round_f16 helper logic (use simple exact half values from table)
+                    let f32_bits = v.to_bits();
+                    let bf_bits = (f32_bits >> 16) as u16;
+                    w_bf16[2 * i..2 * i + 2].copy_from_slice(&bf_bits.to_le_bytes());
+                    let sign = ((f32_bits >> 16) & 0x8000) as u16;
+                    let exp = ((f32_bits >> 23) & 0xFF) as i32;
+                    let mant = f32_bits & 0x7F_FFFF;
+                    let h_bits = if exp < 113 { sign } else { sign | (((exp - 112) as u16) << 10) | ((mant >> 13) as u16) };
+                    w_f16[2 * i..2 * i + 2].copy_from_slice(&h_bits.to_le_bytes());
+                }
+                let pf16 = f16_matvec_program();
+                let pbf16 = bf16_matvec_program();
+                let x_f: Vec<f32> = (0..75 * cols_f).map(|i| ((i * 29 % 43) as f32 - 21.0) * 0.04).collect();
+                let rf16_1 = pf16.run_cpu_f16(&x_f[..cols_f], &w_f16, rows, cols_f).unwrap();
+                let gf16_1 = run_msl(&pf16.msl_f16(rows, cols_f), "keel_f16_matvec_f16", &w_f16, &x_f[..cols_f], rows, f16_grid(rows));
+                let max_f16_1 = gf16_1.iter().zip(&rf16_1).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(max_f16_1 < 1e-3, "f16 n=1 max_diff={max_f16_1}");
+                let rbf16_1 = pbf16.run_cpu_bf16(&x_f[..cols_f], &w_bf16, rows, cols_f).unwrap();
+                let gbf16_1 = run_msl(&pbf16.msl_bf16(rows, cols_f), "keel_bf16_matvec_bf16", &w_bf16, &x_f[..cols_f], rows, f16_grid(rows));
+                let max_bf16_1 = gbf16_1.iter().zip(&rbf16_1).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(max_bf16_1 < 1e-3, "bf16 n=1 max_diff={max_bf16_1}");
+
+                let mut rf16_4 = Vec::new();
+                let mut rbf16_4 = Vec::new();
+                for p in 0..4 {
+                    rf16_4.extend_from_slice(&pf16.run_cpu_f16(&x_f[p * cols_f..(p + 1) * cols_f], &w_f16, rows, cols_f).unwrap());
+                    rbf16_4.extend_from_slice(&pbf16.run_cpu_bf16(&x_f[p * cols_f..(p + 1) * cols_f], &w_bf16, rows, cols_f).unwrap());
+                }
+                let gf16_4 = run_msl(&pf16.msl_f16_batch_ex(rows, cols_f, 4, true), "keel_f16_matvec_f16_b", &w_f16, &x_f[..4 * cols_f], 4 * rows, f16_batch_grid(rows, 4));
+                assert!(gf16_4.iter().zip(&rf16_4).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) < 1e-3, "f16 k=4 mismatch");
+                let gbf16_4 = run_msl(&pbf16.msl_bf16_batch_ex(rows, cols_f, 4, true), "keel_bf16_matvec_bf16_b", &w_bf16, &x_f[..4 * cols_f], 4 * rows, f16_batch_grid(rows, 4));
+                assert!(gbf16_4.iter().zip(&rbf16_4).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) < 1e-3, "bf16 k=4 mismatch");
+
+                let mut rf16_75 = Vec::new();
+                let mut rbf16_75 = Vec::new();
+                for p in 0..75 {
+                    rf16_75.extend_from_slice(&pf16.run_cpu_f16(&x_f[p * cols_f..(p + 1) * cols_f], &w_f16, rows, cols_f).unwrap());
+                    rbf16_75.extend_from_slice(&pbf16.run_cpu_bf16(&x_f[p * cols_f..(p + 1) * cols_f], &w_bf16, rows, cols_f).unwrap());
+                }
+                let gf16_75 = run_msl_2d(&pf16.msl_f16_batch_ex(rows, cols_f, 75, true), "keel_f16_matvec_f16_b", &w_f16, &x_f, 75 * rows, 75, mma_f16_grid_2d(rows, 75));
+                assert!(gf16_75.iter().zip(&rf16_75).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) < 3e-2, "f16 k=75 mma mismatch");
+                let gbf16_75 = run_msl_2d(&pbf16.msl_bf16_batch_ex(rows, cols_f, 75, true), "keel_bf16_matvec_bf16_b", &w_bf16, &x_f, 75 * rows, 75, mma_f16_grid_2d(rows, 75));
+                assert!(gbf16_75.iter().zip(&rbf16_75).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) < 3e-2, "bf16 k=75 mma mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn msl_v1_is_simdgroup_specialized() {
+        let p = mlp_block_program();
+        let src = p.msl_v1(12288, 5120);
+        assert!(src.contains("kernel void keel_mlp_block_v1"));
+        assert!(src.contains("simd_sum(acc_a)"));
+        assert!(src.contains("uchar4"));
+        assert!(src.contains("thread_index_in_simdgroup"));
+        // A group size a 16-weight chunk could straddle must fall
+        // back to the exact scalar path.
+        let odd = KernelBuilder::new("odd")
+            .stage(Stage::TernaryMatVec { group: 24 })
+            .build()
+            .unwrap();
+        assert!(!odd.msl_v1(64, 5120).contains("uchar4"));
+    }
+
+    #[test]
+    fn msl_v2_is_threadgroup_tiled() {
+        let p = mlp_block_program();
+        let src = p.msl_v2(12288, 5120);
+        assert!(src.contains("kernel void keel_mlp_block_v2"));
+        assert!(src.contains("threadgroup float xs[5120]"));
+        assert!(src.contains("mem_threadgroup"));
+        assert!(src.contains("simdgroup_index_in_threadgroup"));
+        assert!(src.contains("uchar4"));
+    }
+
+    #[test]
+    fn msl_v3_is_branchless_tiled() {
+        let p = mlp_block_program();
+        let src = p.msl_v3(17408, 5120);
+        assert!(src.contains("kernel void keel_mlp_block_v3"));
+        assert!(src.contains("threadgroup float xs[5120]"));
+        assert!(src.contains("float(int((ba >> (r * 2u)) & 3u)) - 1.0f"));
+        assert!(src.contains("xs4"));
+        assert!(src.contains("red[16]"));
+        assert!(src.contains("j += 512u"));
+        assert!(!src.contains("{rpt"), "unresolved rpt placeholder");
+        let r8 = p.msl_v3_rpt(17408, 5120, 8);
+        assert!(r8.contains("red[8]") && r8.contains("j += 256u"));
+        // Non-vec4 programs fall back to the v2 lowering, never a
+        // broken v3.
+        let odd = KernelBuilder::new("odd")
+            .stage(Stage::TernaryMatVec { group: 24 })
+            .build()
+            .unwrap();
+        assert!(odd.msl_v3(64, 5120).contains("kernel void keel_odd_v2"));
+    }
+
+    #[test]
+    fn msl_v10_is_barrier_free_dual() {
+        let p = dual_silu_program();
+        let src = p.msl_v10();
+        assert!(src.contains("kernel void keel_dual_silu_v10"));
+        assert!(!src.contains("threadgroup_barrier"));
+        assert!(!src.contains("threadgroup float"));
+        assert!(!src.contains("threadgroup const"));
+        assert!(src.contains("simd_sum(qg0)"));
+        assert!(src.contains("simd_sum(qu0)"));
+        assert!(src.contains("keel_f16(w + prm.gs"));
+        assert!(src.contains("keel_f16(w + prm.ub"));
+        assert!(src.contains("(tg_ / (1.0f + exp(-tg_))) * tu_"));
+    }
+
+    #[test]
+    fn msl_v3_engine_uses_half_scales() {
+        let p = mlp_block_program();
+        let src = p.msl_v3_engine(17408, 5120, 32);
+        assert!(src.contains("kernel void keel_mlp_block_v3e"));
+        assert!(src.contains("device const half* scales_a"));
+        assert!(src.contains("device const half* scales_b"));
+        assert!(src.contains("const float sa = float(scales_a["));
+        assert!(src.contains("const float sb = float(scales_b["));
+        assert!(!src.contains("device const float* scales_a"));
+        assert!(!src.contains("device const float* scales_b"));
+    }
+
+    #[test]
+    fn msl_v4_is_two_rows_per_simdgroup() {
+        let p = mlp_block_program();
+        let src = p.msl_v4(17408, 5120);
+        assert!(src.contains("kernel void keel_mlp_block_v4"));
+        assert!(src.contains("rows_per_sg=2"));
+        assert!(src.contains("acc_a0") && src.contains("acc_a1"));
+        let odd = KernelBuilder::new("odd")
+            .stage(Stage::TernaryMatVec { group: 24 })
+            .build()
+            .unwrap();
+        // Fallback chain: v4 -> v3 -> v2 (v3 itself falls back when
+        // the vec4 conditions fail), so the odd program lands on v2.
+        assert!(odd.msl_v4(64, 5120).contains("kernel void keel_odd_v2"));
+    }
+
+    #[test]
+    fn msl_v5_uses_vector_dot() {
+        let p = mlp_block_program();
+        let src = p.msl_v5(17408, 5120);
+        assert!(src.contains("kernel void keel_mlp_block_v5"));
+        assert!(src.contains("dot(xs4[j0 / 4u + 0u], (float4(cd) - 1.0f) * sa)"));
+        assert!(src.contains("uint4(0u, 2u, 4u, 6u)"));
+        let odd = KernelBuilder::new("odd")
+            .stage(Stage::TernaryMatVec { group: 24 })
+            .build()
+            .unwrap();
+        // Fallback chain v5 -> v3 -> v2 for non-vec4 programs.
+        assert!(odd.msl_v5(64, 5120).contains("kernel void keel_odd_v2"));
+    }
+
+    #[test]
+    fn msl_v6_splits_cols() {
+        let p = mlp_block_program();
+        let src = p.msl_v6(17408, 5120);
+        assert!(src.contains("kernel void keel_mlp_block_v6"));
+        assert!(src.contains("threadgroup float xs[2560]"));
+        assert!(src.contains("split_cols=2"));
+    }
+
+    #[test]
+    fn msl_v7_prefetches() {
+        let p = mlp_block_program();
+        let src = p.msl_v7(17408, 5120);
+        assert!(src.contains("kernel void keel_mlp_block_v7"));
+        assert!(src.contains("prefetch=1"));
+        assert!(src.contains("ca_n"));
+    }
+
+    #[test]
+    fn msl_v8_uses_lut() {
+        let p = mlp_block_program();
+        let src = p.msl_v8(17408, 5120);
+        assert!(src.contains("kernel void keel_mlp_block_v8"));
+        assert!(src.contains("threadgroup float4 lut[256]"));
+        assert!(src.contains("lut_unpack=true"));
+        assert!(src.contains("lut[ca.x] * sa"));
+    }
+
+    #[test]
+    fn msl_v9_splits_row_across_simdgroups() {
+        let p = mlp_block_program();
+        let src = p.msl_v9(17408, 5120);
+        assert!(src.contains("kernel void keel_mlp_block_v9"));
+        assert!(src.contains("sg_per_row=2"));
+        assert!(src.contains("part_a[sg + 1u]"));
+    }
+
+    #[test]
+    fn fused_mlp_matches_unfused_composition() {
+        let (rows, cols, group) = (64usize, 256usize, 128usize);
+        let (wa, wb, x) = synthetic(rows, cols);
+        let norm_w: Vec<f32> = (0..cols).map(|i| 1.0 + (i % 7) as f32 * 0.01).collect();
+        let gpr = cols.div_ceil(group);
+        let scales_a: Vec<f32> = (0..rows * gpr).map(|i| 0.05 + (i % 5) as f32 * 0.01).collect();
+        let scales_b: Vec<f32> = (0..rows * gpr).map(|i| 0.04 + (i % 3) as f32 * 0.01).collect();
+        let prog = mlp_block_program();
+        let fused = prog
+            .run_cpu(&CpuInputs {
+                x: &x,
+                norm_w: Some(&norm_w),
+                packed_a: &kernels::pack_ternary(&wa),
+                scales_a: &scales_a,
+                packed_b: Some(&kernels::pack_ternary(&wb)),
+                scales_b: Some(&scales_b),
+                rows,
+                cols,
+            })
+            .unwrap();
+        // Unfused reference: the exact composition the fused kernel replaces.
+        let normed = kernels::rmsnorm(&x, &norm_w, 1e-6);
+        let gate = kernels::ternary_matvec(
+            &kernels::pack_ternary(&wa),
+            &scales_a,
+            &normed,
+            rows,
+            cols,
+            group,
+        );
+        let up = kernels::ternary_matvec(
+            &kernels::pack_ternary(&wb),
+            &scales_b,
+            &normed,
+            rows,
+            cols,
+            group,
+        );
+        let want = kernels::silu_mul(&gate, &up);
+        for (a, b) in fused.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-4, "fused {a} vs unfused {b}");
+        }
+    }
+
+    #[test]
+    fn single_matvec_matches_kernels() {
+        let (rows, cols, group) = (32usize, 128usize, 128usize);
+        let (wa, _, x) = synthetic(rows, cols);
+        let scales: Vec<f32> = vec![0.25; rows];
+        let prog = KernelBuilder::new("plain")
+            .stage(Stage::TernaryMatVec { group })
+            .build()
+            .unwrap();
+        let got = prog
+            .run_cpu(&CpuInputs {
+                x: &x,
+                norm_w: None,
+                packed_a: &kernels::pack_ternary(&wa),
+                scales_a: &scales,
+                packed_b: None,
+                scales_b: None,
+                rows,
+                cols,
+            })
+            .unwrap();
+        let want = kernels::ternary_matvec(
+            &kernels::pack_ternary(&wa),
+            &scales,
+            &x,
+            rows,
+            cols,
+            group,
+        );
+        for (a, b) in got.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "@underkeel/darwin-arm64",
+  "version": "0.1.0",
+  "description": "Apple Silicon (darwin-arm64) native Metal binary for Underkeel",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin/underkeel"
+  ]
+}

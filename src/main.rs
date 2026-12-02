@@ -1,0 +1,463 @@
+//! Underkeel CLI — Ollama-style local LLM runner & OpenAI-compatible server for Apple Silicon.
+
+use std::io::{self, BufRead, Write};
+use underkeel::core::KvFmt;
+use underkeel::engine::{GenerateOptions, UnderkeelEngine};
+use underkeel::eval::{run_eval_kl, run_eval_niah, run_eval_ppl, run_eval_shift, BUILTIN_CORPUS};
+use underkeel::registry::{list_local_models, pull_model, resolve_local, ALIASES};
+use underkeel::server::run_server;
+use underkeel::tokenizer::{ChatMessage, Tokenizer};
+
+fn print_help() {
+    println!(
+        r#"underkeel {} — Apple Silicon Metal LLM runtime (powered by Keel)
+
+USAGE:
+  underkeel run <model> [prompt] [options]    Run one-shot prompt or interactive chat
+  underkeel serve [options]                   Start OpenAI + Ollama compatible HTTP server
+  underkeel pull <model>                      Download a GGUF model from Hugging Face
+  underkeel list                              List local models & built-in aliases
+  underkeel bench <model> [options]           Benchmark decode & prefill throughput
+  underkeel eval <mode> <model> [options]     Researcher eval: ppl | kl | niah | shift | all
+  underkeel tokenize <model> <text>           Inspect native GGUF token IDs
+
+OPTIONS:
+  --max-tokens <n>      Max generated tokens (default: 512)
+  --temp <f>            Sampling temperature (default: 0.0 = exact greedy)
+  --top-p <f>           Nucleus sampling p (default: 0.95)
+  --top-k <n>           Top-k sampling (default: 40)
+  --repeat-penalty <f>  Repetition penalty (default: 1.0)
+  --ngram <k>           Enable zero-RAM lossless N-gram speculation (k=2..8)
+  --ctx <n>             Max context window (default: 4096)
+  --kv <fmt>            KV cache format: f32 (exact) | f16 (2x) | q8_0 (3.6x RAM savings)
+  --kv-f16              Shorthand for --kv f16
+  --compact             Auto-compact older conversation turns at 85% context
+  --json                Constrained RFC-8259 JSON-object output mode
+  --thinking            Enable Qwen3 <think> reasoning mode
+  --raw                 Send raw prompt without chat template
+  --host <addr>         Server bind host (default: 127.0.0.1)
+  --port <n>            Server port (default: 11434)
+  --model <model>       Preload a model when starting `serve`
+
+EXAMPLES:
+  underkeel pull qwen3:8b
+  underkeel run qwen3:8b "Explain Metal simdgroup matrices concisely."
+  underkeel run llama3.2:3b
+  underkeel serve --model qwen3:8b --port 11434"#,
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn main() {
+    // Enable Metal CORE defaults automatically for Gemma-4 too.
+    std::env::set_var("GEMMA_METAL", "1");
+    std::env::set_var("GEMMA_CORE", "1");
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 || matches!(args[1].as_str(), "-h" | "--help" | "help") {
+        print_help();
+        return;
+    }
+
+    match args[1].as_str() {
+        "-V" | "--version" | "version" => {
+            println!("underkeel {}", env!("CARGO_PKG_VERSION"));
+        }
+        "list" | "ls" => {
+            let locals = list_local_models();
+            println!("LOCAL MODELS ({}):", locals.len());
+            if locals.is_empty() {
+                println!("  (none found — run `underkeel pull qwen3:8b`)");
+            } else {
+                for m in &locals {
+                    println!(
+                        "  {:28} {:6.2} GB  [{:9}]  {}",
+                        m.name,
+                        m.size_bytes as f64 / 1e9,
+                        m.source,
+                        m.path.display()
+                    );
+                }
+            }
+            println!("\nBUILT-IN PULL ALIASES:");
+            for a in ALIASES {
+                println!("  {:16} {}", a.name, a.description);
+            }
+        }
+        "pull" => {
+            if args.len() < 3 {
+                eprintln!("Usage: underkeel pull <model-alias | hf:org/repo:file.gguf>");
+                std::process::exit(1);
+            }
+            if let Err(e) = pull_model(&args[2]) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "tokenize" => {
+            if args.len() < 4 {
+                eprintln!("Usage: underkeel tokenize <model> <text> [--no-bos]");
+                std::process::exit(1);
+            }
+            let path = resolve_local(&args[2]).unwrap_or_else(|| {
+                eprintln!("Model '{}' not found locally.", args[2]);
+                std::process::exit(1);
+            });
+            let add_bos = !args.iter().any(|a| a == "--no-bos");
+            let tok = Tokenizer::from_gguf(&path).expect("load tokenizer");
+            let ids = tok.encode(&args[3], add_bos, true);
+            println!("IDS {:?}", ids);
+            println!("DECODED {:?}", tok.decode(&ids, false));
+        }
+        "serve" => {
+            let mut host = "127.0.0.1".to_string();
+            let mut port: u16 = 11434;
+            let mut preload: Option<String> = None;
+            let mut max_ctx: usize = 4096;
+            let mut ngram_k: Option<usize> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--host" => { i += 1; host = args[i].clone(); }
+                    "--port" => { i += 1; port = args[i].parse().expect("--port"); }
+                    "--model" => { i += 1; preload = Some(args[i].clone()); }
+                    "--ctx" => { i += 1; max_ctx = args[i].parse().expect("--ctx"); }
+                    "--ngram" => { i += 1; ngram_k = Some(args[i].parse().expect("--ngram")); }
+                    "--kv" => { i += 1; std::env::set_var("UNDERKEEL_KV", &args[i]); }
+                    "--kv-f16" => { std::env::set_var("UNDERKEEL_KV", "f16"); }
+                    "--compact" => { std::env::set_var("UNDERKEEL_AUTO_COMPACT", "1"); }
+                    other => { eprintln!("Unknown flag: {other}"); std::process::exit(1); }
+                }
+                i += 1;
+            }
+            if let Err(e) = run_server(&host, port, preload.as_deref(), max_ctx, ngram_k) {
+                eprintln!("Server error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "bench" => {
+            if args.len() < 3 {
+                eprintln!("Usage: underkeel bench <model> [--gen 64] [--prompt-len 32] [--ngram 2] [--kv f32|f16|q8_0]");
+                std::process::exit(1);
+            }
+            let model_spec = &args[2];
+            let mut gen = 64usize;
+            let mut prompt_len = 5usize;
+            let mut ngram_k: Option<usize> = None;
+            let mut repeats = 2usize;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--gen" => { i += 1; gen = args[i].parse().expect("--gen"); }
+                    "--prompt-len" => { i += 1; prompt_len = args[i].parse().expect("--prompt-len"); }
+                    "--ngram" => { i += 1; ngram_k = Some(args[i].parse().expect("--ngram")); }
+                    "--repeats" => { i += 1; repeats = args[i].parse().expect("--repeats"); }
+                    "--kv" => { i += 1; std::env::set_var("UNDERKEEL_KV", &args[i]); }
+                    "--kv-f16" => { std::env::set_var("UNDERKEEL_KV", "f16"); }
+                    other => { eprintln!("Unknown flag: {other}"); std::process::exit(1); }
+                }
+                i += 1;
+            }
+            let path = resolve_local(model_spec).unwrap_or_else(|| {
+                eprintln!("Model '{model_spec}' not found locally. Run `underkeel pull {model_spec}`.");
+                std::process::exit(1);
+            });
+            let max_ctx = (prompt_len + gen + 128).max(512);
+            let t_load = std::time::Instant::now();
+            let mut eng = UnderkeelEngine::load(&path, model_spec, max_ctx).expect("load model");
+            println!(
+                "Loaded {} (arch={}, {:.2} GB) in {:.2}s",
+                eng.model_name,
+                eng.arch,
+                eng.weight_bytes as f64 / 1e9,
+                t_load.elapsed().as_secs_f64()
+            );
+            let seed_ids = eng.tokenizer.encode("The capital of France is", true, true);
+            let mut prompt_ids = Vec::with_capacity(prompt_len);
+            while prompt_ids.len() < prompt_len {
+                prompt_ids.push(seed_ids[prompt_ids.len() % seed_ids.len()]);
+            }
+            let mut best = 0.0f64;
+            for r in 0..repeats {
+                let (pf, dc, n) = eng.bench_n1(&prompt_ids, gen, ngram_k);
+                let tps = n as f64 / dc.max(1e-9);
+                best = best.max(tps);
+                println!(
+                    "  run[{r}] prompt={prompt_len} gen={n} prefill={:.1}ms decode={:.1}ms ({:.2} tok/s)",
+                    pf * 1e3,
+                    dc * 1e3,
+                    tps
+                );
+            }
+            println!("Best decode throughput: {:.2} tok/s", best);
+        }
+        "eval" => {
+            if args.len() < 4 {
+                eprintln!(
+                    "Usage: underkeel eval <ppl|kl|niah|shift|all> <model> [options]\n\
+                     Options:\n\
+                       --file <path>          Text file for `ppl` (default: built-in corpus)\n\
+                       --max-tokens <n>       Tokens for `ppl` (default: 512)\n\
+                       --prefix-len <n>       Prefill tokens for `kl` (default: 128)\n\
+                       --eval-tokens <n>      Scored tokens for `kl` (default: 32)\n\
+                       --lengths <a,b,c>      Token lengths for `niah` (default: 2048,4096,8192)\n\
+                       --depth <0..1>         Needle depth for `niah` (default: 0.5)\n\
+                       --ctx <n>              Window size for `shift` (default: 512)\n\
+                       --feed <n>             Overflow tokens for `shift` (default: 800)\n\
+                       --kv <f32|f16|q8_0>    KV cache format (default: f32 for ppl, q8_0 for niah/shift)"
+                );
+                std::process::exit(1);
+            }
+            let mode = args[2].as_str();
+            let model_spec = &args[3];
+            let mut file_path: Option<String> = None;
+            let mut max_tokens = 512usize;
+            let mut prefix_len = 128usize;
+            let mut eval_tokens = 32usize;
+            let mut lengths: Vec<usize> = vec![2048, 4096, 8192];
+            let mut depth = 0.5f64;
+            let mut shift_ctx = 512usize;
+            let mut shift_feed = 800usize;
+            let mut kv_override: Option<KvFmt> = None;
+            let mut i = 4;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--file" => { i += 1; file_path = Some(args[i].clone()); }
+                    "--max-tokens" => { i += 1; max_tokens = args[i].parse().expect("--max-tokens"); }
+                    "--prefix-len" => { i += 1; prefix_len = args[i].parse().expect("--prefix-len"); }
+                    "--eval-tokens" => { i += 1; eval_tokens = args[i].parse().expect("--eval-tokens"); }
+                    "--lengths" => {
+                        i += 1;
+                        lengths = args[i]
+                            .split(',')
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.trim().parse::<usize>().expect("--lengths"))
+                            .collect();
+                    }
+                    "--depth" => { i += 1; depth = args[i].parse().expect("--depth"); }
+                    "--ctx" => { i += 1; shift_ctx = args[i].parse().expect("--ctx"); }
+                    "--feed" => { i += 1; shift_feed = args[i].parse().expect("--feed"); }
+                    "--kv" => {
+                        i += 1;
+                        kv_override = Some(KvFmt::parse(&args[i]).unwrap_or_else(|| {
+                            eprintln!("Invalid --kv '{}': expected f32, f16, or q8_0", args[i]);
+                            std::process::exit(1);
+                        }));
+                    }
+                    other => { eprintln!("Unknown flag: {other}"); std::process::exit(1); }
+                }
+                i += 1;
+            }
+            let path = resolve_local(model_spec).unwrap_or_else(|| {
+                eprintln!("Model '{model_spec}' not found locally. Run `underkeel pull {model_spec}`.");
+                std::process::exit(1);
+            });
+            let corpus = match file_path {
+                Some(fp) => std::fs::read_to_string(&fp).expect("read --file"),
+                None => BUILTIN_CORPUS.to_string(),
+            };
+            match mode {
+                "ppl" => {
+                    let kv = kv_override.unwrap_or(KvFmt::F32);
+                    if let Err(e) = run_eval_ppl(&path, model_spec, &corpus, max_tokens, kv) {
+                        eprintln!("Eval error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                "kl" => {
+                    if let Err(e) = run_eval_kl(&path, model_spec, prefix_len, eval_tokens) {
+                        eprintln!("Eval error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                "niah" => {
+                    let kv = kv_override.unwrap_or(KvFmt::Q8_0);
+                    if let Err(e) = run_eval_niah(&path, model_spec, &lengths, depth, kv) {
+                        eprintln!("Eval error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                "shift" => {
+                    let kv = kv_override.unwrap_or(KvFmt::Q8_0);
+                    if let Err(e) = run_eval_shift(&path, model_spec, shift_ctx, shift_feed, kv) {
+                        eprintln!("Eval error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                "all" => {
+                    let _ = run_eval_ppl(&path, model_spec, &corpus, max_tokens, kv_override.unwrap_or(KvFmt::F32));
+                    println!();
+                    let _ = run_eval_kl(&path, model_spec, prefix_len, eval_tokens);
+                    println!();
+                    let _ = run_eval_niah(&path, model_spec, &lengths, depth, kv_override.unwrap_or(KvFmt::Q8_0));
+                    println!();
+                    let _ = run_eval_shift(&path, model_spec, shift_ctx, shift_feed, kv_override.unwrap_or(KvFmt::Q8_0));
+                }
+                other => {
+                    eprintln!("Unknown eval mode '{other}': expected ppl, kl, niah, shift, or all");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "run" => {
+            if args.len() < 3 {
+                eprintln!("Usage: underkeel run <model> [prompt] [options]");
+                std::process::exit(1);
+            }
+            let model_spec = &args[2];
+            let mut prompt_arg: Option<String> = None;
+            let mut opts = GenerateOptions::default();
+            let mut max_ctx = 4096usize;
+            let mut raw_mode = false;
+            let mut system_msg: Option<String> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--max-tokens" => { i += 1; opts.max_tokens = args[i].parse().expect("--max-tokens"); }
+                    "--temp" => { i += 1; opts.sampling.temperature = args[i].parse().expect("--temp"); }
+                    "--top-p" => { i += 1; opts.sampling.top_p = args[i].parse().expect("--top-p"); }
+                    "--top-k" => { i += 1; opts.sampling.top_k = args[i].parse().expect("--top-k"); }
+                    "--min-p" => { i += 1; opts.sampling.min_p = args[i].parse().expect("--min-p"); }
+                    "--repeat-penalty" => { i += 1; opts.sampling.repeat_penalty = args[i].parse().expect("--repeat-penalty"); }
+                    "--ngram" => { i += 1; opts.ngram_k = Some(args[i].parse().expect("--ngram")); }
+                    "--ctx" => { i += 1; max_ctx = args[i].parse().expect("--ctx"); }
+                    "--system" => { i += 1; system_msg = Some(args[i].clone()); }
+                    "--thinking" => { opts.thinking = true; }
+                    "--raw" => { raw_mode = true; }
+                    "--kv" => { i += 1; std::env::set_var("UNDERKEEL_KV", &args[i]); }
+                    "--kv-f16" => { std::env::set_var("UNDERKEEL_KV", "f16"); }
+                    "--compact" => { opts.auto_compact = true; }
+                    "--json" => { opts.json_mode = true; }
+                    other if other.starts_with("--") => {
+                        eprintln!("Unknown flag: {other}");
+                        std::process::exit(1);
+                    }
+                    text => {
+                        if let Some(ref mut p) = prompt_arg {
+                            p.push(' ');
+                            p.push_str(text);
+                        } else {
+                            prompt_arg = Some(text.to_string());
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let path = match resolve_local(model_spec) {
+                Some(p) => p,
+                None => {
+                    eprintln!("Model '{model_spec}' not found locally — pulling from Hugging Face...");
+                    match pull_model(model_spec) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("Error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            };
+            let t_load = std::time::Instant::now();
+            let mut eng = UnderkeelEngine::load(&path, model_spec, max_ctx).expect("load model");
+            eprintln!(
+                "[underkeel] ready: {} ({}, {:.2} GB) in {:.2}s",
+                eng.model_name,
+                eng.arch,
+                eng.weight_bytes as f64 / 1e9,
+                t_load.elapsed().as_secs_f64()
+            );
+
+            if let Some(prompt) = prompt_arg {
+                let mut stdout = io::stdout();
+                let rep = if raw_mode {
+                    eng.generate_stream(&prompt, &opts, |s| {
+                        let _ = stdout.write_all(s.as_bytes());
+                        let _ = stdout.flush();
+                        true
+                    })
+                } else {
+                    let mut msgs = Vec::new();
+                    if let Some(sys) = system_msg {
+                        msgs.push(ChatMessage { role: "system".into(), content: sys });
+                    }
+                    msgs.push(ChatMessage { role: "user".into(), content: prompt });
+                    eng.chat_stream(&msgs, &opts, |s| {
+                        let _ = stdout.write_all(s.as_bytes());
+                        let _ = stdout.flush();
+                        true
+                    })
+                };
+                println!();
+                let tps = rep.generated_tokens as f64 / rep.decode_s.max(1e-9);
+                eprintln!(
+                    "[underkeel] {} tok | {:.2} tok/s | prefill {:.0}ms (cache hits: {})",
+                    rep.generated_tokens,
+                    tps,
+                    rep.prefill_s * 1e3,
+                    rep.prefix_hits
+                );
+            } else {
+                // Interactive multi-turn REPL with automatic KV prefix caching!
+                println!("Interactive chat with {} (type /reset or /exit)\n", eng.model_name);
+                let mut messages: Vec<ChatMessage> = Vec::new();
+                if let Some(sys) = system_msg {
+                    messages.push(ChatMessage { role: "system".into(), content: sys });
+                }
+                let stdin = io::stdin();
+                let mut stdout = io::stdout();
+                loop {
+                    print!(">>> ");
+                    let _ = stdout.flush();
+                    let mut line = String::new();
+                    if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let input = line.trim();
+                    if input.is_empty() {
+                        continue;
+                    }
+                    if input == "/exit" || input == "/quit" {
+                        break;
+                    }
+                    if input == "/reset" {
+                        messages.clear();
+                        eng.reset();
+                        println!("[cleared conversation & KV cache]");
+                        continue;
+                    }
+                    if input == "/compact" {
+                        let (compacted, did) = eng.compact_messages_force(&messages);
+                        if did {
+                            messages = compacted;
+                            println!("[compacted earlier turns into summary & refreshed KV cache]");
+                        } else {
+                            println!("[need at least 4 turns to compact]");
+                        }
+                        continue;
+                    }
+                    messages.push(ChatMessage { role: "user".into(), content: input.to_string() });
+                    let rep = eng.chat_stream(&messages, &opts, |s| {
+                        let _ = stdout.write_all(s.as_bytes());
+                        let _ = stdout.flush();
+                        true
+                    });
+                    println!();
+                    let tps = rep.generated_tokens as f64 / rep.decode_s.max(1e-9);
+                    eprintln!(
+                        "[underkeel] {} tok | {:.2} tok/s | prefill {:.0}ms (kv hits: {}/{})\n",
+                        rep.generated_tokens,
+                        tps,
+                        rep.prefill_s * 1e3,
+                        rep.prefix_hits,
+                        rep.prompt_tokens
+                    );
+                    messages.push(ChatMessage { role: "assistant".into(), content: rep.text });
+                }
+            }
+        }
+        other => {
+            eprintln!("Unknown command: '{other}'\n");
+            print_help();
+            std::process::exit(1);
+        }
+    }
+}

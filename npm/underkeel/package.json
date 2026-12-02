@@ -1,0 +1,42 @@
+{
+  "name": "underkeel",
+  "version": "0.1.0",
+  "description": "High-throughput local LLM runtime & Keel Metal kernel compiler for Apple Silicon (Ollama & OpenAI compatible)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./index.mjs",
+      "types": "./index.d.ts"
+    }
+  },
+  "bin": {
+    "underkeel": "./bin/underkeel.js"
+  },
+  "files": [
+    "bin/underkeel.js",
+    "index.mjs",
+    "index.d.ts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "llm",
+    "ollama",
+    "metal",
+    "apple-silicon",
+    "gguf",
+    "openai",
+    "inference",
+    "local-ai",
+    "underkeel",
+    "keel"
+  ],
+  "optionalDependencies": {
+    "@underkeel/darwin-arm64": "0.1.0"
+  }
+}

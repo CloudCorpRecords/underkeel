@@ -1,0 +1,449 @@
+//! Unified Underkeel Engine wrapping both `GgufLlm` (Qwen3, Qwen2, Llama-3, Mistral, ...)
+//! and `gemma::GemmaModel` (Gemma-4) behind a single streaming, tokenizer-integrated API.
+
+use crate::core::KvFmt;
+use crate::gemma::{self, GemmaCache, GemmaModel};
+use crate::gguf::parse_typed;
+use crate::gguf_llm::GgufLlm;
+use crate::sampler::{Sampler, SamplingParams};
+use crate::tokenizer::{ChatMessage, StreamDecoder, Tokenizer};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct GenerateOptions {
+    pub max_tokens: usize,
+    pub sampling: SamplingParams,
+    pub thinking: bool,
+    pub ngram_k: Option<usize>,
+    pub stop_strings: Vec<String>,
+    pub auto_compact: bool,
+    pub json_mode: bool,
+}
+
+impl Default for GenerateOptions {
+    fn default() -> Self {
+        Self {
+            max_tokens: 512,
+            sampling: SamplingParams::greedy(),
+            thinking: false,
+            ngram_k: None,
+            stop_strings: Vec::new(),
+            auto_compact: false,
+            json_mode: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamReport {
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub prefix_hits: usize,
+    pub prefill_s: f64,
+    pub decode_s: f64,
+    pub text: String,
+    pub finish_reason: String,
+    pub compacted: bool,
+    pub kv_shifts: usize,
+}
+
+enum Backend {
+    Standard(GgufLlm),
+    Gemma4 {
+        model: GemmaModel,
+        cache: GemmaCache,
+        cached_tokens: Vec<u32>,
+    },
+}
+
+pub struct UnderkeelEngine {
+    pub model_name: String,
+    pub model_path: PathBuf,
+    pub arch: String,
+    pub weight_bytes: u64,
+    pub max_ctx: usize,
+    pub kv_fmt: KvFmt,
+    pub tokenizer: Tokenizer,
+    backend: Backend,
+}
+
+impl UnderkeelEngine {
+    pub fn load<P: AsRef<Path>>(path: P, model_name: &str, max_ctx: usize) -> std::io::Result<Self> {
+        Self::load_with_kv(path, model_name, max_ctx, KvFmt::from_env())
+    }
+
+    pub fn load_with_kv<P: AsRef<Path>>(
+        path: P,
+        model_name: &str,
+        max_ctx: usize,
+        kv_fmt: KvFmt,
+    ) -> std::io::Result<Self> {
+        let p = path.as_ref();
+        let mut f = File::open(p)?;
+        let hdr = parse_typed(&mut f)?;
+        let arch = hdr
+            .get("general.architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        drop(f);
+
+        let tokenizer = Tokenizer::from_gguf(p)?;
+        let max_ctx = max_ctx.max(256);
+        let (backend, weight_bytes, actual_kv_fmt) = if arch == "gemma4" {
+            // Ensure CORE Metal defaults are enabled for Gemma-4.
+            let m = GemmaModel::load(p.to_str().unwrap_or(""));
+            let cache = GemmaCache::with_max_ctx(m.cfg.layers, max_ctx);
+            let wb = std::fs::metadata(p).map(|md| md.len()).unwrap_or(0);
+            let gfmt = if kv_fmt == KvFmt::F16 { KvFmt::F16 } else { KvFmt::F32 };
+            (
+                Backend::Gemma4 {
+                    model: m,
+                    cache,
+                    cached_tokens: Vec::new(),
+                },
+                wb,
+                gfmt,
+            )
+        } else {
+            let mut llm = GgufLlm::load_with_kv(p, max_ctx, kv_fmt);
+            llm.prefix_cache = true;
+            let wb = llm.cfg.weight_bytes;
+            let fmt = llm.kv_fmt();
+            (Backend::Standard(llm), wb, fmt)
+        };
+
+        Ok(Self {
+            model_name: model_name.to_string(),
+            model_path: p.to_path_buf(),
+            arch,
+            weight_bytes,
+            max_ctx,
+            kv_fmt: actual_kv_fmt,
+            tokenizer,
+            backend,
+        })
+    }
+
+    pub fn as_standard_mut(&mut self) -> Option<&mut GgufLlm> {
+        match &mut self.backend {
+            Backend::Standard(llm) => Some(llm),
+            Backend::Gemma4 { .. } => None,
+        }
+    }
+
+    pub fn set_prefix_cache(&mut self, on: bool) {
+        if let Backend::Standard(ref mut llm) = self.backend {
+            llm.prefix_cache = on;
+        }
+    }
+
+    pub fn kv_shifts(&self) -> usize {
+        match &self.backend {
+            Backend::Standard(llm) => llm.kv_shifts,
+            Backend::Gemma4 { .. } => 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        match &mut self.backend {
+            Backend::Standard(llm) => llm.reset(),
+            Backend::Gemma4 { cache, cached_tokens, .. } => {
+                cache.len = 0;
+                cached_tokens.clear();
+            }
+        }
+    }
+
+    /// Summarize older middle turns of a multi-turn conversation using the loaded model,
+    /// preserving leading `system` messages + the last 2 turns, then resetting KV cleanly.
+    pub fn compact_messages_force(&mut self, messages: &[ChatMessage]) -> (Vec<ChatMessage>, bool) {
+        let sys_end = messages.iter().take_while(|m| m.role == "system").count();
+        let non_sys = &messages[sys_end..];
+        if non_sys.len() < 4 {
+            return (messages.to_vec(), false);
+        }
+        let keep_tail = 2usize.min(non_sys.len());
+        let middle = &non_sys[..non_sys.len() - keep_tail];
+        let tail = &non_sys[non_sys.len() - keep_tail..];
+
+        let mut transcript = String::new();
+        for m in middle {
+            transcript.push_str(&format!("{}: {}\n", m.role, m.content));
+        }
+        // Keep the compaction input well within the context window.
+        if transcript.len() > 8000 {
+            transcript.truncate(8000);
+        }
+        let sum_msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "You are a precise conversation compactor. Summarize concisely in bullet points, preserving every key fact, decision, number, identifier, and user preference.".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: format!("Summarize this earlier conversation:\n\n{transcript}"),
+            },
+        ];
+        self.reset();
+        let sum_opts = GenerateOptions {
+            max_tokens: 256,
+            sampling: SamplingParams::greedy(),
+            thinking: false,
+            ngram_k: None,
+            stop_strings: Vec::new(),
+            auto_compact: false,
+            json_mode: false,
+        };
+        let sum_prompt = self.tokenizer.format_chat(&sum_msgs, true, false);
+        let sum_ids = self.tokenizer.encode(&sum_prompt, false, true);
+        let sum_rep = self.generate_ids_stream(&sum_ids, &sum_opts, |_| true);
+        self.reset();
+
+        let mut out = Vec::with_capacity(sys_end + 1 + tail.len());
+        out.extend_from_slice(&messages[..sys_end]);
+        out.push(ChatMessage {
+            role: "system".into(),
+            content: format!("[Compacted earlier conversation summary]\n{}", sum_rep.text.trim()),
+        });
+        out.extend_from_slice(tail);
+        (out, true)
+    }
+
+    pub fn chat_stream<F>(&mut self, messages: &[ChatMessage], opts: &GenerateOptions, on_text: F) -> StreamReport
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut active_msgs: std::borrow::Cow<[ChatMessage]> = std::borrow::Cow::Borrowed(messages);
+        let mut compacted = false;
+        let formatted = self.tokenizer.format_chat(&active_msgs, true, opts.thinking);
+        let mut ids = self.tokenizer.encode(&formatted, false, true);
+        let threshold = (self.max_ctx * 85) / 100;
+        if opts.auto_compact && ids.len() >= threshold {
+            let (new_msgs, did) = self.compact_messages_force(&active_msgs);
+            if did {
+                compacted = true;
+                active_msgs = std::borrow::Cow::Owned(new_msgs);
+                let new_fmt = self.tokenizer.format_chat(&active_msgs, true, opts.thinking);
+                ids = self.tokenizer.encode(&new_fmt, false, true);
+            }
+        }
+        let mut rep = self.generate_ids_stream(&ids, opts, on_text);
+        rep.compacted = compacted;
+        rep
+    }
+
+    pub fn generate_stream<F>(&mut self, prompt: &str, opts: &GenerateOptions, on_text: F) -> StreamReport
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let ids = self.tokenizer.encode(prompt, true, true);
+        self.generate_ids_stream(&ids, opts, on_text)
+    }
+
+    pub fn generate_ids_stream<F>(
+        &mut self,
+        prompt_ids: &[u32],
+        opts: &GenerateOptions,
+        mut on_text: F,
+    ) -> StreamReport
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let stop_ids = self.tokenizer.stop_ids.clone();
+        let mut decoder = StreamDecoder::default();
+        let mut full_text = String::new();
+        let mut finish_reason = "length".to_string();
+
+        match &mut self.backend {
+            Backend::Standard(llm) => {
+                let shifts_before = llm.kv_shifts;
+                let tok = &self.tokenizer;
+                let json_vocab = if opts.json_mode { Some(tok.decoded_vocab_bytes()) } else { None };
+                let mut user_stopped = false;
+                let st = llm.generate_stream_ex(
+                    prompt_ids,
+                    opts.max_tokens,
+                    &opts.sampling,
+                    &stop_ids,
+                    opts.ngram_k,
+                    json_vocab,
+                    |id| {
+                        let piece = decoder.push(tok, id, true);
+                        if !piece.is_empty() {
+                            full_text.push_str(&piece);
+                            if !opts.stop_strings.is_empty()
+                                && opts.stop_strings.iter().any(|s| !s.is_empty() && full_text.ends_with(s))
+                            {
+                                user_stopped = true;
+                                return false;
+                            }
+                            if !on_text(&piece) {
+                                user_stopped = true;
+                                return false;
+                            }
+                        }
+                        true
+                    },
+                );
+                let tail = decoder.flush();
+                if !tail.is_empty() {
+                    full_text.push_str(&tail);
+                    let _ = on_text(&tail);
+                }
+                if user_stopped || st.tokens.len() < opts.max_tokens {
+                    finish_reason = "stop".to_string();
+                }
+                StreamReport {
+                    prompt_tokens: prompt_ids.len(),
+                    generated_tokens: st.tokens.len(),
+                    prefix_hits: llm.last_prefix_hits,
+                    prefill_s: st.prefill_s,
+                    decode_s: st.decode_s,
+                    text: full_text,
+                    finish_reason,
+                    compacted: false,
+                    kv_shifts: llm.kv_shifts.saturating_sub(shifts_before),
+                }
+            }
+            Backend::Gemma4 { model, cache, cached_tokens } => {
+                let prefix = &prompt_ids[..prompt_ids.len().saturating_sub(1)];
+                let lcp = cached_tokens
+                    .iter()
+                    .zip(prefix.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                cached_tokens.truncate(lcp);
+                cache.len = lcp;
+
+                let t0 = std::time::Instant::now();
+                // Batched prefill for remaining prefix tokens (k <= 64 via FP16-MMA!)
+                let rem_prefix = &prefix[lcp..];
+                let mut idx = 0usize;
+                while idx < rem_prefix.len() {
+                    let rem = rem_prefix.len() - idx;
+                    if rem >= 2 {
+                        let k = rem.min(64);
+                        if gemma::forward_core_batch_greedy(model, &rem_prefix[idx..idx + k], false, cache).is_some() {
+                            cached_tokens.extend_from_slice(&rem_prefix[idx..idx + k]);
+                            idx += k;
+                            continue;
+                        }
+                    }
+                    let _ = gemma::forward_core(model, rem_prefix[idx], cache);
+                    cached_tokens.push(rem_prefix[idx]);
+                    idx += 1;
+                }
+                let prefill_s = t0.elapsed().as_secs_f64();
+
+                let t1 = std::time::Instant::now();
+                let mut cur = *prompt_ids.last().unwrap_or(&2);
+                let mut history = prompt_ids.to_vec();
+                let mut gen_count = 0usize;
+                let mut sampler = Sampler::new(opts.sampling.clone());
+                let greedy = opts.sampling.is_greedy();
+                let json_vocab = if opts.json_mode { Some(self.tokenizer.decoded_vocab_bytes()) } else { None };
+                let mut json_fsm = if opts.json_mode { Some(crate::sampler::JsonConstraint::new()) } else { None };
+
+                while gen_count < opts.max_tokens {
+                    let pred = if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
+                        let Some(logits) = gemma::forward_core(model, cur, cache) else {
+                            break;
+                        };
+                        let id = sampler.sample_with_filter(&logits, &history, |cand| {
+                            vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
+                        });
+                        if let Some(bytes) = vb.get(id as usize) {
+                            fsm.advance(bytes);
+                        }
+                        id
+                    } else if greedy {
+                        if let Some(id) = gemma::forward_core_greedy(model, cur, cache) {
+                            id
+                        } else if let Some(logits) = gemma::forward_core(model, cur, cache) {
+                            crate::sampler::argmax(&logits)
+                        } else {
+                            break;
+                        }
+                    } else if let Some(logits) = gemma::forward_core(model, cur, cache) {
+                        sampler.sample(&logits, &history)
+                    } else {
+                        break;
+                    };
+                    cached_tokens.push(cur);
+                    if stop_ids.contains(&pred) {
+                        finish_reason = "stop".to_string();
+                        break;
+                    }
+                    gen_count += 1;
+                    history.push(pred);
+                    cur = pred;
+                    let piece = decoder.push(&self.tokenizer, pred, true);
+                    if !piece.is_empty() {
+                        full_text.push_str(&piece);
+                        if !opts.stop_strings.is_empty()
+                            && opts.stop_strings.iter().any(|s| !s.is_empty() && full_text.ends_with(s))
+                        {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                        if !on_text(&piece) {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                    }
+                    if json_fsm.as_ref().map(|f| f.is_done()).unwrap_or(false) {
+                        finish_reason = "stop".to_string();
+                        break;
+                    }
+                }
+                let tail = decoder.flush();
+                if !tail.is_empty() {
+                    full_text.push_str(&tail);
+                    let _ = on_text(&tail);
+                }
+                let decode_s = t1.elapsed().as_secs_f64();
+                StreamReport {
+                    prompt_tokens: prompt_ids.len(),
+                    generated_tokens: gen_count,
+                    prefix_hits: lcp,
+                    prefill_s,
+                    decode_s,
+                    text: full_text,
+                    finish_reason,
+                    compacted: false,
+                    kv_shifts: 0,
+                }
+            }
+        }
+    }
+
+    /// Run an isolated pure `n=1` decode benchmark (no streaming overhead) matching `llama-bench`.
+    pub fn bench_n1(&mut self, prompt_ids: &[u32], gen: usize, ngram_k: Option<usize>) -> (f64, f64, usize) {
+        self.reset();
+        match &mut self.backend {
+            Backend::Standard(llm) => {
+                let prev = llm.prefix_cache;
+                llm.prefix_cache = false;
+                let st = if let Some(nk) = ngram_k {
+                    llm.generate_spec_ngram(prompt_ids, gen, nk, true)
+                } else {
+                    llm.generate_n1(prompt_ids, gen, true)
+                };
+                llm.prefix_cache = prev;
+                (st.prefill_s, st.decode_s, st.tokens.len())
+            }
+            Backend::Gemma4 { .. } => {
+                let opts = GenerateOptions {
+                    max_tokens: gen,
+                    sampling: SamplingParams::greedy(),
+                    ngram_k,
+                    ..Default::default()
+                };
+                let rep = self.generate_ids_stream(prompt_ids, &opts, |_| true);
+                (rep.prefill_s, rep.decode_s, rep.generated_tokens)
+            }
+        }
+    }
+}
