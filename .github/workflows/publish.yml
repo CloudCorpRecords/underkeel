@@ -1,0 +1,36 @@
+name: Publish to npm
+on:
+  workflow_dispatch:
+  release:
+    types: [created]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Build native Metal binary (Apple Silicon)
+        run: cargo build --release --bin underkeel
+      - name: Test
+        run: cargo test --release
+      - name: Stage platform binary into npm package
+        run: |
+          cp target/release/underkeel npm/darwin-arm64/bin/underkeel
+          chmod +x npm/darwin-arm64/bin/underkeel
+          ./npm/darwin-arm64/bin/underkeel --version
+      - name: Publish platform package (@reneturcios/underkeel-darwin-arm64)
+        working-directory: npm/darwin-arm64
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish main package (@reneturcios/underkeel)
+        working-directory: npm/underkeel
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
