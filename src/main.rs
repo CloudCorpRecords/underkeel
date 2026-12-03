@@ -235,6 +235,59 @@ fn main() {
             }
             println!("Best decode throughput: {:.2} tok/s", best);
         }
+        "specverify" => {
+            // SPEC-VERIFY M1 (prototype harness): env-gated end to end.
+            if std::env::var("UNDERKEEL_SPEC_VERIFY").map(|v| v != "1").unwrap_or(true) {
+                eprintln!("specverify requires UNDERKEEL_SPEC_VERIFY=1");
+                std::process::exit(1);
+            }
+            if args.len() < 3 {
+                eprintln!("Usage: underkeel specverify <model> [--k 2] [--mode check|bench] [--prompt-len 128] [--passes 2] [--gen 64]");
+                std::process::exit(1);
+            }
+            let model_spec = &args[2];
+            let mut k = 2usize;
+            let mut mode = "check".to_string();
+            let mut prompt_len = 128usize;
+            let mut passes = 2usize;
+            let mut gen = 64usize;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--k" => { i += 1; k = args[i].parse().expect("--k"); }
+                    "--mode" => { i += 1; mode = args[i].clone(); }
+                    "--prompt-len" => { i += 1; prompt_len = args[i].parse().expect("--prompt-len"); }
+                    "--passes" => { i += 1; passes = args[i].parse().expect("--passes"); }
+                    "--gen" => { i += 1; gen = args[i].parse().expect("--gen"); }
+                    "--kv" => { i += 1; std::env::set_var("UNDERKEEL_KV", &args[i]); }
+                    other => { eprintln!("Unknown flag: {other}"); std::process::exit(1); }
+                }
+                i += 1;
+            }
+            let path = resolve_local(model_spec).unwrap_or_else(|| {
+                eprintln!("Model '{model_spec}' not found locally.");
+                std::process::exit(1);
+            });
+            let max_ctx = (prompt_len + gen + 128).max(512);
+            let mut eng = UnderkeelEngine::load(&path, model_spec, max_ctx).expect("load model");
+            println!("Loaded {} (arch={})", eng.model_name, eng.arch);
+            let seeds = [
+                "The capital of France is",
+                "In a shocking turn of events, the committee announced",
+                "The history of the steam engine begins in the first century",
+            ];
+            let mut prompts: Vec<Vec<u32>> = Vec::new();
+            for s in seeds {
+                let seed_ids = eng.tokenizer.encode(s, true, true);
+                let mut ids = Vec::with_capacity(prompt_len);
+                while ids.len() < prompt_len {
+                    ids.push(seed_ids[ids.len() % seed_ids.len()]);
+                }
+                prompts.push(ids);
+            }
+            eng.spec_verify_run(&prompts, k, &mode, passes, gen);
+        }
+
         "eval" => {
             if args.len() < 4 {
                 eprintln!(

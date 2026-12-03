@@ -2085,6 +2085,232 @@ impl GgufLlm {
     /// gate/up/down per expert, then a weighted combine and batched
     /// ResNorm. Returns the greedy prediction for the chunk's last token
     /// when `want_pred` is set.
+    /// SPEC-VERIFY M1 (prototype, 2026-12-03): batched-decode verify pass.
+    /// Runs the decode-shaped MoE layer stack over `toks.len()` positions in
+    /// ONE submit_encoder — GPU-side routing, no CPU grouping/readback —
+    /// and leaves every position's logits in `graph.logits` rows
+    /// [0..toks.len()). Env-gated: unless UNDERKEEL_SPEC_VERIFY=1 this
+    /// returns false with zero state change, and no stock path calls it.
+    /// On success advances `self.pos` by toks.len() (KV appended per
+    /// position by the StdPrep loop, exactly as sequential decode does).
+    pub fn forward_moe_verify(&mut self, toks: &[u32]) -> bool {
+        if std::env::var("UNDERKEEL_SPEC_VERIFY").map(|v| v != "1").unwrap_or(true) {
+            return false;
+        }
+        if toks.is_empty() || toks.len() > 8 || !self.moe_fused_ok() {
+            return false;
+        }
+        // The batched lm_head (indexed matvec) cannot apply a softcap;
+        // decline rather than diverge (Qwen3-MoE carries cap == 0.0).
+        match self.moe.as_ref().map(|p| &p.lm) {
+            Some(Op::Matvec { cap, .. }) if *cap == 0.0 => {}
+            _ => return false,
+        }
+        let t_n = toks.len();
+        self.ensure_capacity(t_n);
+        let start_pos = self.pos;
+        let hidden = self.cfg.hidden;
+        let eps = self.cfg.eps;
+        {
+            let GgufLlm { rt, graph, kv, moe, .. } = self;
+            let plan = moe.as_ref().expect("fused MoE");
+            let ff = plan.ff;
+            let n_expert = plan.n_expert;
+            let topk = plan.n_used;
+            let norm = plan.norm_topk;
+            let scale = if plan.weight_scale == 0.0 { 1.0 } else { plan.weight_scale };
+            // (graph base, graph row, batch base, batch row), in elems.
+            // Copied from prefill_moe_chunk: the plan buffers are allocated
+            // at batch capacity, so row t of a single-token Act lives at
+            // base + t * brow.
+            let mut qk_row = self.cfg.heads * self.cfg.hd + 2 * (self.cfg.kvh * self.cfg.hd);
+            if let Some(l0) = plan.layers.first() {
+                for op in &graph.ops[l0.ops_lo..l0.ops_hi] {
+                    if let Op::Matvec { y, out, .. } = op {
+                        if *y == plan.bqkv {
+                            qk_row = *out;
+                            break;
+                        }
+                    }
+                }
+            }
+            let q_dim = self.cfg.heads * self.cfg.hd;
+            let kv_dim = self.cfg.kvh * self.cfg.hd;
+            let table: [(Act, usize, Act, usize); 7] = [
+                (plan.bx, hidden, plan.bx, hidden),
+                (plan.bh, hidden, plan.bh, hidden),
+                (plan.bo, hidden, plan.bo, hidden),
+                (plan.ba, q_dim, plan.ba, q_dim),
+                (plan.bk_sep, kv_dim, plan.bk_sep, kv_dim),
+                (plan.bv_sep, kv_dim, plan.bv_sep, kv_dim),
+                (plan.bqkv, q_dim + 2 * kv_dim, plan.pq, qk_row),
+            ];
+            let map_off = |off: Act, t: usize| -> Act {
+                for (base, grow, bbase, brow) in table {
+                    if off >= base && off < base + (grow * 4) as u64 {
+                        return bbase + (t * brow * 4) as u64 + (off - base);
+                    }
+                }
+                off
+            };
+            rt.submit_encoder(|runtime, enc| {
+                assert!(
+                    runtime.encode_embed_b(enc, toks, plan.bx),
+                    "spec-verify embed failed"
+                );
+                for layer in &plan.layers {
+                    let seg = &graph.ops[layer.ops_lo..layer.ops_hi];
+                    for op in seg {
+                        match op {
+                            Op::RmsNorm { x, y, w, n, eps, .. } => {
+                                assert!(
+                                    runtime.encode_rms_b(enc, *x, *y, *w, *n, *eps, t_n),
+                                    "spec-verify batch rms failed"
+                                );
+                            }
+                            Op::Matvec { w, x, y, inn, out, cap, .. } => {
+                                let yb = if *y == plan.bqkv { plan.pq } else { *y };
+                                match w.fmt {
+                                    Fmt::Q4_K => runtime.encode_q4k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                    Fmt::Q6_K => runtime.encode_q6k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64, false),
+                                    Fmt::Q5_K => runtime.encode_q5k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                    Fmt::Q8_0 => runtime.encode_q8_0_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                    _ => unreachable!("spec-verify segment matvec fmt escaped the batch classifier"),
+                                }
+                                let _ = cap;
+                            }
+                            Op::AddBias { v, b, n } => {
+                                assert!(
+                                    runtime.encode_addbias_b(enc, *v, *b, *n, t_n),
+                                    "spec-verify batch addbias failed"
+                                );
+                            }
+                            Op::StdPrep { .. } => {
+                                // Decode-exact per-token prep (norm/rope/
+                                // KV append at start_pos + t), NOT the
+                                // batched std_prep_b: the correctness gate
+                                // compares against sequential decode.
+                                for t in 0..t_n {
+                                    let mut o2 = op.clone();
+                                    if let Op::StdPrep { q, k: kk, v, .. } = &mut o2 {
+                                        *q = map_off(*q, t);
+                                        *kk = map_off(*kk, t);
+                                        *v = map_off(*v, t);
+                                    }
+                                    runtime.encode_op(enc, &o2, kv, start_pos + t);
+                                }
+                            }
+                            Op::Attn { .. } => {
+                                // Decode-exact per-token attention.
+                                for t in 0..t_n {
+                                    let mut o2 = op.clone();
+                                    if let Op::Attn { q, k: kk, v, out, .. } = &mut o2 {
+                                        *q = map_off(*q, t);
+                                        *kk = map_off(*kk, t);
+                                        *v = map_off(*v, t);
+                                        *out = map_off(*out, t);
+                                    }
+                                    runtime.encode_op(enc, &o2, kv, start_pos + t);
+                                }
+                            }
+                            Op::ResNorm { bf, bx, bh, wnext, n, eps } => {
+                                assert!(
+                                    runtime.encode_resnorm_b(enc, *bf, *bx, *bh, *wnext, *n, *eps, t_n),
+                                    "spec-verify batch resnorm failed"
+                                );
+                            }
+                            _ => unreachable!("spec-verify segment op escaped the batch classifier"),
+                        }
+                    }
+                    let router = layer.router_w.expect("F32 router");
+                    assert!(
+                        runtime.encode_moe_route_b(
+                            enc,
+                            router.off,
+                            plan.bh,
+                            plan.prouter,
+                            plan.pbids,
+                            plan.pbscales,
+                            n_expert,
+                            hidden,
+                            topk,
+                            norm,
+                            scale,
+                            t_n,
+                        ),
+                        "spec-verify route_b failed"
+                    );
+                    // Experts per row, decode-style indexed kernels, no
+                    // gather/grouping: slot reads are (row, topk) pairs.
+                    for t in 0..t_n {
+                        let bids_t = plan.pbids + (t * topk * 4) as u64;
+                        let scales_t = plan.pbscales + (t * topk * 4) as u64;
+                        let bh_t = plan.bh + (t * hidden * 4) as u64;
+                        let bm_t = plan.bm + (t * topk * ff * 4) as u64;
+                        let bo_t = plan.bo + (t * hidden * 4) as u64;
+                        let pgo_t = plan.pgo + (t * topk * hidden * 4) as u64;
+                        runtime.encode_q4k_dual_indexed(
+                            enc, layer.gate.off, layer.up.off, bids_t, bh_t, bm_t, ff, hidden, topk,
+                        );
+                        match layer.down.fmt {
+                            Fmt::Q4_K => runtime.encode_q4k_indexed(
+                                enc, layer.down.off, bids_t, bm_t, pgo_t, hidden, ff, topk, ff as u64,
+                            ),
+                            Fmt::Q6_K => runtime.encode_q6k_indexed(
+                                enc, layer.down.off, bids_t, bm_t, pgo_t, hidden, ff, topk, ff as u64,
+                                crate::keel::q6k_repack_enabled(),
+                            ),
+                            _ => unreachable!("spec-verify down fmt escaped moe_fused_ok"),
+                        }
+                        runtime.encode_moe_fma0(enc, bo_t, pgo_t, scales_t, hidden, topk);
+                        runtime.encode_op(
+                            enc,
+                            &Op::ResNorm {
+                                bf: bo_t,
+                                bx: plan.bx + (t * hidden * 4) as u64,
+                                bh: bh_t,
+                                wnext: layer.next_norm,
+                                n: hidden,
+                                eps,
+                            },
+                            kv,
+                            start_pos + t,
+                        );
+                    }
+                }
+                // lm_head for every position (batched indexed matvec into
+                // graph.logits rows; pz = all-zero expert ids).
+                if let Op::Matvec { w, inn, out, .. } = &plan.lm {
+                    match w.fmt {
+                        Fmt::Q4_K => runtime.encode_q4k_indexed(enc, w.off, plan.pz, plan.bh, graph.logits, *out, *inn, t_n, *inn as u64),
+                        Fmt::Q6_K => runtime.encode_q6k_indexed(enc, w.off, plan.pz, plan.bh, graph.logits, *out, *inn, t_n, *inn as u64, false),
+                        Fmt::Q5_K => runtime.encode_q5k_indexed(enc, w.off, plan.pz, plan.bh, graph.logits, *out, *inn, t_n, *inn as u64),
+                        Fmt::Q8_0 => runtime.encode_q8_0_indexed(enc, w.off, plan.pz, plan.bh, graph.logits, *out, *inn, t_n, *inn as u64),
+                        _ => unreachable!("spec-verify lm_head fmt escaped the batch classifier"),
+                    }
+                }
+            });
+        }
+        self.pos += t_n;
+        true
+    }
+
+    /// SPEC-VERIFY M1 harness: run a verify pass and read back every
+    /// position's logits (graph.logits rows).
+    pub fn spec_verify_logits(&mut self, toks: &[u32]) -> Option<Vec<Vec<f32>>> {
+        if !self.forward_moe_verify(toks) {
+            return None;
+        }
+        let vocab = self.graph.vocab;
+        let base = self.graph.logits;
+        let mut rows = Vec::with_capacity(toks.len());
+        for t in 0..toks.len() {
+            rows.push(self.rt.act_slice(base + (t * vocab * 4) as u64, vocab).to_vec());
+        }
+        Some(rows)
+    }
+
+
     fn prefill_moe_chunk(&mut self, tokens: &[u32], want_pred: bool) -> Option<u32> {
         let t_n = tokens.len();
         let hidden = self.cfg.hidden;

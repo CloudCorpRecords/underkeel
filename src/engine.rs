@@ -479,6 +479,153 @@ impl UnderkeelEngine {
         }
     }
 
+    /// SPEC-VERIFY M1 harness (prototype, env-gated by the engine path
+    /// itself): mode "check" compares batched-verify logits against
+    /// sequential decode per position; mode "bench" replays a recorded
+    /// greedy stream through verify passes and reports per-round wall +
+    /// implied GB/s on the litmus union-bytes accounting.
+    pub fn spec_verify_run(
+        &mut self,
+        prompts: &[Vec<u32>],
+        k: usize,
+        mode: &str,
+        passes: usize,
+        gen: usize,
+    ) {
+        fn argmax(l: &[f32]) -> u32 {
+            let mut bi = 0u32;
+            let mut bv = f32::NEG_INFINITY;
+            for (i, &v) in l.iter().enumerate() {
+                if v > bv {
+                    bv = v;
+                    bi = i as u32;
+                }
+            }
+            bi
+        }
+        fn kl_psq(p: &[f32], q: &[f32]) -> f64 {
+            let mxp = p.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mxq = q.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sp = 0f64;
+            let mut sq = 0f64;
+            for i in 0..p.len() {
+                sp += (p[i] - mxp).exp() as f64;
+                sq += (q[i] - mxq).exp() as f64;
+            }
+            let mut kl = 0f64;
+            for i in 0..p.len() {
+                let pi = ((p[i] - mxp).exp() as f64 / sp).max(1e-12);
+                let qi = ((q[i] - mxq).exp() as f64 / sq).max(1e-12);
+                kl += pi * (pi.ln() - qi.ln());
+            }
+            kl
+        }
+        let llm = match &mut self.backend {
+            Backend::Standard(llm) => llm,
+            _ => {
+                eprintln!("specverify: standard (GGUF) backend only");
+                return;
+            }
+        };
+        if mode == "check" {
+            for (pi, prompt) in prompts.iter().enumerate() {
+                let cur = *prompt.last().expect("prompt");
+                // Sequential reference: feed cur, then the greedy chain.
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                let mut inputs: Vec<u32> = vec![cur];
+                let mut seq_rows: Vec<Vec<f32>> = Vec::with_capacity(k);
+                for i in 0..k {
+                    let l = llm.forward_logits(inputs[i]).to_vec();
+                    if inputs.len() < k {
+                        inputs.push(argmax(&l));
+                    }
+                    seq_rows.push(l);
+                }
+                // Batched verify over the same inputs.
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                let ver_rows = match llm.spec_verify_logits(&inputs) {
+                    Some(r) => r,
+                    None => {
+                        println!("check prompt[{pi}] k={k}: VERIFY DECLINED (gate/fused/cap)");
+                        continue;
+                    }
+                };
+                for i in 0..k {
+                    let (a, b) = (&seq_rows[i], &ver_rows[i]);
+                    let (aa, ab) = (argmax(a), argmax(b));
+                    let mut maxd = 0f32;
+                    for j in 0..a.len() {
+                        maxd = maxd.max((a[j] - b[j]).abs());
+                    }
+                    println!(
+                        "check prompt[{pi}] k={k} pos[{i}]: argmax seq={aa} ver={ab} agree={} max|dlogit|={:.6} KL(seq||ver)={:.8}",
+                        aa == ab,
+                        maxd,
+                        kl_psq(a, b)
+                    );
+                }
+            }
+        } else if mode == "bench" {
+            let prompt = &prompts[0];
+            let cur = *prompt.last().expect("prompt");
+            // Record a real greedy input stream from sequential decode.
+            llm.reset();
+            llm.prefill(&prompt[..prompt.len() - 1], true);
+            let mut stream: Vec<u32> = vec![cur];
+            while stream.len() < gen {
+                let l = llm.forward_logits(*stream.last().unwrap()).to_vec();
+                stream.push(argmax(&l));
+            }
+            stream.truncate(gen);
+            let union_gb = match k {
+                1 => 2.01f64,
+                2 => 3.07,
+                4 => 4.98,
+                _ => 0.891 + 128.0 * (1.0 - (1.0f64 - 8.0 / 128.0).powi(k as i32)) * (1.097 / 8.0),
+            };
+            let slot_gb = 0.891 + (k * 8) as f64 * (1.097 / 8.0);
+            let mut all_ms: Vec<f64> = Vec::new();
+            for p in 0..passes {
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                let mut pass_ms: Vec<f64> = Vec::new();
+                for chunk in stream.chunks(k) {
+                    let t0 = std::time::Instant::now();
+                    let ok = llm.forward_moe_verify(chunk);
+                    let dt = t0.elapsed().as_secs_f64() * 1e3;
+                    assert!(ok, "spec-verify declined mid-bench");
+                    pass_ms.push(dt);
+                }
+                pass_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med = pass_ms[pass_ms.len() / 2];
+                println!(
+                    "bench pass[{p}] k={k}: rounds={} median={:.3} ms  union {:.1} GB/s  slot {:.1} GB/s  min={:.3} max={:.3}",
+                    pass_ms.len(),
+                    med,
+                    union_gb / (med / 1e3),
+                    slot_gb / (med / 1e3),
+                    pass_ms[0],
+                    pass_ms[pass_ms.len() - 1]
+                );
+                all_ms.extend(pass_ms);
+            }
+            all_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = all_ms[all_ms.len() / 2];
+            println!(
+                "bench ALL k={k}: rounds={} median={:.3} ms  union {:.1} GB/s  slot {:.1} GB/s",
+                all_ms.len(),
+                med,
+                union_gb / (med / 1e3),
+                slot_gb / (med / 1e3)
+            );
+        } else {
+            eprintln!("specverify: unknown mode {mode} (check|bench)");
+        }
+    }
+
+
     /// Run an isolated pure `n=1` decode benchmark (no streaming overhead) matching `llama-bench`.
     pub fn bench_n1(&mut self, prompt_ids: &[u32], gen: usize, ngram_k: Option<usize>) -> (f64, f64, usize) {
         self.reset();
