@@ -704,6 +704,44 @@ struct MoePlan {
 }
 
 #[cfg(target_os = "macos")]
+/// ROUND16 (harness-only): BARE-probe sample store, filled by
+/// Runtime::submit_encoder under UNDERKEEL_BARE_PROBE.
+pub static PROBE_SAMPLES: std::sync::Mutex<Vec<(f64, f64, f64)>> =
+    std::sync::Mutex::new(Vec::new());
+pub fn probe_push(enc: f64, wall: f64, span: f64) {
+    if let Ok(mut v) = PROBE_SAMPLES.lock() {
+        v.push((enc, wall, span));
+    }
+}
+pub fn probe_dump(label: &str) {
+    let v = PROBE_SAMPLES.lock().map(|v| v.clone()).unwrap_or_default();
+    if v.is_empty() {
+        eprintln!("[bare-probe] {label}: no samples");
+        return;
+    }
+    let q = |mut xs: Vec<f64>| -> (f64, f64, f64, f64) {
+        if xs.is_empty() {
+            return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        }
+        xs.retain(|x| x.is_finite());
+        if xs.is_empty() {
+            return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = xs.len();
+        let mean = xs.iter().sum::<f64>() / n as f64;
+        (mean * 1e3, xs[n / 2] * 1e3, xs[((n * 95) / 100).min(n - 1)] * 1e3, xs[n - 1] * 1e3)
+    };
+    let enc = q(v.iter().map(|s| s.0).collect());
+    let wall = q(v.iter().map(|s| s.1).collect());
+    let span = q(v.iter().map(|s| s.2).filter(|x| *x >= 0.0).collect());
+    let over = q(v.iter().map(|s| s.1 - s.2.max(0.0)).collect());
+    eprintln!("[bare-probe] {label} n={} enc ms mean/p50/p95/max {:.3}/{:.3}/{:.3}/{:.3}", v.len(), enc.0, enc.1, enc.2, enc.3);
+    eprintln!("[bare-probe] {label} wall ms mean/p50/p95/max {:.3}/{:.3}/{:.3}/{:.3}", wall.0, wall.1, wall.2, wall.3);
+    eprintln!("[bare-probe] {label} gpuspan ms mean/p50/p95/max {:.3}/{:.3}/{:.3}/{:.3}", span.0, span.1, span.2, span.3);
+    eprintln!("[bare-probe] {label} overhead(wall-span) ms mean/p50/p95/max {:.3}/{:.3}/{:.3}/{:.3}", over.0, over.1, over.2, over.3);
+}
+
 pub struct GgufLlm {
     pub cfg: LlmConfig,
     pub vocab_strs: Vec<String>,
@@ -1532,7 +1570,7 @@ impl GgufLlm {
                 "MoE embed failed"
             );
             for layer in &plan.layers {
-                if abl != "noattn" && abl != "bare" {
+                if abl != "noattn" && !abl.starts_with("bare") {
                     let layer_ops = &graph.ops[layer.ops_lo..layer.ops_hi];
                     let mut oi = 0usize;
                     while oi < layer_ops.len() {
@@ -1577,7 +1615,7 @@ impl GgufLlm {
                 }
                 let router = layer.router_w.expect("F32 router");
                 let mut use_sel = false;
-                if abl != "noroute" {
+                if abl != "noroute" && abl != "bare3" {
                 // ROUND12 (copy-only): UNDERKEEL_ROUTE_FUSED=1 encodes
                 // dot + top-k selection as ONE dispatch (last-TG
                 // epilogue). Default off until benched.
@@ -1653,7 +1691,7 @@ impl GgufLlm {
                 // Selected experts share one grid. Slot s of each activation
                 // is a contiguous vector, so gate and up must not overlap.
                 let up_base = plan.bgu + (k * ff * 4) as u64;
-                if abl != "noexperts" && abl != "bare" && abl != "noexp_nolm" {
+                if abl != "noexperts" && !abl.starts_with("bare") && abl != "noexp_nolm" {
                 // ROUND15 (harness-only): experts sub-split skips --
                 // nogateup | nodown | nodownq6k | nodownq4k. Timing-only;
                 // skipped stages read stale buffers, output is garbage.
@@ -1702,10 +1740,10 @@ impl GgufLlm {
                 // ROUND6 v2 (copy-only): FMA overwrites bacc (no Zero op
                 // needed), then the stock ResNorm. Combine-norm single-TG
                 // fusion was a measured net loss (see Round 6 report).
-                if abl != "nofma" {
+                if abl != "nofma" && abl != "bare2" && abl != "bare3" {
                 runtime.encode_moe_fma0(enc, plan.bacc, plan.bo, plan.bscales, hidden, k);
                 }
-                if abl != "nofma" && abl != "noresnorm" {
+                if abl != "nofma" && abl != "noresnorm" && abl != "bare2" && abl != "bare3" {
                 runtime.encode_op(
                     enc,
                     &Op::ResNorm {
@@ -1908,6 +1946,9 @@ impl GgufLlm {
     }
 
     pub fn reset_timing_stats(&mut self) {
+        if let Ok(mut v) = PROBE_SAMPLES.lock() {
+            v.clear();
+        }
         self.rt.stat_enc = 0.0;
         self.rt.stat_wall = 0.0;
         self.rt.stat_n = 0;
@@ -2489,6 +2530,9 @@ impl GgufLlm {
                 cur = pred;
             }
             let decode_s = t1.elapsed().as_secs_f64();
+            if std::env::var("UNDERKEEL_BARE_PROBE").is_ok() {
+                probe_dump("decode");
+            }
             if std::env::var("UNDERKEEL_DEBUG").is_ok() {
                 let (enc, wall, n) = self.timing_stats();
                 eprintln!(

@@ -8339,14 +8339,35 @@ impl Runtime {
             f(self, &enc);
             enc.end_encoding();
         }
-        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        let enc_s = t_enc0.elapsed().as_secs_f64();
+        self.stat_enc += enc_s;
         let t0 = std::time::Instant::now();
         cmd.commit();
         cmd.wait_until_completed();
         if cmd.status() == MTLCommandBufferStatus::Error {
             panic!("MoE command buffer failed");
         }
-        self.stat_wall += t0.elapsed().as_secs_f64();
+        let wall_s = t0.elapsed().as_secs_f64();
+        self.stat_wall += wall_s;
+        // ROUND16 (harness-only): BARE-floor probe -- per-submit
+        // (enc, wall, gpu_span) samples under UNDERKEEL_BARE_PROBE.
+        static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PROBE.get_or_init(|| std::env::var("UNDERKEEL_BARE_PROBE").is_ok()) {
+            let (gs, ge): (f64, f64) = unsafe {
+                #[allow(unused_imports)]
+                use metal::foreign_types::{ForeignType as _, ForeignTypeRef as _};
+                use metal::objc::{msg_send, sel, sel_impl};
+                let p = cmd.as_ptr() as *mut metal::objc::runtime::Object;
+                let ok: bool = msg_send![p, respondsToSelector: sel!(GPUStartTime)];
+                if ok {
+                    (msg_send![p, GPUStartTime], msg_send![p, GPUEndTime])
+                } else {
+                    (0.0, -1.0)
+                }
+            };
+            let span = if ge > gs { ge - gs } else { -1.0 };
+            crate::gguf_llm::probe_push(enc_s, wall_s, span);
+        }
         self.stat_n += 1;
         true
     }
