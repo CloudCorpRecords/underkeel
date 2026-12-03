@@ -6103,20 +6103,46 @@ pub fn dual_nsg_for(rows: usize) -> usize {
 /// generator's accumulator tail is hardwired to 4 sums, so nr>4 does
 /// not compile; nr<4 leaves sum{nr}..sum3 declared but unused.
 pub fn dual_nr() -> usize {
-    static NR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *NR.get_or_init(|| {
-        std::env::var("UNDERKEEL_DUAL_NR")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&n| n >= 1 && n <= 4)
-            .unwrap_or(4)
-    })
+    dual_nr_for(usize::MAX)
+}
+
+/// ROUND17: scoped default for the dual nr. Phase 13 screen + 5-cycle
+/// interleaved A/B put nr=2 (at the Phase 12 scoped nsg=2) ahead of
+/// stock nr=4: A/B pair wins 4/5 (the one loss is a shared stock
+/// outlier), medians 536.5 vs 540.7 ms/64tok, md5/KL bit-exact.
+/// Scoped to the same TG-starved band as dual_nsg_for (rows <= 1024);
+/// larger shapes keep nr=4 until screened. Explicit
+/// UNDERKEEL_DUAL_NR wins; =off restores stock nr=4.
+pub fn dual_nr_for(rows: usize) -> usize {
+    // Env read once: outer None = unset; Some(None) = off/invalid
+    // (stock); Some(Some(n)) = explicit n.
+    static NR: std::sync::OnceLock<Option<Option<usize>>> = std::sync::OnceLock::new();
+    let env = NR.get_or_init(|| {
+        std::env::var("UNDERKEEL_DUAL_NR").ok().map(|v| {
+            if v == "off" {
+                None
+            } else {
+                v.parse().ok().filter(|&n| n >= 1 && n <= 4)
+            }
+        })
+    });
+    match env {
+        Some(Some(n)) => *n,
+        Some(None) => 4,
+        None => {
+            if rows <= 1024 {
+                2
+            } else {
+                4
+            }
+        }
+    }
 }
 
 /// Grid for the dual gate+up kernels at dual_nsg x dual_nr rows/TG.
 pub fn q4k_dual_grid(rows: usize) -> (usize, usize) {
     let nsg = dual_nsg_for(rows);
-    (rows.div_ceil(nsg * dual_nr()), nsg * 32)
+    (rows.div_ceil(nsg * dual_nr_for(rows)), nsg * 32)
 }
 
 pub fn idx_nsg() -> usize {
