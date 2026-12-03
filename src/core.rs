@@ -12198,16 +12198,28 @@ kernel void moe_route1(
             && self.pipes.attn_splitk_p1.is_some()
             && self.pipes.attn_splitk_p2.is_some();
         if use_splitk {
-            let n_splits: u32 = if active_len >= 1024 {
-                16
-            } else if active_len >= 512 {
-                8
-            } else if active_len >= 256 {
-                4
-            } else if active_len >= 128 {
-                4
-            } else {
-                1
+            // PHASE14 (copy-only): UNDERKEEL_SPLITK_N overrides the split
+            // count (screening); unset = the stock length table below.
+            static SKN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+            let n_splits: u32 = match *SKN.get_or_init(|| {
+                std::env::var("UNDERKEEL_SPLITK_N")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            }) {
+                Some(n) => n.max(1),
+                None => {
+                    if active_len >= 1024 {
+                        16
+                    } else if active_len >= 512 {
+                        8
+                    } else if active_len >= 256 {
+                        4
+                    } else if active_len >= 128 {
+                        4
+                    } else {
+                        1
+                    }
+                }
             };
             #[repr(C)]
             struct SplitKP {
