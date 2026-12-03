@@ -1548,7 +1548,7 @@ impl GgufLlm {
         // PHASE1 ABLATION (copy-only): UNDERKEEL_MOE_ABLATE=noexperts|noattn|nolmhead
         static ABL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let abl = ABL.get_or_init(|| std::env::var("UNDERKEEL_MOE_ABLATE").unwrap_or_default()).as_str();
-        // ROUND7 (copy-only): fine segment ablation UNDERKEEL_MOE_ABLATE2=noattncore|nomatvec|noprep
+        // ROUND7 (copy-only): fine segment ablation UNDERKEEL_MOE_ABLATE2=noattncore|nomatvec|noprep|nosegnorm|noglue
         static ABL2: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let abl2 = ABL2.get_or_init(|| std::env::var("UNDERKEEL_MOE_ABLATE2").unwrap_or_default()).as_str();
         let pos = self.pos;
@@ -1604,6 +1604,13 @@ impl GgufLlm {
                             "noattncore" if matches!(op, Op::Attn { .. }) => { oi += 1; continue; }
                             "nomatvec" if matches!(op, Op::Matvec { .. }) => { oi += 1; continue; }
                             "noprep" if matches!(op, Op::StdPrep { .. }) => { oi += 1; continue; }
+                            // PHASE15 (copy-only): segment-glue decomposition —
+                            // nosegnorm skips the post-attention norm+residual
+                            // op (ResNorm; Chain on gemma-style graphs);
+                            // noglue skips StdPrep + that op together so the
+                            // pair can be reconciled against the singles.
+                            "nosegnorm" if matches!(op, Op::ResNorm { .. } | Op::Chain { .. }) => { oi += 1; continue; }
+                            "noglue" if matches!(op, Op::StdPrep { .. } | Op::ResNorm { .. } | Op::Chain { .. }) => { oi += 1; continue; }
                             "skipq" if matches!(op, Op::Matvec { out: 4096, .. }) => { oi += 1; continue; }
                             "skipo" if matches!(op, Op::Matvec { out: 2048, .. }) => { oi += 1; continue; }
                             "skipkv" if matches!(op, Op::Matvec { out: 512, .. }) => { oi += 1; continue; }
