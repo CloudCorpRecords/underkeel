@@ -7066,6 +7066,238 @@ impl Runtime {
         true
     }
 
+
+    // PHASE17 (timing-only): dense ablation harness for the async greedy
+    // decode path. UNDERKEEL_DENSE_DUMP=1 prints a one-shot classified
+    // op-graph dump; UNDERKEEL_DENSE_ABLATE=<arm[,arm...]> skips encode_op
+    // for ops of the named classes in encode_tokens_greedy_async only.
+    // Skips exist to price slices; their outputs are garbage by design and
+    // no default behavior changes when the envs are unset.
+    fn dense_class_names() -> [&'static str; 16] {
+        ["NONE", "Q", "K", "V", "O", "GATE", "UP", "DOWN", "HEAD", "ATTN",
+         "PREP", "NORM", "ACT", "OTHER", "QKVF", "QK"]
+    }
+
+    fn dense_mv_out(op: &Op) -> Option<usize> {
+        match op {
+            Op::Matvec { out, .. } => Some(*out),
+            Op::MatvecMlx { out, .. } => Some(*out),
+            _ => None,
+        }
+    }
+
+    fn dense_classify(ops: &[Op], logits: Act) -> Vec<u8> {
+        // Shape-primary classification, derived from the graph itself:
+        // qdim/kvdim from the first Attn op, hidden H from the head's inn,
+        // FFN intermediate F from the down-projection's inn. Position is
+        // used only for the K/V and gate/up tie-breaks inside a segment.
+        // PHASE17 revision: the Qwen3 graph fuses Q+K (out=qdim+kvdim) on
+        // half its layers and Q+K+V (out=qdim+2*kvdim) on the other half,
+        // and fuses gate+up (out=2F) on all layers — the first positional
+        // classifier misread it; shapes are the ground truth (dump-verified).
+        const Q: u8 = 1; const K: u8 = 2; const V: u8 = 3; const O: u8 = 4;
+        const GATE: u8 = 5; const UP: u8 = 6; const DOWN: u8 = 7;
+        const HEAD: u8 = 8; const ATTN: u8 = 9; const PREP: u8 = 10;
+        const NORM: u8 = 11; const ACT: u8 = 12; const OTHER: u8 = 13;
+        const QKVF: u8 = 14; const QK: u8 = 15;
+        let mut cls = vec![0u8; ops.len()];
+        let (mut qdim, mut kvdim) = (0usize, 0usize);
+        let mut attn_out = u64::MAX;
+        for op in ops {
+            if let Op::Attn { heads, hd, kvh, out, .. } = op {
+                qdim = heads * hd;
+                kvdim = kvh * hd;
+                attn_out = *out;
+                break;
+            }
+        }
+        let mut hidden = 0usize;
+        for op in ops {
+            match op {
+                Op::Matvec { inn, y, .. } if *y == logits => hidden = *inn,
+                Op::MatvecMlx { inn, y, .. } if *y == logits => hidden = *inn,
+                _ => {}
+            }
+        }
+        // F: inn of a matvec with out == hidden whose inn is neither the
+        // attention width (O-proj) nor hidden itself.
+        let mut f_dim = 0usize;
+        for op in ops {
+            let (inn, out, y) = match op {
+                Op::Matvec { inn, out, y, .. } => (*inn, *out, *y),
+                Op::MatvecMlx { inn, out, y, .. } => (*inn, *out, *y),
+                _ => continue,
+            };
+            if y != logits && out == hidden && inn != qdim && inn != hidden {
+                f_dim = inn;
+            }
+        }
+        let mut seg_fused_qkv = false;
+        let mut kv_seen = 0usize;
+        let mut f_seen = 0usize;
+        for (i, op) in ops.iter().enumerate() {
+            match op {
+                Op::Matvec { inn, out, x, y, .. } | Op::MatvecMlx { inn, out, x, y, .. } => {
+                    let (inn, out) = (*inn, *out);
+                    cls[i] = if *y == logits {
+                        HEAD
+                    } else if *x == attn_out {
+                        O // consumes the Attn op's out slot — exact at any shape
+                    } else if qdim > 0 && out == qdim + 2 * kvdim {
+                        seg_fused_qkv = true;
+                        QKVF
+                    } else if qdim > 0 && out == qdim + kvdim {
+                        seg_fused_qkv = true;
+                        QK
+                    } else if f_dim > 0 && inn == f_dim {
+                        DOWN
+                    } else if out == qdim {
+                        Q
+                    } else if out == kvdim {
+                        if seg_fused_qkv {
+                            V
+                        } else {
+                            kv_seen += 1;
+                            if kv_seen == 1 { K } else { V }
+                        }
+                    } else if inn == qdim && out == hidden {
+                        O
+                    } else if f_dim > 0 && out == 2 * f_dim {
+                        GATE // fused gate+up (desc shows out=2F)
+                    } else if f_dim > 0 && out == f_dim {
+                        f_seen += 1;
+                        if f_seen == 1 { GATE } else { UP }
+                    } else {
+                        OTHER
+                    };
+                }
+                Op::KeelDual { .. } => {
+                    cls[i] = GATE;
+                }
+                Op::Attn { .. } | Op::AttnB { .. } => {
+                    seg_fused_qkv = false;
+                    kv_seen = 0;
+                    f_seen = 0;
+                    cls[i] = ATTN;
+                }
+                Op::Prep { .. } | Op::StdPrep { .. } | Op::Rope { .. } => {
+                    cls[i] = PREP;
+                }
+                Op::RmsNorm { .. } | Op::Chain { .. } | Op::Tail { .. }
+                | Op::TailNorm { .. } | Op::ResNorm { .. } => {
+                    cls[i] = NORM;
+                }
+                Op::Act { .. } | Op::SiluMul { .. } | Op::GateMul { .. } => {
+                    cls[i] = ACT;
+                }
+                _ => {
+                    cls[i] = OTHER;
+                }
+            }
+        }
+        cls
+    }
+
+    fn dense_arm_mask(arm: &str) -> u32 {
+        const Q: u8 = 1; const K: u8 = 2; const V: u8 = 3; const O: u8 = 4;
+        const GATE: u8 = 5; const UP: u8 = 6; const DOWN: u8 = 7;
+        const HEAD: u8 = 8; const ATTN: u8 = 9; const PREP: u8 = 10;
+        const NORM: u8 = 11; const ACT: u8 = 12;
+        const QKVF: u8 = 14; const QK: u8 = 15;
+        let bit = |c: u8| 1u32 << c;
+        match arm {
+            "noq" => bit(Q),
+            "nok" => bit(K),
+            "nov" => bit(V),
+            "nokv" => bit(K) | bit(V),
+            "noqk" => bit(QK),
+            "noqkvf" => bit(QKVF),
+            "noqkv" => bit(QKVF) | bit(QK) | bit(V),
+            "noattnmatvec" => bit(Q) | bit(K) | bit(V) | bit(O) | bit(QKVF) | bit(QK),
+            "noo" => bit(O),
+            "nogate" => bit(GATE),
+            "noup" => bit(UP),
+            "nogu" => bit(GATE) | bit(UP),
+            "nodown" => bit(DOWN),
+            "noffn" => bit(GATE) | bit(UP) | bit(DOWN) | bit(ACT),
+            "noact" => bit(ACT),
+            "noattncore" => bit(ATTN),
+            "noprep" => bit(PREP),
+            "nonorm" => bit(NORM),
+            "nolmhead" => bit(HEAD),
+            "noattnseg" => bit(Q) | bit(K) | bit(V) | bit(O) | bit(ATTN) | bit(PREP) | bit(QKVF) | bit(QK),
+            "noall" => {
+                bit(Q) | bit(K) | bit(V) | bit(O) | bit(GATE) | bit(UP)
+                    | bit(DOWN) | bit(HEAD) | bit(ATTN) | bit(PREP) | bit(NORM)
+                    | bit(ACT) | bit(QKVF) | bit(QK) | (1u32 << 13)
+            }
+            _ => 0,
+        }
+    }
+
+    fn dense_op_desc(op: &Op) -> String {
+        match op {
+            Op::Matvec { w, x, y, inn, out, pro, cap } => {
+                let pro = match pro {
+                    Prologue::None => "None",
+                    Prologue::Rms { .. } => "Rms",
+                    Prologue::ActPair { .. } => "ActPair",
+                };
+                format!("Matvec fmt={:?} rows={} cols={} len={} inn={} out={} x={} y={} pro={} cap={}",
+                    w.fmt, w.rows, w.cols, w.len, inn, out, x, y, pro, cap)
+            }
+            Op::MatvecMlx { w, inn, out, x, y, .. } => {
+                format!("MatvecMlx fmt={:?} rows={} cols={} inn={} out={} x={} y={}",
+                    w.fmt, w.rows, w.cols, inn, out, x, y)
+            }
+            Op::RmsNorm { rows, n, w, .. } => {
+                format!("RmsNorm rows={} n={} w={}", rows, n, w.is_some())
+            }
+            Op::Attn { layer, heads, hd, kvh, win, prep, .. } => {
+                format!("Attn layer={} heads={} hd={} kvh={} win={} prep={}",
+                    layer, heads, hd, kvh, win, prep.is_some())
+            }
+            Op::Prep { layer, heads, kvh, hd, .. } => {
+                format!("Prep layer={} heads={} kvh={} hd={}", layer, heads, kvh, hd)
+            }
+            Op::StdPrep { .. } => "StdPrep".to_string(),
+            Op::ResNorm { .. } => "ResNorm".to_string(),
+            Op::Chain { n, .. } => format!("Chain n={}", n),
+            Op::Tail { n, .. } => format!("Tail n={}", n),
+            Op::TailNorm { n, .. } => format!("TailNorm n={}", n),
+            Op::Rope { heads, hd, .. } => format!("Rope heads={} hd={}", heads, hd),
+            Op::Act { n, .. } => format!("Act n={}", n),
+            Op::Add { n, .. } => format!("Add n={}", n),
+            Op::Adds { n, .. } => format!("Adds n={}", n),
+            Op::Copy { n, dst_per_pos, .. } => {
+                format!("Copy n={} dst_per_pos={}", n, dst_per_pos)
+            }
+            Op::Softcap { n, cap, .. } => format!("Softcap n={} cap={}", n, cap),
+            Op::KeelDual { inn, out, .. } => format!("KeelDual inn={} out={}", inn, out),
+            Op::KeelMlp { inn, out, .. } => format!("KeelMlp inn={} out={}", inn, out),
+            Op::MatvecMlxB { inn, out, k, .. } => {
+                format!("MatvecMlxB inn={} out={} k={}", inn, out, k)
+            }
+            Op::AttnB { layer, heads, hd, kvh, k, .. } => {
+                format!("AttnB layer={} heads={} hd={} kvh={} k={}", layer, heads, hd, kvh, k)
+            }
+            Op::HeadPrep { layer, heads, kvh, hd, .. } => {
+                format!("HeadPrep layer={} heads={} kvh={} hd={}", layer, heads, kvh, hd)
+            }
+            Op::HeadPrepB { layer, heads, kvh, hd, k, .. } => {
+                format!("HeadPrepB layer={} heads={} kvh={} hd={} k={}", layer, heads, kvh, hd, k)
+            }
+            Op::DeltaStep { .. } => "DeltaStep".to_string(),
+            Op::DeltaStepB { .. } => "DeltaStepB".to_string(),
+            Op::GateMul { .. } => "GateMul".to_string(),
+            Op::SiluMul { .. } => "SiluMul".to_string(),
+            Op::ScaleSigmoid { .. } => "ScaleSigmoid".to_string(),
+            Op::Fma { .. } => "Fma".to_string(),
+            Op::Zero { .. } => "Zero".to_string(),
+            Op::AddBias { .. } => "AddBias".to_string(),
+        }
+    }
+
     pub fn encode_tokens_greedy_async(
         &mut self,
         g: &Graph,
@@ -7110,6 +7342,41 @@ impl Runtime {
         let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
         let arg_prm = ArgP { n: g.vocab as u32 };
 
+        // PHASE17 (timing-only): dense ablation setup. Inert unless the
+        // DENSE envs are set: mask 0 keeps the stock op loop byte-identical.
+        let dense_env = std::env::var("UNDERKEEL_DENSE_ABLATE").unwrap_or_default();
+        let dense_dump = std::env::var("UNDERKEEL_DENSE_DUMP").is_ok();
+        let dense_cls: Vec<u8> = if !dense_env.is_empty() || dense_dump {
+            Self::dense_classify(&g.ops, g.logits)
+        } else {
+            Vec::new()
+        };
+        let mut dense_mask: u32 = 0;
+        for arm in dense_env.split(',') {
+            dense_mask |= Self::dense_arm_mask(arm.trim());
+        }
+        if dense_dump {
+            static DUMPED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            let _ = DUMPED.get_or_init(|| {
+                let names = Self::dense_class_names();
+                let mut counts = [0usize; 16];
+                for c in &dense_cls {
+                    counts[*c as usize] += 1;
+                }
+                eprintln!("[dense-dump] ops={} x={} logits={} vocab={}",
+                    g.ops.len(), g.x, g.logits, g.vocab);
+                for (name, n) in names.iter().zip(counts.iter()) {
+                    if *n > 0 {
+                        eprintln!("[dense-dump] class {} count {}", name, n);
+                    }
+                }
+                for (i, op) in g.ops.iter().enumerate() {
+                    eprintln!("[dense-dump] {:4} {:5} {}", i, names[dense_cls[i] as usize],
+                        Self::dense_op_desc(op));
+                }
+            });
+        }
+
         let t_wall0 = std::time::Instant::now();
         let mut last_cmd: Option<CommandBuffer> = None;
         let mut step = 0usize;
@@ -7132,7 +7399,11 @@ impl Runtime {
                         MTLSize { width: emb_nt, height: 1, depth: 1 },
                     );
                     // 2. Full transformer forward graph at `pos`
-                    for op in &g.ops {
+                    for (oi, op) in g.ops.iter().enumerate() {
+                        // PHASE17 (timing-only): dense ablation skip arms.
+                        if dense_mask != 0 && (dense_mask >> dense_cls[oi]) & 1 == 1 {
+                            continue;
+                        }
                         self.encode_op(&enc, op, kv, pos);
                     }
                     // 3. 2-stage GPU argmax -> updates cur_id and out_ids[s]
