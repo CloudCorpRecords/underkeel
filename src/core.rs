@@ -8719,9 +8719,9 @@ impl Runtime {
         if let Some(p) = self.keel_q4k_dual_pipes.borrow().get(&(rows, cols)) {
             return p.clone();
         }
-        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg(), 4);
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), 4);
         let stride = (rows * (cols / 256) * 144) as u64;
-        let src = dual_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg());
+        let src = dual_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg_for(rows));
         let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual indexed pipeline");
         self.keel_q4k_dual_pipes.borrow_mut().insert((rows, cols), p.clone());
         p
@@ -8816,9 +8816,9 @@ impl Runtime {
         if let Some(p) = self.keel_q4k_dual_sel_pipes.borrow().get(&(rows, cols)) {
             return p.clone();
         }
-        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg(), 4);
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), 4);
         let stride = (rows * (cols / 256) * 144) as u64;
-        let src = dual_sel_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg());
+        let src = dual_sel_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg_for(rows));
         let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual-sel indexed pipeline");
         self.keel_q4k_dual_sel_pipes.borrow_mut().insert((rows, cols), p.clone());
         p

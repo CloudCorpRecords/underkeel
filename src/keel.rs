@@ -6062,19 +6062,45 @@ pub fn q4k_indexed_grid(rows: usize) -> (usize, usize) {
 /// indexed pipes keep idx_nsg()). Env UNDERKEEL_DUAL_NSG, fallback
 /// idx_nsg() (stock 8 = 32 rows/TG at nr=4).
 pub fn dual_nsg() -> usize {
-    static NSG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *NSG.get_or_init(|| {
-        std::env::var("UNDERKEEL_DUAL_NSG")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&n| n >= 1 && n <= 16)
-            .unwrap_or_else(idx_nsg)
-    })
+    dual_nsg_for(usize::MAX)
 }
 
-/// Grid for the dual gate+up kernels at dual_nsg() x 4 rows/TG.
+/// ROUND16: scoped default for the dual family. Phase 12 screen + 5/5
+/// interleaved A/B pair wins put nsg=2 (8 rows/TG, 64 threads) ahead of
+/// stock nsg=8 at ff=768 (median of invocation bests 544.4 vs 558.0
+/// ms/64tok, md5/KL bit-exact). Scoped to the TG-starved band
+/// rows <= 1024 (stock launches <=32 TGs/slot there); larger shapes
+/// keep stock until screened. Explicit UNDERKEEL_DUAL_NSG wins;
+/// =off restores stock (idx_nsg()).
+pub fn dual_nsg_for(rows: usize) -> usize {
+    // Env read once: outer None = unset; Some(None) = off/invalid
+    // (stock); Some(Some(n)) = explicit n.
+    static NSG: std::sync::OnceLock<Option<Option<usize>>> = std::sync::OnceLock::new();
+    let env = NSG.get_or_init(|| {
+        std::env::var("UNDERKEEL_DUAL_NSG").ok().map(|v| {
+            if v == "off" {
+                None
+            } else {
+                v.parse().ok().filter(|&n| n >= 1 && n <= 16)
+            }
+        })
+    });
+    match env {
+        Some(Some(n)) => *n,
+        Some(None) => idx_nsg(),
+        None => {
+            if rows <= 1024 {
+                2
+            } else {
+                idx_nsg()
+            }
+        }
+    }
+}
+
+/// Grid for the dual gate+up kernels at dual_nsg x 4 rows/TG.
 pub fn q4k_dual_grid(rows: usize) -> (usize, usize) {
-    let nsg = dual_nsg();
+    let nsg = dual_nsg_for(rows);
     (rows.div_ceil(nsg * 4), nsg * 32)
 }
 
