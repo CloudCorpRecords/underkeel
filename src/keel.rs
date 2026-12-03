@@ -6098,10 +6098,25 @@ pub fn dual_nsg_for(rows: usize) -> usize {
     }
 }
 
-/// Grid for the dual gate+up kernels at dual_nsg x 4 rows/TG.
+/// ROUND17: env-selectable rows-per-simdgroup for the dual family
+/// (UNDERKEEL_DUAL_NR in 1..=4; default 4 = stock). The rpt
+/// generator's accumulator tail is hardwired to 4 sums, so nr>4 does
+/// not compile; nr<4 leaves sum{nr}..sum3 declared but unused.
+pub fn dual_nr() -> usize {
+    static NR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *NR.get_or_init(|| {
+        std::env::var("UNDERKEEL_DUAL_NR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n >= 1 && n <= 4)
+            .unwrap_or(4)
+    })
+}
+
+/// Grid for the dual gate+up kernels at dual_nsg x dual_nr rows/TG.
 pub fn q4k_dual_grid(rows: usize) -> (usize, usize) {
     let nsg = dual_nsg_for(rows);
-    (rows.div_ceil(nsg * 4), nsg * 32)
+    (rows.div_ceil(nsg * dual_nr()), nsg * 32)
 }
 
 pub fn idx_nsg() -> usize {

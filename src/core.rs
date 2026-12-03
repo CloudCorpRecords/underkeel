@@ -5300,11 +5300,11 @@ kernel void keel_q4k_grouped(
 }
 
 fn dual_indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64) -> String {
-    dual_indexed_expert_msl_n(src, stride, rows, x_stride, crate::keel::idx_nsg())
+    dual_indexed_expert_msl_n(src, stride, rows, x_stride, crate::keel::idx_nsg(), 4)
 }
 
-fn dual_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64, nsg: usize) -> String {
-    let groups = (rows as usize).div_ceil(nsg * 4) as u64;
+fn dual_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64, nsg: usize, nr: usize) -> String {
+    let groups = (rows as usize).div_ceil(nsg * nr) as u64;
     let src = indexed_expert_msl(src, stride, rows, x_stride, groups);
     // Second weight base (the up projection) on buffer(4).
     let needle = "    device const uint* eid [[buffer(3)]],";
@@ -5338,7 +5338,7 @@ fn dual_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64,
         starts.push(from + rel);
         from += rel + marker.len();
     }
-    assert_eq!(starts.len(), 4, "dual: expected 4 row blocks");
+    assert_eq!(starts.len(), nr, "dual: expected nr row blocks");
     let mut out = src.clone();
     for (bi, &st) in starts.iter().enumerate().rev() {
         let end_rel = out[st..].find("\n        }\n").expect("dual: block end");
@@ -5372,7 +5372,7 @@ fn dual_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64,
     assert!(out.contains(needle), "dual: t3 needle");
     let out = out.replacen(needle, "    float t3 = simd_sum(sum3);\n    float tu0 = simd_sum(sumu0);\n    float tu1 = simd_sum(sumu1);\n    float tu2 = simd_sum(sumu2);\n    float tu3 = simd_sum(sumu3);", 1);
     let mut out = out;
-    for r in 0..4 {
+    for r in 0..nr {
         let w = format!("y[first_row + {r}u] = t{r};");
         assert!(out.contains(&w), "dual: write needle {r}");
         out = out.replacen(&w, &format!("y[first_row + {r}u] = (t{r} / (1.0f + exp(-t{r}))) * tu{r};"), 1);
@@ -5394,12 +5394,12 @@ fn dual_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64,
 /// (same lane layout, same simd reductions, same lowest-index
 /// tie-break), so the derived ids are bit-identical to topk3's.
 fn dual_sel_indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64) -> String {
-    dual_sel_indexed_expert_msl_n(src, stride, rows, x_stride, crate::keel::idx_nsg())
+    dual_sel_indexed_expert_msl_n(src, stride, rows, x_stride, crate::keel::idx_nsg(), 4)
 }
 
-fn dual_sel_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64, nsg: usize) -> String {
-    let groups = (rows as usize).div_ceil(nsg * 4) as u64;
-    let src = dual_indexed_expert_msl_n(src, stride, rows, x_stride, nsg);
+fn dual_sel_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64, nsg: usize, nr: usize) -> String {
+    let groups = (rows as usize).div_ceil(nsg * nr) as u64;
+    let src = dual_indexed_expert_msl_n(src, stride, rows, x_stride, nsg, nr);
     // RouteP13 struct at file scope, before the kernel.
     let needle = "kernel void keel_q4k_matvec_q4k(";
     assert!(src.contains(needle), "dual-sel: kernel needle");
@@ -8719,9 +8719,9 @@ impl Runtime {
         if let Some(p) = self.keel_q4k_dual_pipes.borrow().get(&(rows, cols)) {
             return p.clone();
         }
-        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), 4);
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr());
         let stride = (rows * (cols / 256) * 144) as u64;
-        let src = dual_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg_for(rows));
+        let src = dual_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr());
         let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual indexed pipeline");
         self.keel_q4k_dual_pipes.borrow_mut().insert((rows, cols), p.clone());
         p
@@ -8816,9 +8816,9 @@ impl Runtime {
         if let Some(p) = self.keel_q4k_dual_sel_pipes.borrow().get(&(rows, cols)) {
             return p.clone();
         }
-        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), 4);
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr());
         let stride = (rows * (cols / 256) * 144) as u64;
-        let src = dual_sel_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg_for(rows));
+        let src = dual_sel_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr());
         let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual-sel indexed pipeline");
         self.keel_q4k_dual_sel_pipes.borrow_mut().insert((rows, cols), p.clone());
         p
