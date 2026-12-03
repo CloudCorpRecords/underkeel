@@ -24,6 +24,11 @@ use std::path::Path;
 
 const MAX_BATCH: usize = 512;
 const MAX_SPEC_BATCH: usize = 8;
+/// ROUND9 (copy-only): grouped/batched MoE prefill chunk width and
+/// grouped expert-row arena capacity (worst case T*k assignments +
+/// one pad row per expert, far under this bound).
+const MOE_PREFILL_T: usize = 128;
+const MOE_PREFILL_ROWS: usize = 3072;
 
 /// Read-only mmap wrapper using libc (zero extra dependencies).
 struct MmapFile {
@@ -146,6 +151,37 @@ fn gguf_fmt(dtype: u32) -> Option<Fmt> {
     }
 }
 
+/// ROUND14 (copy-only): transpose a Q6_K expert stack from stock
+/// (expert, row, block) order to block-major (expert, block, row)
+/// order. A pure permutation of 210-byte blocks: every output block is
+/// byte-identical to exactly one input block, so a kernel consuming
+/// the same values in the same accumulation order stays bit-exact.
+fn repack_q6k_experts(src: &[u8], rows_per_expert: usize, nb: usize, n_expert: usize) -> Vec<u8> {
+    const BLK: usize = 210;
+    assert_eq!(
+        src.len(),
+        n_expert * rows_per_expert * nb * BLK,
+        "q6k repack size mismatch"
+    );
+    let mut dst = vec![0u8; src.len()];
+    let expert_bytes = rows_per_expert * nb * BLK;
+    for e in 0..n_expert {
+        let base = e * expert_bytes;
+        for b in 0..nb {
+            for r in 0..rows_per_expert {
+                let so = base + (r * nb + b) * BLK;
+                let dof = base + (b * rows_per_expert + r) * BLK;
+                dst[dof..dof + BLK].copy_from_slice(&src[so..so + BLK]);
+            }
+        }
+    }
+    // Integrity: the byte sum is permutation-invariant; a mismatch
+    // means the copy dropped or duplicated bytes.
+    let sum = |v: &[u8]| v.iter().fold(0u64, |a, &x| a.wrapping_add(x as u64));
+    assert_eq!(sum(src), sum(&dst), "q6k repack byte-sum mismatch");
+    dst
+}
+
 fn tensor_byte_len(t: &TensorInfo) -> usize {
     let nelem: usize = t.dims.iter().map(|&d| d as usize).product();
     match t.dtype {
@@ -228,6 +264,91 @@ fn f32_as_bytes(v: &[f32]) -> &[u8] {
 /// One expert matrix inside a 3D GGUF stack `[cols, rows, n_expert]`.
 /// Experts are the slowest dimension, so expert `index` is a contiguous
 /// row-major matrix at a fixed stride.
+/// ROUND9 (copy-only): split a row count into (consume, dispatch rows)
+/// chunks of at most 32 for the FP32 keel batch kernels (which require
+/// 2..=32 rows). A lone remainder row dispatches as 2 rows; the extra
+/// row computes into scratch and is never read.
+fn moe_batch_chunk(rem: usize) -> (usize, usize) {
+    if rem == 1 {
+        return (1, 2);
+    }
+    let mut cc = rem.min(32);
+    if rem - cc == 1 {
+        cc -= 1;
+    }
+    (cc, cc)
+}
+
+/// ROUND9 (copy-only): group routed (token, slot) assignments by expert.
+/// Fills `groups` with (expert, first grouped row, count), writes the
+/// gather index (source token per grouped row) into `pidx` and the
+/// grouped row of every (token, slot) into `pslotrow`, both as u32 bit
+/// patterns via `write_act`. Returns the number of grouped rows used.
+/// Rows are packed per expert in (token, slot) order: only an expert's
+/// final sub-chunk can carry a pad row and it trails the block, so
+/// assignment j of an expert always lands at block_start + j.
+fn moe_group_rows(
+    ids_f: &[f32],
+    t_n: usize,
+    k: usize,
+    n_expert: usize,
+    pidx: Act,
+    pslotrow: Act,
+    peid: Act,
+    rt: &Runtime,
+    groups: &mut Vec<(usize, usize, usize)>,
+) -> usize {
+    let mut counts = vec![0usize; n_expert];
+    for t in 0..t_n {
+        for s in 0..k {
+            let e = ids_f[t * k + s].to_bits() as usize;
+            if e < n_expert {
+                counts[e] += 1;
+            }
+        }
+    }
+    let mut starts = vec![0usize; n_expert];
+    let mut r = 0usize;
+    for e in 0..n_expert {
+        starts[e] = r;
+        let mut rem = counts[e];
+        while rem > 0 {
+            let (consume, rows) = moe_batch_chunk(rem);
+            r += rows;
+            rem -= consume;
+        }
+        if counts[e] > 0 {
+            groups.push((e, starts[e], counts[e]));
+        }
+    }
+    let rows_used = r;
+    assert!(rows_used <= MOE_PREFILL_ROWS, "grouped prefill rows overflow: {rows_used}");
+    let mut idx = vec![0u32; rows_used];
+    let mut eid = vec![0u32; rows_used];
+    let mut slotrow = vec![0u32; t_n * k];
+    let mut cursor = vec![0usize; n_expert];
+    for t in 0..t_n {
+        for s in 0..k {
+            let e = ids_f[t * k + s].to_bits() as usize;
+            if e >= n_expert {
+                continue;
+            }
+            let row = starts[e] + cursor[e];
+            cursor[e] += 1;
+            idx[row] = t as u32;
+            eid[row] = e as u32;
+            slotrow[t * k + s] = row as u32;
+        }
+    }
+    let idx_f: Vec<f32> = idx.iter().map(|&v| f32::from_bits(v)).collect();
+    let slot_f: Vec<f32> = slotrow.iter().map(|&v| f32::from_bits(v)).collect();
+    let eid_f: Vec<f32> = eid.iter().map(|&v| f32::from_bits(v)).collect();
+    rt.write_act(pidx, &idx_f);
+    rt.write_act(pslotrow, &slot_f);
+    rt.write_act(peid, &eid_f);
+    rows_used
+}
+
 fn expert_slice(base: TensorRef, index: usize, rows: u64, cols: u64) -> TensorRef {
     let row_bytes: u64 = match base.fmt {
         Fmt::Q4_0 => {
@@ -496,7 +617,27 @@ struct MoePlan {
     bacc: Act,
     bids: Act,
     bscales: Act,
+    /// ROUND12: fused-route completion counter slot (see core.rs).
+    bctr: Act,
     lm: Op,
+    bqkv: Act,
+    bk_sep: Act,
+    bv_sep: Act,
+    ba: Act,
+    pq: Act,
+    pgx: Act,
+    pgg: Act,
+    pgu: Act,
+    pgm: Act,
+    pgo: Act,
+    pidx: Act,
+    pslotrow: Act,
+    pbids: Act,
+    pbscales: Act,
+    prouter: Act,
+    peid: Act,
+    pgroups: Act,
+    pz: Act,
     hidden_buf: Vec<f32>,
     score_buf: Vec<f32>,
 }
@@ -516,6 +657,10 @@ pub struct GgufLlm {
     pub last_prefix_hits: usize,
     pub n_keep: usize,
     pub kv_shifts: usize,
+    /// ROUND8 (copy-only): when set by `prefill`, the fused MoE
+    /// forward skips the lm_head + argmax for this token (its
+    /// prediction is discarded by the caller anyway).
+    pub moe_skip_lm: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -624,6 +769,16 @@ impl GgufLlm {
             act_bytes += align256((n_expert * 4) as u64);
             act_bytes += align256(64);
             act_bytes += align256(64);
+            act_bytes += align256(64);
+            // ROUND9 (copy-only): grouped/batched prefill arenas.
+            act_bytes += align256((MOE_PREFILL_T * (q_dim + 2 * kv_dim) * 4) as u64);
+            act_bytes += align256((MOE_PREFILL_ROWS * cfg.hidden * 4) as u64) * 2;
+            act_bytes += align256((MOE_PREFILL_ROWS * cfg.ff * 4) as u64) * 3;
+            act_bytes += align256((MOE_PREFILL_ROWS * 4) as u64) * 2;
+            act_bytes += align256((MOE_PREFILL_T * 8 * 4) as u64) * 2;
+            act_bytes += align256((MOE_PREFILL_T * n_expert * 4) as u64);
+            act_bytes += align256((MOE_PREFILL_ROWS * 4) as u64);
+            act_bytes += align256((MOE_PREFILL_T * 4) as u64);
         }
 
         let mut rt = Runtime::new().expect("Metal CORE runtime init failed");
@@ -689,6 +844,40 @@ impl GgufLlm {
             let cols = t.dims[0];
             let rows = t.dims[1] * t.dims[2];
             rt.stage(&bytes[off..off + len], fmt, rows, cols)
+        };
+
+        // ROUND14 (copy-only): with UNDERKEEL_Q6K_REPACK on, Q6_K
+        // expert-down stacks are staged block-major via a CPU
+        // transpose at load (see repack_q6k_experts). The TPACK
+        // indexed kernel (core.rs q6k_indexed_pipe) is the only
+        // reader of the new layout; tensor size, expert stride and
+        // arena offsets are unchanged, so the GPU memory delta is
+        // zero (one transient CPU-side copy per tensor at load).
+        let stage_expert_down = |rt: &mut Runtime, name: &str| -> TensorRef {
+            let t = hdr.tensor(name).unwrap_or_else(|| panic!("missing tensor {name}"));
+            assert_eq!(t.dims.len(), 3, "{name} should be a 3D expert stack");
+            let fmt = gguf_fmt(t.dtype)
+                .unwrap_or_else(|| panic!("unsupported matrix dtype {} for {name}", t.dtype));
+            let off = (hdr.data_start + t.offset) as usize;
+            let len = tensor_byte_len(t);
+            let cols = t.dims[0];
+            let rows = t.dims[1] * t.dims[2];
+            if crate::keel::q6k_repack_enabled() && t.dtype == 14 {
+                let t0 = std::time::Instant::now();
+                let packed = repack_q6k_experts(
+                    &bytes[off..off + len],
+                    t.dims[1] as usize,
+                    (cols / 256) as usize,
+                    t.dims[2] as usize,
+                );
+                eprintln!(
+                    "[q6k-repack] {name}: {len} bytes transposed in {:.2}s",
+                    t0.elapsed().as_secs_f64()
+                );
+                rt.stage(&packed, fmt, rows, cols)
+            } else {
+                rt.stage(&bytes[off..off + len], fmt, rows, cols)
+            }
         };
 
         // Precompute RoPE inverse frequency table [hd/2] (incorporating optional rope_freqs / Phi-3 short factors
@@ -757,6 +946,22 @@ impl GgufLlm {
         // by the expert matvecs in the same command buffer.
         let bids: Act = if moe_meta.is_some() { rt.act_alloc(64) } else { 0 };
         let bscales: Act = if moe_meta.is_some() { rt.act_alloc(64) } else { 0 };
+        let bctr: Act = if moe_meta.is_some() { rt.act_alloc(64) } else { 0 };
+        // ROUND9 (copy-only): grouped/batched prefill arenas.
+        let pq: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_T * (q_dim + 2 * kv_dim) * 4) as u64) } else { 0 };
+        let pgx: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_ROWS * cfg.hidden * 4) as u64) } else { 0 };
+        let pgg: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_ROWS * cfg.ff * 4) as u64) } else { 0 };
+        let pgu: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_ROWS * cfg.ff * 4) as u64) } else { 0 };
+        let pgm: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_ROWS * cfg.ff * 4) as u64) } else { 0 };
+        let pgo: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_ROWS * cfg.hidden * 4) as u64) } else { 0 };
+        let pidx: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_ROWS * 4) as u64) } else { 0 };
+        let pslotrow: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_ROWS * 4) as u64) } else { 0 };
+        let pbids: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_T * 8 * 4) as u64) } else { 0 };
+        let pbscales: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_T * 8 * 4) as u64) } else { 0 };
+        let prouter: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_T * n_expert * 4) as u64) } else { 0 };
+        let peid: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_ROWS * 4) as u64) } else { 0 };
+        let pgroups: Act = if moe_meta.is_some() { rt.act_alloc((128 * 3 * 4) as u64) } else { 0 };
+        let pz: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_T * 4) as u64) } else { 0 };
 
         let mut ops = Vec::with_capacity(cfg.layers * 14 + 4);
         let mut moe_layers: Vec<MoeLayer> = Vec::new();
@@ -921,7 +1126,7 @@ impl GgufLlm {
                 // the stage buffer every token would read more bytes than the matvecs.
                 let gate = stage_expert(&mut rt, &format!("blk.{l}.ffn_gate_exps.weight"));
                 let up = stage_expert(&mut rt, &format!("blk.{l}.ffn_up_exps.weight"));
-                let down = stage_expert(&mut rt, &format!("blk.{l}.ffn_down_exps.weight"));
+                let down = stage_expert_down(&mut rt, &format!("blk.{l}.ffn_down_exps.weight"));
                 let gin_name = format!("blk.{l}.ffn_gate_inp.weight");
                 let gin = hdr.tensor(&gin_name).unwrap_or_else(|| panic!("missing tensor {gin_name}"));
                 assert_eq!(gin.dims[0], cfg.hidden as u64, "{gin_name} input dim");
@@ -1058,7 +1263,26 @@ impl GgufLlm {
                 bacc,
                 bids,
                 bscales,
+                bctr,
                 lm: lm_op,
+                bqkv,
+                bk_sep,
+                bv_sep,
+                ba,
+                pq,
+                pgx,
+                pgg,
+                pgu,
+                pgm,
+                pgo,
+                pidx,
+                pslotrow,
+                pbids,
+                pbscales,
+                prouter,
+                peid,
+                pgroups,
+                pz,
                 hidden_buf: vec![0.0; cfg.hidden],
                 score_buf: vec![0.0; meta.n_expert],
             })
@@ -1097,6 +1321,7 @@ impl GgufLlm {
             last_prefix_hits: 0,
             n_keep: 4,
             kv_shifts: 0,
+            moe_skip_lm: false,
         }
     }
 
@@ -1222,9 +1447,16 @@ impl GgufLlm {
     /// One GPU submission per token: attention, router, and the selected
     /// experts. Expert ids never come back to the CPU.
     fn forward_moe_fused(&mut self, tok: u32) {
+        // PHASE1 ABLATION (copy-only): UNDERKEEL_MOE_ABLATE=noexperts|noattn|nolmhead
+        static ABL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let abl = ABL.get_or_init(|| std::env::var("UNDERKEEL_MOE_ABLATE").unwrap_or_default()).as_str();
+        // ROUND7 (copy-only): fine segment ablation UNDERKEEL_MOE_ABLATE2=noattncore|nomatvec|noprep
+        static ABL2: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let abl2 = ABL2.get_or_init(|| std::env::var("UNDERKEEL_MOE_ABLATE2").unwrap_or_default()).as_str();
         let pos = self.pos;
         let hidden = self.cfg.hidden;
         let eps = self.cfg.eps;
+        let skip_lm = self.moe_skip_lm;
         let GgufLlm { rt, graph, kv, moe, .. } = self;
         let plan = moe.as_ref().expect("fused MoE");
         let ff = plan.ff;
@@ -1232,16 +1464,117 @@ impl GgufLlm {
         let k = plan.n_used;
         let norm = plan.norm_topk;
         let scale = if plan.weight_scale == 0.0 { 1.0 } else { plan.weight_scale };
+        let qkv_fused_on = crate::keel::qkv_fused_enabled();
         rt.submit_encoder(|runtime, enc| {
+            runtime.moe_argmax_fresh.set(false);
             assert!(
                 runtime.encode_embed(enc, graph.x, tok),
                 "MoE embed failed"
             );
             for layer in &plan.layers {
-                for op in &graph.ops[layer.ops_lo..layer.ops_hi] {
-                    runtime.encode_op(enc, op, kv, pos);
+                if abl != "noattn" && abl != "bare" {
+                    let layer_ops = &graph.ops[layer.ops_lo..layer.ops_hi];
+                    let mut oi = 0usize;
+                    while oi < layer_ops.len() {
+                        // ROUND12 (copy-only): fused QKV -- the Q4_K Q|K
+                        // matvec immediately followed by the Q6_K V
+                        // matvec on the same x becomes ONE dispatch
+                        // (UNDERKEEL_QKV_FUSED, bit-identical bodies).
+                        // Any ablation disables the fusion so the
+                        // harness keeps measuring the stock ops.
+                        if qkv_fused_on && abl.is_empty() && abl2.is_empty() && oi + 1 < layer_ops.len() {
+                            if let (
+                                Op::Matvec { w: w1, x: x1, y: y1, inn: i1, out: o1, pro: Prologue::None, cap: c1 },
+                                Op::Matvec { w: w2, x: x2, y: y2, inn: i2, out: o2, pro: Prologue::None, cap: c2 },
+                            ) = (&layer_ops[oi], &layer_ops[oi + 1])
+                            {
+                                if w1.fmt == Fmt::Q4_K
+                                    && w2.fmt == Fmt::Q6_K
+                                    && x1 == x2
+                                    && i1 == i2
+                                    && *c1 == 0.0
+                                    && *c2 == 0.0
+                                    && runtime.enc_matvec_qkv_fused(enc, w1, w2, *x1, *y1, *y2, *i1, *o1, *o2)
+                                {
+                                    oi += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                        let op = &layer_ops[oi];
+                        match abl2 {
+                            "noattncore" if matches!(op, Op::Attn { .. }) => { oi += 1; continue; }
+                            "nomatvec" if matches!(op, Op::Matvec { .. }) => { oi += 1; continue; }
+                            "noprep" if matches!(op, Op::StdPrep { .. }) => { oi += 1; continue; }
+                            "skipq" if matches!(op, Op::Matvec { out: 4096, .. }) => { oi += 1; continue; }
+                            "skipo" if matches!(op, Op::Matvec { out: 2048, .. }) => { oi += 1; continue; }
+                            "skipkv" if matches!(op, Op::Matvec { out: 512, .. }) => { oi += 1; continue; }
+                            _ => {}
+                        }
+                        runtime.encode_op(enc, op, kv, pos);
+                        oi += 1;
+                    }
                 }
                 let router = layer.router_w.expect("F32 router");
+                let mut use_sel = false;
+                if abl != "noroute" {
+                // ROUND12 (copy-only): UNDERKEEL_ROUTE_FUSED=1 encodes
+                // dot + top-k selection as ONE dispatch (last-TG
+                // epilogue). Default off until benched.
+                static ROUTE_FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let route_fused = *ROUTE_FUSED.get_or_init(|| {
+                    std::env::var("UNDERKEEL_ROUTE_FUSED").map(|v| v != "0").unwrap_or(false)
+                });
+                // ROUND13 (copy-only): UNDERKEEL_ROUTE_SEL=1 encodes
+                // dot2 ONLY; the dual gate+up kernel derives the topk
+                // selection redundantly per TG and writes ids/scales
+                // itself, so the standalone topk3 dispatch leaves the
+                // critical path. Conditions mirror the topk3 encode
+                // gate (k <= 8, n_expert <= 128) plus the dual-kernel
+                // shape gate (ff % 16 == 0, hidden % 256 == 0).
+                static ROUTE_SEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let route_sel = *ROUTE_SEL.get_or_init(|| {
+                    std::env::var("UNDERKEEL_ROUTE_SEL").map(|v| v != "0").unwrap_or(true)
+                });
+                use_sel = route_sel
+                    && !route_fused
+                    && abl.is_empty()
+                    && abl2.is_empty()
+                    && k <= 8
+                    && n_expert <= 128
+                    && ff % 16 == 0
+                    && hidden % 256 == 0
+                    && runtime.encode_moe_route_dot2(
+                        enc,
+                        router.off,
+                        plan.bh,
+                        plan.brouter,
+                        n_expert,
+                        hidden,
+                        k,
+                        norm,
+                        scale,
+                    );
+                if use_sel {
+                    // dot2 encoded; selection happens in the dual kernel.
+                } else if route_fused
+                    && runtime.encode_moe_route_fused(
+                        enc,
+                        router.off,
+                        plan.bh,
+                        plan.brouter,
+                        plan.bids,
+                        plan.bscales,
+                        plan.bctr,
+                        n_expert,
+                        hidden,
+                        k,
+                        norm,
+                        scale,
+                    )
+                {
+                    // fused route encoded
+                } else if !use_sel {
                 runtime.encode_moe_route(
                     enc,
                     router.off,
@@ -1255,10 +1588,25 @@ impl GgufLlm {
                     norm,
                     scale,
                 );
-                runtime.encode_op(enc, &Op::Zero { x: plan.bacc, n: hidden }, kv, pos);
+                }
+                } // abl != noroute
                 // Selected experts share one grid. Slot s of each activation
                 // is a contiguous vector, so gate and up must not overlap.
                 let up_base = plan.bgu + (k * ff * 4) as u64;
+                if abl != "noexperts" && abl != "bare" && abl != "noexp_nolm" {
+                if use_sel {
+                    // ROUND13: dual gate+up+SiLU with in-kernel topk
+                    // selection (ids/scales written by TG0).
+                    runtime.encode_q4k_dual_sel_indexed(
+                        enc, layer.gate.off, layer.up.off, plan.bids, plan.bscales, plan.brouter,
+                        plan.bh, plan.bm, ff, hidden, k, n_expert, norm, scale,
+                    );
+                } else if ff % 16 == 0 && hidden % 256 == 0 {
+                    // ROUND6 (copy-only): fused gate+up+SiLU, one dispatch.
+                    runtime.encode_q4k_dual_indexed(
+                        enc, layer.gate.off, layer.up.off, plan.bids, plan.bh, plan.bm, ff, hidden, k,
+                    );
+                } else {
                 runtime.encode_q4k_indexed(
                     enc, layer.gate.off, plan.bids, plan.bh, plan.bgu, ff, hidden, k, 0,
                 );
@@ -1266,19 +1614,28 @@ impl GgufLlm {
                     enc, layer.up.off, plan.bids, plan.bh, up_base, ff, hidden, k, 0,
                 );
                 runtime.encode_moe_silu(enc, plan.bgu, up_base, plan.bm, ff, k);
+                }
                 match layer.down.fmt {
                     Fmt::Q4_K => runtime.encode_q4k_indexed(
                         enc, layer.down.off, plan.bids, plan.bm, plan.bo, hidden, ff, k, ff as u64,
                     ),
                     Fmt::Q6_K => runtime.encode_q6k_indexed(
                         enc, layer.down.off, plan.bids, plan.bm, plan.bo, hidden, ff, k, ff as u64,
+                        crate::keel::q6k_repack_enabled(),
                     ),
                     Fmt::Q4_0 | Fmt::Q5_K | Fmt::Q8_0 | Fmt::F16 | Fmt::BF16 | Fmt::F32
                     | Fmt::MlxQ4 | Fmt::MlxQ2 => {
                         unreachable!("fused MoE only indexes Q4_K and Q6_K down projections")
                     }
                 }
-                runtime.encode_moe_fma(enc, plan.bacc, plan.bo, plan.bscales, hidden, k);
+                } // abl != noexperts
+                // ROUND6 v2 (copy-only): FMA overwrites bacc (no Zero op
+                // needed), then the stock ResNorm. Combine-norm single-TG
+                // fusion was a measured net loss (see Round 6 report).
+                if abl != "nofma" {
+                runtime.encode_moe_fma0(enc, plan.bacc, plan.bo, plan.bscales, hidden, k);
+                }
+                if abl != "nofma" && abl != "noresnorm" {
                 runtime.encode_op(
                     enc,
                     &Op::ResNorm {
@@ -1292,8 +1649,20 @@ impl GgufLlm {
                     kv,
                     pos,
                 );
+                } // abl != nofma && abl != noresnorm
             }
-            runtime.encode_op(enc, &plan.lm, kv, pos);
+            if !skip_lm && abl != "nolmhead" && abl != "noexp_nolm" {
+                runtime.encode_op(enc, &plan.lm, kv, pos);
+                // ROUND7 (copy-only): UNDERKEEL_GPU_ARGMAX=1 appends the
+                // two-stage GPU argmax; moe_token then reads 4 bytes
+                // instead of copying + scanning the full logits.
+                static GAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *GAM.get_or_init(|| std::env::var("UNDERKEEL_GPU_ARGMAX").map(|v| v != "0").unwrap_or(true))
+                    && runtime.encode_argmax_logits(enc, graph.logits, graph.vocab)
+                {
+                    runtime.moe_argmax_fresh.set(true);
+                }
+            }
         });
     }
 
@@ -1303,6 +1672,14 @@ impl GgufLlm {
             self.forward_moe_fused(tok);
             return;
         }
+        // ROUND14: the graph expert path (expert_ops) reads expert
+        // weights with stock-layout plain pipes; with the load-time
+        // Q6_K repack on, only the fused path (indexed TPACK kernel)
+        // may read the down stacks. Fail loud instead of corrupting.
+        assert!(
+            !crate::keel::q6k_repack_enabled(),
+            "UNDERKEEL_Q6K_REPACK requires the fused MoE path (graph fallback reads stock layout)"
+        );
         let n_layers = self.moe.as_ref().expect("MoE forward").layers.len();
         let pos = self.pos;
         for li in 0..n_layers {
@@ -1409,6 +1786,39 @@ impl GgufLlm {
     }
 
     fn moe_token(&self) -> u32 {
+        // ROUND13 (copy-only): direct selection check. With
+        // UNDERKEEL_ROUTE_SEL_CHECK=<path>, append the LAST layer's
+        // (ids, scale bits) after every decode forward, so a stock run
+        // and a sel run of the same greedy generation can be diffed
+        // line-by-line (ids and scales compared bitwise).
+        static SELCHK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if let Some(path) = SELCHK.get_or_init(|| std::env::var("UNDERKEEL_ROUTE_SEL_CHECK").ok()) {
+            if let Some(plan) = self.moe.as_ref() {
+                use std::io::Write as _;
+                let k = plan.n_used;
+                let mut idf = vec![0f32; k];
+                self.rt.read_act(plan.bids, &mut idf);
+                let mut sc = vec![0f32; k];
+                self.rt.read_act(plan.bscales, &mut sc);
+                let ids: Vec<String> = idf.iter().map(|v| v.to_bits().to_string()).collect();
+                let scb: Vec<String> = sc.iter().map(|v| format!("{:08x}", v.to_bits())).collect();
+                static CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = writeln!(f, "n={n} ids={} sc={}", ids.join(","), scb.join(","));
+                }
+            }
+        }
+        // ROUND7 (copy-only): GPU argmax readback when the fused forward
+        // encoded it (flag is cleared by every fused forward, set only
+        // when the argmax was encoded, and consumed here exactly once).
+        static GAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *GAM.get_or_init(|| std::env::var("UNDERKEEL_GPU_ARGMAX").map(|v| v != "0").unwrap_or(true))
+            && self.rt.moe_argmax_fresh.get()
+        {
+            self.rt.moe_argmax_fresh.set(false);
+            return self.rt.argmax_result();
+        }
         let logits = self.rt.act_slice(self.graph.logits, self.graph.vocab);
         let mut best_i = 0u32;
         let mut best = f32::NEG_INFINITY;
@@ -1475,6 +1885,437 @@ impl GgufLlm {
     /// Prefill `tokens` into KV cache starting at `self.pos`.
     /// Uses batched `k <= prefill_batch` (default 64 with FP16-MMA, 32 with FP32; override with `LLM_PREFILL_BATCH`)
     /// when `batch_prefill` is true; returns the final token's greedy prediction.
+    /// ROUND9 (copy-only): can the grouped/batched MoE prefill path run
+    /// this model? Requires the fused-MoE shape, F32 KV, and layer
+    /// segments built only from ops with verified batched forms.
+    fn moe_batch_prefill_ok(&self) -> bool {
+        if std::env::var("UNDERKEEL_MOE_BATCH_PREFILL")
+            .map(|v| v == "0" || v == "off")
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if !self.moe_fused_ok() || self.kv.kv_fmt != KvFmt::F32 {
+            return false;
+        }
+        let plan = self.moe.as_ref().unwrap();
+        let hidden = self.cfg.hidden;
+        let q_dim = self.cfg.heads * self.cfg.hd;
+        let kv_dim = self.cfg.kvh * self.cfg.hd;
+        // (base, row elems) for every act alloc a segment op may touch.
+        let bases: [(Act, usize); 7] = [
+            (plan.bx, hidden),
+            (plan.bh, hidden),
+            (plan.bo, hidden),
+            (plan.ba, q_dim),
+            (plan.bk_sep, kv_dim),
+            (plan.bv_sep, kv_dim),
+            (plan.bqkv, q_dim + 2 * kv_dim),
+        ];
+        let row_of = |off: Act| -> Option<usize> {
+            bases.iter().find(|(b, _)| *b == off).map(|(_, r)| *r)
+        };
+        let within = |off: Act| -> bool {
+            bases
+                .iter()
+                .any(|(b, r)| off >= *b && off < *b + (*r * 4) as u64)
+        };
+        for layer in &plan.layers {
+            for op in &self.graph.ops[layer.ops_lo..layer.ops_hi] {
+                match op {
+                    Op::RmsNorm { x, y, w: _, rows: 1, n, .. } => {
+                        if row_of(*x) != Some(*n) || row_of(*y) != Some(*n) {
+                            return false;
+                        }
+                    }
+                    Op::Matvec { w, x, y, inn, out: _, pro: Prologue::None, .. } => {
+                        if !matches!(w.fmt, Fmt::Q4_K | Fmt::Q6_K | Fmt::Q5_K | Fmt::Q8_0) {
+                            return false;
+                        }
+                        if row_of(*x) != Some(*inn) || row_of(*y).is_none() {
+                            return false;
+                        }
+                    }
+                    Op::AddBias { v, n, .. } => {
+                        if row_of(*v) != Some(*n) {
+                            return false;
+                        }
+                    }
+                    Op::StdPrep { q, k, v, .. } => {
+                        if !within(*q) || !within(*k) || !within(*v) {
+                            return false;
+                        }
+                    }
+                    Op::Attn { q, k, v, out, prep: None, .. } => {
+                        if !within(*q) || !within(*k) || !within(*v) || !within(*out) {
+                            return false;
+                        }
+                    }
+                    Op::ResNorm { .. } => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// ROUND9 (copy-only): grouped/batched MoE prefill for one chunk of
+    /// `tokens` at `self.pos` (the caller advances `pos`). Per layer:
+    /// submit A runs the batched attention segment plus per-token GPU
+    /// routing; the CPU groups the routed assignments by expert; submit B
+    /// gathers token activations into expert-major rows and runs batched
+    /// gate/up/down per expert, then a weighted combine and batched
+    /// ResNorm. Returns the greedy prediction for the chunk's last token
+    /// when `want_pred` is set.
+    fn prefill_moe_chunk(&mut self, tokens: &[u32], want_pred: bool) -> Option<u32> {
+        let t_n = tokens.len();
+        let hidden = self.cfg.hidden;
+        let q_dim = self.cfg.heads * self.cfg.hd;
+        let kv_dim = self.cfg.kvh * self.cfg.hd;
+        let eps = self.cfg.eps;
+        let start_pos = self.pos;
+        let mut ids_f: Vec<f32> = Vec::new();
+        let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(256);
+        let dbg_t = std::env::var("UNDERKEEL_MOE_BATCH_DEBUG").is_ok();
+        // ROUND10: batched Submit-A prep/attn/route (default on; =0 reverts each to the per-token loop).
+        let r10_prep_b = std::env::var("UNDERKEEL_R10_PREP_B").map(|v| v != "0").unwrap_or(true);
+        // ROUND10: attn_flash_b is OPT-IN (=1): its online-softmax reduction
+        // moves KL Reference PPL 10.6856 -> 10.6712, failing the Phase 5
+        // exactness bar, so the per-token attention stays the default.
+        // ROUND12: default ON since the flash nondeterminism was
+        // root-caused (missing threadgroup barrier before the red[]
+        // overwrite in the flash kernels) and fixed; 6/6 KL runs at
+        // exactly the stock PPL (10.6856). UNDERKEEL_R10_ATTN_B=0
+        // restores the per-token attention path.
+        let r10_attn_b = std::env::var("UNDERKEEL_R10_ATTN_B").map(|v| v != "0").unwrap_or(true);
+        let r10_route_b = std::env::var("UNDERKEEL_R10_ROUTE_B").map(|v| v != "0").unwrap_or(true);
+        // ROUND10: grouped-tile expert kernel (opt-in until measured; =1 enables).
+        let r10_grouped = std::env::var("UNDERKEEL_R10_GROUPED").map(|v| v == "1").unwrap_or(false);
+        let (mut t_a, mut t_g, mut t_b) = (0.0f64, 0.0f64, 0.0f64);
+        let mut pred: Option<u32> = None;
+        let mut lm_logits: Vec<f32> = Vec::new();
+        {
+            let GgufLlm { rt, graph, kv, moe, .. } = self;
+            let plan = moe.as_ref().expect("fused MoE");
+            let ff = plan.ff;
+            let n_expert = plan.n_expert;
+            let k = plan.n_used;
+            let norm = plan.norm_topk;
+            let scale = if plan.weight_scale == 0.0 { 1.0 } else { plan.weight_scale };
+            ids_f.resize(t_n * k, 0.0);
+            // The QK matvec writes packed [T][qk_row] into PQ because the
+            // bqkv slot stride (q_dim + 2*kv_dim) differs from its `out`.
+            let mut qk_row = q_dim + 2 * kv_dim;
+            if let Some(l0) = plan.layers.first() {
+                for op in &graph.ops[l0.ops_lo..l0.ops_hi] {
+                    if let Op::Matvec { y, out, .. } = op {
+                        if *y == plan.bqkv {
+                            qk_row = *out;
+                            break;
+                        }
+                    }
+                }
+            }
+            // (graph base, graph row, batch base, batch row), in elems.
+            let table: [(Act, usize, Act, usize); 7] = [
+                (plan.bx, hidden, plan.bx, hidden),
+                (plan.bh, hidden, plan.bh, hidden),
+                (plan.bo, hidden, plan.bo, hidden),
+                (plan.ba, q_dim, plan.ba, q_dim),
+                (plan.bk_sep, kv_dim, plan.bk_sep, kv_dim),
+                (plan.bv_sep, kv_dim, plan.bv_sep, kv_dim),
+                (plan.bqkv, q_dim + 2 * kv_dim, plan.pq, qk_row),
+            ];
+            let map_off = |off: Act, t: usize| -> Act {
+                for (base, grow, bbase, brow) in table {
+                    if off >= base && off < base + (grow * 4) as u64 {
+                        return bbase + (t * brow * 4) as u64 + (off - base);
+                    }
+                }
+                off
+            };
+            for (li, layer) in plan.layers.iter().enumerate() {
+                let seg = &graph.ops[layer.ops_lo..layer.ops_hi];
+                let t0 = std::time::Instant::now();
+                rt.submit_encoder(|runtime, enc| {
+                    if li == 0 {
+                        // Batched embed (encode_embed would be wrong here:
+                        // its shared CPU token slot is read at GPU exec
+                        // time, so N tokens in one buffer all embed the
+                        // last id).
+                        assert!(
+                            runtime.encode_embed_b(enc, tokens, plan.bx),
+                            "MoE batch embed failed"
+                        );
+                    }
+                    for op in seg {
+                        match op {
+                            Op::RmsNorm { x, y, w, n, eps, .. } => {
+                                assert!(
+                                    runtime.encode_rms_b(enc, *x, *y, *w, *n, *eps, t_n),
+                                    "batch rms failed"
+                                );
+                            }
+                            Op::Matvec { w, x, y, inn, out, cap, .. } => {
+                                let yb = if *y == plan.bqkv { plan.pq } else { *y };
+                                if std::env::var("UNDERKEEL_R9_A_OLD").is_ok() {
+                                    let mut s = 0usize;
+                                    while s < t_n {
+                                        let (consume, rows) = moe_batch_chunk(t_n - s);
+                                        assert!(
+                                            runtime.encode_matvec_b(
+                                                enc,
+                                                *w,
+                                                *x + (s * inn * 4) as u64,
+                                                yb + (s * out * 4) as u64,
+                                                *inn,
+                                                *out,
+                                                *cap,
+                                                rows,
+                                            ),
+                                            "batch matvec failed"
+                                        );
+                                        s += consume;
+                                    }
+                                } else {
+                                    // ROUND9b: one indexed-kernel dispatch
+                                    // for all T rows (slot = token, eid = 0
+                                    // via PZ, x_stride = inn). Same kernel
+                                    // math as the per-token encode_op path.
+                                    match w.fmt {
+                                        Fmt::Q4_K => runtime.encode_q4k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                        Fmt::Q6_K => runtime.encode_q6k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64, false),
+                                        Fmt::Q5_K => runtime.encode_q5k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                        Fmt::Q8_0 => runtime.encode_q8_0_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                        _ => unreachable!("segment matvec fmt escaped the batch classifier"),
+                                    }
+                                }
+                            }
+                            Op::AddBias { v, b, n } => {
+                                assert!(
+                                    runtime.encode_addbias_b(enc, *v, *b, *n, t_n),
+                                    "batch addbias failed"
+                                );
+                            }
+                            Op::StdPrep { q, k: kk, v, layer, nq, nk, fr, heads, kvh, hd, rope_dim, rope_neox, eps } => {
+                                // ROUND10: one batched std_prep_g_b dispatch
+                                // for all T rows (strides derived from the
+                                // offset map); fallback = per-token loop.
+                                let batched = r10_prep_b && runtime.encode_std_prep_b(
+                                    enc, kv,
+                                    map_off(*q, 0), map_off(*kk, 0), map_off(*v, 0),
+                                    *layer, *nq, *nk, *fr, *heads, *kvh, *hd,
+                                    *rope_dim, *rope_neox, *eps, start_pos, t_n,
+                                    ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
+                                    ((map_off(*kk, 1) - map_off(*kk, 0)) / 4) as usize,
+                                    ((map_off(*v, 1) - map_off(*v, 0)) / 4) as usize,
+                                );
+                                if !batched {
+                                    for t in 0..t_n {
+                                        let mut o2 = op.clone();
+                                        if let Op::StdPrep { q, k: kk, v, .. } = &mut o2 {
+                                            *q = map_off(*q, t);
+                                            *kk = map_off(*kk, t);
+                                            *v = map_off(*v, t);
+                                        }
+                                        runtime.encode_op(enc, &o2, kv, start_pos + t);
+                                    }
+                                }
+                            }
+                            Op::Attn { q, out, layer, heads, hd, kvh, win, scale, prep, .. } => {
+                                // ROUND10: one batched attn_flash_b dispatch
+                                // for all T rows (only when the op carries
+                                // no fused prep of its own); fallback =
+                                // per-token loop.
+                                let batched = r10_attn_b && prep.is_none() && runtime.encode_attn_flash_b(
+                                    enc, map_off(*q, 0), kv, *layer, map_off(*out, 0),
+                                    *heads, *hd, *kvh, *win, *scale, start_pos, t_n,
+                                    ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
+                                    ((map_off(*out, 1) - map_off(*out, 0)) / 4) as usize,
+                                );
+                                if !batched {
+                                    for t in 0..t_n {
+                                        let mut o2 = op.clone();
+                                        if let Op::Attn { q, k: kk, v, out, .. } = &mut o2 {
+                                            *q = map_off(*q, t);
+                                            *kk = map_off(*kk, t);
+                                            *v = map_off(*v, t);
+                                            *out = map_off(*out, t);
+                                        }
+                                        runtime.encode_op(enc, &o2, kv, start_pos + t);
+                                    }
+                                }
+                            }
+                            Op::ResNorm { bf, bx, bh, wnext, n, eps } => {
+                                assert!(
+                                    runtime.encode_resnorm_b(enc, *bf, *bx, *bh, *wnext, *n, *eps, t_n),
+                                    "batch resnorm failed"
+                                );
+                            }
+                            _ => unreachable!("segment op escaped the batch classifier"),
+                        }
+                    }
+                    let router = layer.router_w.expect("F32 router");
+                    // ROUND10: 2 dispatches for all T rows replace the 2T
+                    // per-token route dispatches; fallback = per-token loop.
+                    let batched_route = r10_route_b && runtime.encode_moe_route_b(
+                        enc,
+                        router.off,
+                        plan.bh,
+                        plan.prouter,
+                        plan.pbids,
+                        plan.pbscales,
+                        n_expert,
+                        hidden,
+                        k,
+                        norm,
+                        scale,
+                        t_n,
+                    );
+                    if !batched_route {
+                        for t in 0..t_n {
+                            runtime.encode_moe_route(
+                                enc,
+                                router.off,
+                                plan.bh + (t * hidden * 4) as u64,
+                                plan.prouter + (t * n_expert * 4) as u64,
+                                plan.pbids + (t * k * 4) as u64,
+                                plan.pbscales + (t * k * 4) as u64,
+                                n_expert,
+                                hidden,
+                                k,
+                                norm,
+                                scale,
+                            );
+                        }
+                    }
+                });
+                if dbg_t { t_a += t0.elapsed().as_secs_f64(); }
+                let t0 = std::time::Instant::now();
+                // CPU grouping (submit_encoder has waited, ids are final).
+                rt.read_act(plan.pbids, &mut ids_f);
+                groups.clear();
+                let rows_used = moe_group_rows(&ids_f, t_n, k, n_expert, plan.pidx, plan.pslotrow, plan.peid, rt, &mut groups);
+                if r10_grouped {
+                    // ROUND10: (eid, r0, cnt) descriptors for the grouped-tile kernel.
+                    let mut gf: Vec<f32> = Vec::with_capacity(groups.len() * 3);
+                    for &(e, r0, c) in &groups {
+                        gf.push(f32::from_bits(e as u32));
+                        gf.push(f32::from_bits(r0 as u32));
+                        gf.push(f32::from_bits(c as u32));
+                    }
+                    rt.write_act(plan.pgroups, &gf);
+                }
+                if dbg_t { t_g += t0.elapsed().as_secs_f64(); }
+                let t0 = std::time::Instant::now();
+                let skip_exp = std::env::var("UNDERKEEL_R9_SKIP_EXPERTS").is_ok();
+                rt.submit_encoder(|runtime, enc| {
+                    runtime.encode_gather_rows(enc, plan.bh, plan.pidx, plan.pgx, rows_used, hidden);
+                    if std::env::var("UNDERKEEL_R9_B_OLD").is_ok() {
+                        // ROUND14: B_OLD's batch pipes read the stock
+                        // layout; never combine with the load-time repack.
+                        assert!(
+                            !crate::keel::q6k_repack_enabled(),
+                            "UNDERKEEL_Q6K_REPACK is incompatible with UNDERKEEL_R9_B_OLD"
+                        );
+                        for &(e, r0, c) in &groups {
+                            if skip_exp { continue; }
+                            let gate = expert_slice(layer.gate, e, ff as u64, hidden as u64);
+                            let up = expert_slice(layer.up, e, ff as u64, hidden as u64);
+                            let down = expert_slice(layer.down, e, hidden as u64, ff as u64);
+                            let mut done = 0usize;
+                            let mut r = r0;
+                            while done < c {
+                                let (consume, rows) = moe_batch_chunk(c - done);
+                                let gx = plan.pgx + (r * hidden * 4) as u64;
+                                let gg = plan.pgg + (r * ff * 4) as u64;
+                                let gu = plan.pgu + (r * ff * 4) as u64;
+                                let gm = plan.pgm + (r * ff * 4) as u64;
+                                let go = plan.pgo + (r * hidden * 4) as u64;
+                                assert!(runtime.encode_matvec_b(enc, gate, gx, gg, hidden, ff, 0.0, rows), "expert gate failed");
+                                assert!(runtime.encode_matvec_b(enc, up, gx, gu, hidden, ff, 0.0, rows), "expert up failed");
+                                assert!(runtime.encode_silu_b(enc, gg, gu, gm, ff, rows), "expert silu failed");
+                                assert!(runtime.encode_matvec_b(enc, down, gm, go, ff, hidden, 0.0, rows), "expert down failed");
+                                r += rows;
+                                done += consume;
+                            }
+                        }
+                    } else {
+                        // ROUND9b: gate/up/silu/down as FOUR indexed-kernel
+                        // dispatches for the whole grouped row set (slot =
+                        // grouped row, eid = per-row expert via PEID, x =
+                        // the row's own gathered activation). Same kernels
+                        // the per-token fused decode path uses.
+                        if r10_grouped && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K {
+                            // ROUND10: grouped-tile gate and up (weight
+                            // blocks dequantized once per 4 same-expert
+                            // rows), then the stock silu combine.
+                            runtime.encode_q4k_grouped(enc, layer.gate.off, plan.pgroups, plan.pgx, plan.pgg, ff, hidden, groups.len());
+                            runtime.encode_q4k_grouped(enc, layer.up.off, plan.pgroups, plan.pgx, plan.pgu, ff, hidden, groups.len());
+                            runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
+                        } else if std::env::var("UNDERKEEL_R9_B_NODUAL").is_ok() {
+                            runtime.encode_q4k_indexed(enc, layer.gate.off, plan.peid, plan.pgx, plan.pgg, ff, hidden, rows_used, hidden as u64);
+                            runtime.encode_q4k_indexed(enc, layer.up.off, plan.peid, plan.pgx, plan.pgu, ff, hidden, rows_used, hidden as u64);
+                            runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
+                        } else {
+                            // ROUND9c: fused gate+up+SiLU in ONE indexed
+                            // dispatch (dual kernel, strided x).
+                            runtime.encode_q4k_dual_b(enc, layer.gate.off, layer.up.off, plan.peid, plan.pgx, plan.pgm, ff, hidden, rows_used, hidden as u64);
+                        }
+                        match layer.down.fmt {
+                            Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64),
+                            Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64, crate::keel::q6k_repack_enabled()),
+                            _ => unreachable!("down fmt escaped moe_fused_ok"),
+                        }
+                    }
+                    runtime.encode_bcombine(enc, plan.pgo, plan.pslotrow, plan.pbscales, plan.bo, hidden, k, t_n);
+                    assert!(
+                        runtime.encode_resnorm_b(enc, plan.bo, plan.bx, plan.bh, layer.next_norm, hidden, eps, t_n),
+                        "batch expert resnorm failed"
+                    );
+                });
+                if dbg_t { t_b += t0.elapsed().as_secs_f64(); }
+            }
+            if dbg_t {
+                eprintln!("[r9] chunk t={t_n} submitA={:.1}ms group={:.1}ms submitB={:.1}ms", t_a * 1e3, t_g * 1e3, t_b * 1e3);
+            }
+            if want_pred {
+                rt.submit_encoder(|runtime, enc| {
+                    runtime.moe_argmax_fresh.set(false);
+                    let mut lm = plan.lm.clone();
+                    if let Op::Matvec { x, .. } = &mut lm {
+                        *x = plan.bh + ((t_n - 1) * hidden * 4) as u64;
+                    }
+                    runtime.encode_op(enc, &lm, kv, start_pos + t_n - 1);
+                    if runtime.encode_argmax_logits(enc, graph.logits, graph.vocab) {
+                        runtime.moe_argmax_fresh.set(true);
+                    }
+                });
+                if rt.moe_argmax_fresh.get() {
+                    rt.moe_argmax_fresh.set(false);
+                    pred = Some(rt.argmax_result());
+                } else {
+                    lm_logits = rt.act_slice(graph.logits, graph.vocab).to_vec();
+                }
+            }
+        }
+        if let Some(p) = pred {
+            return Some(p);
+        }
+        if want_pred && !lm_logits.is_empty() {
+            let mut best_i = 0u32;
+            let mut best = f32::NEG_INFINITY;
+            for (i, &v) in lm_logits.iter().enumerate() {
+                if v > best {
+                    best = v;
+                    best_i = i as u32;
+                }
+            }
+            return Some(best_i);
+        }
+        None
+    }
+
     pub fn prefill(&mut self, tokens: &[u32], batch_prefill: bool) -> Option<u32> {
         let max_b = if self.rt.prefill_fp16_mma { MAX_BATCH } else { 32 };
         let pbatch: usize = std::env::var("LLM_PREFILL_BATCH")
@@ -1483,6 +2324,25 @@ impl GgufLlm {
             .unwrap_or(max_b)
             .clamp(2, max_b);
         let mut last = None;
+        // ROUND9 (copy-only): grouped/batched MoE prefill fast path.
+        if self.moe.is_some() && batch_prefill && tokens.len() >= 4 && self.moe_batch_prefill_ok() {
+            let mut last = None;
+            let mut i = 0usize;
+            let chunk_t = std::env::var("UNDERKEEL_R9_T")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v >= 1 && v <= MOE_PREFILL_T)
+                .unwrap_or(MOE_PREFILL_T);
+            while i < tokens.len() {
+                let t = (tokens.len() - i).min(chunk_t);
+                self.ensure_capacity(t);
+                last = self.prefill_moe_chunk(&tokens[i..i + t], i + t == tokens.len());
+                self.pos += t;
+                i += t;
+            }
+            self.moe_skip_lm = false;
+            return last;
+        }
         let mut i = 0usize;
         while i < tokens.len() {
             let rem = tokens.len() - i;
@@ -1501,8 +2361,26 @@ impl GgufLlm {
             } else {
                 self.ensure_capacity(1);
                 let pred = if self.moe.is_some() {
+                    // ROUND8 (copy-only): intermediate prefill tokens
+                    // skip the lm_head GPU work too (the Round 6 change
+                    // only skipped the CPU readback). KV state is
+                    // unaffected: lm_head is a terminal read of the
+                    // final hidden state. The final token of the call
+                    // keeps the full forward, preserving the return
+                    // value exactly.
+                    self.moe_skip_lm = i + 1 != tokens.len();
                     self.forward_moe(tokens[i]);
-                    self.moe_token()
+                    // ROUND6 (copy-only): only the final prompt token needs
+                    // the lm_head + CPU argmax readback; intermediate
+                    // prefill tokens skip both (their predictions are
+                    // discarded by the caller anyway). Command buffers
+                    // execute in submission order, so act-buffer reuse
+                    // across the queued forwards stays hazard-free.
+                    if i + 1 == tokens.len() {
+                        self.moe_token()
+                    } else {
+                        0
+                    }
                 } else {
                     self.rt
                         .encode_token_gpu_embed_argmax(&self.graph, &self.kv, self.pos, tokens[i])
@@ -1513,6 +2391,7 @@ impl GgufLlm {
                 i += 1;
             }
         }
+        self.moe_skip_lm = false;
         last
     }
 
