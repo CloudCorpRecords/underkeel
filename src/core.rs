@@ -5300,7 +5300,11 @@ kernel void keel_q4k_grouped(
 }
 
 fn dual_indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64) -> String {
-    let groups = crate::keel::q4k_indexed_grid(rows as usize).0 as u64;
+    dual_indexed_expert_msl_n(src, stride, rows, x_stride, crate::keel::idx_nsg())
+}
+
+fn dual_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64, nsg: usize) -> String {
+    let groups = (rows as usize).div_ceil(nsg * 4) as u64;
     let src = indexed_expert_msl(src, stride, rows, x_stride, groups);
     // Second weight base (the up projection) on buffer(4).
     let needle = "    device const uint* eid [[buffer(3)]],";
@@ -5390,8 +5394,12 @@ fn dual_indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64) -
 /// (same lane layout, same simd reductions, same lowest-index
 /// tie-break), so the derived ids are bit-identical to topk3's.
 fn dual_sel_indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64) -> String {
-    let groups = crate::keel::q4k_indexed_grid(rows as usize).0 as u64;
-    let src = dual_indexed_expert_msl(src, stride, rows, x_stride);
+    dual_sel_indexed_expert_msl_n(src, stride, rows, x_stride, crate::keel::idx_nsg())
+}
+
+fn dual_sel_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64, nsg: usize) -> String {
+    let groups = (rows as usize).div_ceil(nsg * 4) as u64;
+    let src = dual_indexed_expert_msl_n(src, stride, rows, x_stride, nsg);
     // RouteP13 struct at file scope, before the kernel.
     let needle = "kernel void keel_q4k_matvec_q4k(";
     assert!(src.contains(needle), "dual-sel: kernel needle");
@@ -8711,9 +8719,9 @@ impl Runtime {
         if let Some(p) = self.keel_q4k_dual_pipes.borrow().get(&(rows, cols)) {
             return p.clone();
         }
-        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::idx_nsg(), 4);
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg(), 4);
         let stride = (rows * (cols / 256) * 144) as u64;
-        let src = dual_indexed_expert_msl(src, stride, rows as u64, 0);
+        let src = dual_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg());
         let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual indexed pipeline");
         self.keel_q4k_dual_pipes.borrow_mut().insert((rows, cols), p.clone());
         p
@@ -8795,7 +8803,7 @@ impl Runtime {
         enc.set_buffer(2, Some(act), y);
         enc.set_buffer(3, Some(act), ids);
         enc.set_buffer(4, Some(arena), up_off);
-        let (groups, threads) = crate::keel::q4k_indexed_grid(rows);
+        let (groups, threads) = crate::keel::q4k_dual_grid(rows);
         enc.dispatch_thread_groups(
             MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
             MTLSize { width: threads as u64, height: 1, depth: 1 },
@@ -8808,9 +8816,9 @@ impl Runtime {
         if let Some(p) = self.keel_q4k_dual_sel_pipes.borrow().get(&(rows, cols)) {
             return p.clone();
         }
-        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::idx_nsg(), 4);
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg(), 4);
         let stride = (rows * (cols / 256) * 144) as u64;
-        let src = dual_sel_indexed_expert_msl(src, stride, rows as u64, 0);
+        let src = dual_sel_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg());
         let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual-sel indexed pipeline");
         self.keel_q4k_dual_sel_pipes.borrow_mut().insert((rows, cols), p.clone());
         p
@@ -8867,7 +8875,7 @@ impl Runtime {
         enc.set_buffer(6, Some(act), ids);
         enc.set_buffer(7, Some(act), scales);
         enc.set_bytes(8, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
-        let (groups, threads) = crate::keel::q4k_indexed_grid(rows);
+        let (groups, threads) = crate::keel::q4k_dual_grid(rows);
         enc.dispatch_thread_groups(
             MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
             MTLSize { width: threads as u64, height: 1, depth: 1 },

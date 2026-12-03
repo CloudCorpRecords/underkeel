@@ -6057,6 +6057,27 @@ pub fn q4k_indexed_grid(rows: usize) -> (usize, usize) {
 
 /// ROUND7 (copy-only): env-selectable simdgroup count for the indexed
 /// expert Q4_K geometry (default 8 = stock 32 rows/TG).
+/// ROUND16 (copy-only): dual-kernel-scoped simdgroup count for the
+/// gate+up dual family (decode pipes only; prefill dual_b and the plain
+/// indexed pipes keep idx_nsg()). Env UNDERKEEL_DUAL_NSG, fallback
+/// idx_nsg() (stock 8 = 32 rows/TG at nr=4).
+pub fn dual_nsg() -> usize {
+    static NSG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *NSG.get_or_init(|| {
+        std::env::var("UNDERKEEL_DUAL_NSG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n >= 1 && n <= 16)
+            .unwrap_or_else(idx_nsg)
+    })
+}
+
+/// Grid for the dual gate+up kernels at dual_nsg() x 4 rows/TG.
+pub fn q4k_dual_grid(rows: usize) -> (usize, usize) {
+    let nsg = dual_nsg();
+    (rows.div_ceil(nsg * 4), nsg * 32)
+}
+
 pub fn idx_nsg() -> usize {
     static NSG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *NSG.get_or_init(|| {
