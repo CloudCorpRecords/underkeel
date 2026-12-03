@@ -492,6 +492,12 @@ impl UnderkeelEngine {
                     llm.generate_n1(prompt_ids, gen, true)
                 };
                 llm.prefix_cache = prev;
+                // PHASE17 (timing-only): wrongness probe for the dense
+                // ablation harness — env-gated token dump on the bench path.
+                if std::env::var("UNDERKEEL_BENCH_TOKENS").is_ok() {
+                    let n = st.tokens.len().min(32);
+                    eprintln!("[bench-tokens] {:?}", &st.tokens[..n]);
+                }
                 (st.prefill_s, st.decode_s, st.tokens.len())
             }
             Backend::Gemma4 { .. } => {
