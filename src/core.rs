@@ -12188,9 +12188,12 @@ kernel void moe_route1(
         let npos = pos + 1;
         let active_len = if win != 0 && npos > win { win } else { npos };
         let use_splitk = (kv.is_q8() || (self.splitk_on && active_len >= {
-            // ROUND7 (copy-only): UNDERKEEL_SPLITK_MIN overrides the 256 floor.
+            // ROUND7 (copy-only): UNDERKEEL_SPLITK_MIN overrides the floor.
+            // PHASE14: default floor 128 -> 32 (short-prompt split-K with
+            // count 4 won its A/B at prompt 32, 4/5 pairs; count 1 at short
+            // lengths loses, which is what the old table gave below 128).
             static SKMIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *SKMIN.get_or_init(|| std::env::var("UNDERKEEL_SPLITK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
+            *SKMIN.get_or_init(|| std::env::var("UNDERKEEL_SPLITK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
         }) || npos > 2048)
             && hd % 4 == 0
             && hd <= 512
@@ -12215,6 +12218,14 @@ kernel void moe_route1(
                     } else if active_len >= 256 {
                         4
                     } else if active_len >= 128 {
+                        // PHASE14: 6 splits won 6/6 interleaved A/B pairs
+                        // at prompt 128 (medians 529.2 vs 535.2 ms/64tok),
+                        // md5/KL exact. The [256,512) band keeps 4: it was
+                        // not in the measured window.
+                        6
+                    } else if active_len >= 32 {
+                        // PHASE14: short-prompt band, count 4 (see floor
+                        // note above); below 32 the plain kernel runs.
                         4
                     } else {
                         1
