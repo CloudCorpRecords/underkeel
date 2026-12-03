@@ -2,6 +2,7 @@
 //!
 //! Architecture-agnostic driver covering mainstream GGUF model families:
 //! - `qwen3` (QK-norm, NeoX RoPE, SwiGLU, GQA, tied/untied lm_head)
+//! - `qwen3moe` (same attention, softmax top-k experts resident in the weight arena)
 //! - `qwen2` (optional QKV biases, NeoX RoPE, SwiGLU, GQA)
 //! - `llama` (Llama-2 / Llama-3 / Llama-3.2 with optional `rope_freqs.weight`, interleaved RoPE, SwiGLU)
 //! - `mistral` / `deepseek` / `starcoder2` / standard pre-norm SwiGLU GGUFs
@@ -285,6 +286,156 @@ fn f32_as_bytes(v: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
 }
 
+/// One expert matrix inside a 3D GGUF stack `[cols, rows, n_expert]`.
+/// Experts are the slowest dimension, so expert `index` is a contiguous
+/// row-major matrix at a fixed stride.
+fn expert_slice(base: TensorRef, index: usize, rows: u64, cols: u64) -> TensorRef {
+    let row_bytes: u64 = match base.fmt {
+        Fmt::Q4_0 => {
+            assert!(cols % 32 == 0, "expert cols {cols} must be a multiple of 32");
+            (cols / 32) * 18
+        }
+        Fmt::Q8_0 => {
+            assert!(cols % 32 == 0, "expert cols {cols} must be a multiple of 32");
+            (cols / 32) * 34
+        }
+        Fmt::Q4_K => {
+            assert!(cols % 256 == 0, "expert cols {cols} must be a multiple of 256");
+            (cols / 256) * 144
+        }
+        Fmt::Q5_K => {
+            assert!(cols % 256 == 0, "expert cols {cols} must be a multiple of 256");
+            (cols / 256) * 176
+        }
+        Fmt::Q6_K => {
+            assert!(cols % 256 == 0, "expert cols {cols} must be a multiple of 256");
+            (cols / 256) * 210
+        }
+        Fmt::F16 | Fmt::BF16 => cols * 2,
+        Fmt::F32 => cols * 4,
+        Fmt::MlxQ4 | Fmt::MlxQ2 => panic!("MLX expert tensors are not a GGUF MoE stack"),
+    };
+    let len = rows * row_bytes;
+    let off = base.off + (index as u64) * len;
+    assert!(
+        off + len <= base.off + base.len,
+        "expert {index} slice exceeds the staged tensor"
+    );
+    TensorRef { off, len, fmt: base.fmt, rows, cols }
+}
+
+/// Softmax, then top-k. `norm` renormalizes the selected weights so they
+/// sum to 1 (Qwen3-MoE `norm_topk_prob`). `scale == 0` means the GGUF
+/// set no extra weight scale.
+fn route_topk(logits: &[f32], k: usize, norm: bool, scale: f32) -> Vec<(usize, f32)> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let k = k.min(logits.len()).max(1);
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs = Vec::with_capacity(logits.len());
+    let mut sum = 0.0f32;
+    for &z in logits {
+        let e = (z - max).exp();
+        probs.push(e);
+        sum += e;
+    }
+    if sum > 0.0 {
+        for p in &mut probs {
+            *p /= sum;
+        }
+    }
+    let mut idx: Vec<usize> = (0..probs.len()).collect();
+    idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+    idx.truncate(k);
+    let mut selected: Vec<(usize, f32)> = idx.into_iter().map(|i| (i, probs[i])).collect();
+    if norm {
+        let selected_sum: f32 = selected.iter().map(|(_, w)| *w).sum();
+        if selected_sum > 0.0 {
+            for (_, w) in &mut selected {
+                *w /= selected_sum;
+            }
+        }
+    }
+    if scale != 0.0 {
+        for (_, w) in &mut selected {
+            *w *= scale;
+        }
+    }
+    selected
+}
+
+fn router_logits(w: &[f32], x: &[f32], n_expert: usize, hidden: usize, out: &mut [f32]) {
+    assert_eq!(w.len(), n_expert * hidden);
+    assert_eq!(x.len(), hidden);
+    assert_eq!(out.len(), n_expert);
+    for e in 0..n_expert {
+        let row = &w[e * hidden..(e + 1) * hidden];
+        let mut acc = 0.0f32;
+        for i in 0..hidden {
+            acc += row[i] * x[i];
+        }
+        out[e] = acc;
+    }
+}
+
+struct MoeMeta {
+    n_expert: usize,
+    n_used: usize,
+    norm_topk: bool,
+    weight_scale: f32,
+}
+
+fn detect_moe(hdr: &TypedHeader, cfg: &mut LlmConfig) -> Option<MoeMeta> {
+    if hdr.tensor("blk.0.ffn_gate_exps.weight").is_none() {
+        return None;
+    }
+    if hdr.tensor("blk.0.ffn_gate_shexp.weight").is_some() {
+        panic!("shared-expert MoE (ffn_gate_shexp) is not supported");
+    }
+    let arch = cfg.arch.as_str();
+    let meta = |suffix: &str| hdr.get(&format!("{arch}.{suffix}"));
+    let gate = hdr.tensor("blk.0.ffn_gate_exps.weight").unwrap();
+    assert_eq!(gate.dims.len(), 3, "ffn_gate_exps must be [hidden, expert_ff, n_expert]");
+    let n_expert = meta("expert_count")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(gate.dims[2] as usize);
+    let n_used = meta("expert_used_count")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .expect("MoE model is missing expert_used_count");
+    assert!(
+        n_used > 0 && n_used <= n_expert,
+        "expert_used_count {n_used} is outside expert_count {n_expert}"
+    );
+    if let Some(eff) = meta("expert_feed_forward_length").and_then(|v| v.as_u64()) {
+        cfg.ff = eff as usize;
+    } else {
+        cfg.ff = hdr.tensor("blk.0.ffn_gate_exps.weight").unwrap().dims[1] as usize;
+    }
+    let down = hdr.tensor("blk.0.ffn_down_exps.weight").unwrap();
+    assert_eq!(gate.dims[0], cfg.hidden as u64, "ffn_gate_exps input dim");
+    assert_eq!(gate.dims[1], cfg.ff as u64, "ffn_gate_exps expert hidden");
+    assert_eq!(gate.dims[2], n_expert as u64, "ffn_gate_exps expert count");
+    assert_eq!(
+        down.dims,
+        vec![cfg.ff as u64, cfg.hidden as u64, n_expert as u64],
+        "ffn_down_exps shape"
+    );
+    if let Some(gating) = meta("expert_gating_func").and_then(|v| v.as_str()) {
+        assert_eq!(gating, "softmax", "only softmax MoE routing is supported, got {gating}");
+    }
+    // Qwen3-MoE always renormalizes the selected expert weights. The GGUF
+    // key is optional; llama.cpp hardcodes the flag for this architecture.
+    let norm_topk = match meta("expert_weights_norm").and_then(|v| v.as_bool()) {
+        Some(v) => v,
+        None => arch == "qwen3moe",
+    };
+    let weight_scale = meta("expert_weights_scale").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    Some(MoeMeta { n_expert, n_used, norm_topk, weight_scale })
+}
+
 fn is_neox_arch(arch: &str) -> bool {
     matches!(
         arch,
@@ -374,12 +525,51 @@ fn parse_config(hdr: &TypedHeader) -> LlmConfig {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct MoeLayer {
+    ops_lo: usize,
+    ops_hi: usize,
+    gate: TensorRef,
+    up: TensorRef,
+    down: TensorRef,
+    /// Quantized router, scored on the GPU into `MoePlan::brouter`.
+    router_w: Option<TensorRef>,
+    /// F32/F16/BF16 router, scored on the CPU. Row-major `[n_expert, hidden]`.
+    router_cpu: Option<Vec<f32>>,
+    next_norm: TensorRef,
+}
+
+#[cfg(target_os = "macos")]
+struct MoePlan {
+    layers: Vec<MoeLayer>,
+    n_expert: usize,
+    n_used: usize,
+    ff: usize,
+    norm_topk: bool,
+    weight_scale: f32,
+    bx: Act,
+    bh: Act,
+    bo: Act,
+    bgu: Act,
+    bu: Act,
+    bm: Act,
+    brouter: Act,
+    bacc: Act,
+    bids: Act,
+    bscales: Act,
+    lm: Op,
+    hidden_buf: Vec<f32>,
+    score_buf: Vec<f32>,
+}
+
+#[cfg(target_os = "macos")]
 pub struct GgufLlm {
     pub cfg: LlmConfig,
     pub vocab_strs: Vec<String>,
     rt: Runtime,
     graph: Graph,
     kv: KvState,
+    moe: Option<MoePlan>,
     fr_ref: TensorRef,
     pub pos: usize,
     pub cached_tokens: Vec<u32>,
@@ -405,6 +595,7 @@ impl GgufLlm {
         let mut cfg = parse_config(&hdr);
         let mmap = MmapFile::open(path.as_ref()).expect("mmap gguf");
         let bytes = mmap.as_bytes();
+        let moe_meta = detect_moe(&hdr, &mut cfg);
 
         // Compute exact arena size (aligned to 256B per tensor).
         let mut weight_bytes: u64 = 0;
@@ -459,11 +650,18 @@ impl GgufLlm {
                 }
             }
             add_t(&mut weight_bytes, &format!("blk.{l}.ffn_norm.weight"));
-            if hdr.tensor(&format!("blk.{l}.ffn_gate.weight")).is_some() {
-                add_t(&mut weight_bytes, &format!("blk.{l}.ffn_gate.weight"));
+            if hdr.tensor(&format!("blk.{l}.ffn_gate_exps.weight")).is_some() {
+                add_t(&mut weight_bytes, &format!("blk.{l}.ffn_gate_exps.weight"));
+                add_t(&mut weight_bytes, &format!("blk.{l}.ffn_up_exps.weight"));
+                add_t(&mut weight_bytes, &format!("blk.{l}.ffn_down_exps.weight"));
+                add_t(&mut weight_bytes, &format!("blk.{l}.ffn_gate_inp.weight"));
+            } else {
+                if hdr.tensor(&format!("blk.{l}.ffn_gate.weight")).is_some() {
+                    add_t(&mut weight_bytes, &format!("blk.{l}.ffn_gate.weight"));
+                }
+                add_t(&mut weight_bytes, &format!("blk.{l}.ffn_up.weight"));
+                add_t(&mut weight_bytes, &format!("blk.{l}.ffn_down.weight"));
             }
-            add_t(&mut weight_bytes, &format!("blk.{l}.ffn_up.weight"));
-            add_t(&mut weight_bytes, &format!("blk.{l}.ffn_down.weight"));
         }
         weight_bytes = align256(weight_bytes) + 4096;
         cfg.weight_bytes = weight_bytes;
@@ -472,7 +670,7 @@ impl GgufLlm {
         let kv_dim = cfg.kvh * cfg.hd;
         let slot_sz = |elems: usize| -> u64 { align256((MAX_BATCH * elems * 4) as u64) };
         let logits_sz = align256((MAX_SPEC_BATCH * cfg.vocab * 4) as u64);
-        let act_bytes = slot_sz(cfg.hidden) * 3
+        let mut act_bytes = slot_sz(cfg.hidden) * 3
             + slot_sz(q_dim + 2 * kv_dim)
             + slot_sz(kv_dim) * 2
             + slot_sz(q_dim)
@@ -480,6 +678,13 @@ impl GgufLlm {
             + slot_sz(cfg.ff)
             + logits_sz
             + 4096;
+            if moe_meta.is_some() {
+            let n_expert = moe_meta.as_ref().unwrap().n_expert;
+            act_bytes += align256((cfg.hidden * 4) as u64);
+            act_bytes += align256((n_expert * 4) as u64);
+            act_bytes += align256(64);
+            act_bytes += align256(64);
+        }
 
         let mut rt = Runtime::new().expect("Metal CORE runtime init failed");
         rt.begin_model(weight_bytes, act_bytes);
@@ -534,6 +739,17 @@ impl GgufLlm {
             }
             rt.stage(f32_as_bytes(&cat), Fmt::F32, 1, cat.len() as u64)
         };
+        let stage_expert = |rt: &mut Runtime, name: &str| -> TensorRef {
+            let t = hdr.tensor(name).unwrap_or_else(|| panic!("missing tensor {name}"));
+            assert_eq!(t.dims.len(), 3, "{name} should be a 3D expert stack");
+            let fmt = gguf_fmt(t.dtype)
+                .unwrap_or_else(|| panic!("unsupported matrix dtype {} for {name}", t.dtype));
+            let off = (hdr.data_start + t.offset) as usize;
+            let len = tensor_byte_len(t);
+            let cols = t.dims[0];
+            let rows = t.dims[1] * t.dims[2];
+            rt.stage(&bytes[off..off + len], fmt, rows, cols)
+        };
 
         // Precompute RoPE inverse frequency table [hd/2] (incorporating optional rope_freqs / Phi-3 short factors
         // and partial RoPE dimension count: dims >= rope_dim stay unrotated via freq = 0.0!).
@@ -586,8 +802,25 @@ impl GgufLlm {
         let bgu: Act = rt.act_alloc((MAX_BATCH * 2 * cfg.ff * 4) as u64);
         let bm: Act = rt.act_alloc((MAX_BATCH * cfg.ff * 4) as u64);
         let blogits: Act = rt.act_alloc((MAX_SPEC_BATCH * cfg.vocab * 4) as u64);
+        let n_expert = moe_meta.as_ref().map(|m| m.n_expert).unwrap_or(0);
+        let brouter: Act = if moe_meta.is_some() {
+            rt.act_alloc((n_expert * 4) as u64)
+        } else {
+            0
+        };
+        let bacc: Act = if moe_meta.is_some() {
+            rt.act_alloc((cfg.hidden * 4) as u64)
+        } else {
+            0
+        };
+        // Expert ids and routing weights, written by the GPU router and read
+        // by the expert matvecs in the same command buffer.
+        let bids: Act = if moe_meta.is_some() { rt.act_alloc(64) } else { 0 };
+        let bscales: Act = if moe_meta.is_some() { rt.act_alloc(64) } else { 0 };
 
         let mut ops = Vec::with_capacity(cfg.layers * 14 + 4);
+        let mut moe_layers: Vec<MoeLayer> = Vec::new();
+        let mut layer_lo = 0usize;
         ops.push(Op::RmsNorm {
             x: bx,
             y: bh,
@@ -689,10 +922,6 @@ impl GgufLlm {
                 .tensor(&format!("blk.{l}.post_ffw_norm.weight"))
                 .map(|_| stage_vec(&mut rt, &format!("blk.{l}.post_ffw_norm.weight")));
             let w_ffn_norm = stage_vec(&mut rt, &format!("blk.{l}.ffn_norm.weight"));
-            let nm_gate = format!("blk.{l}.ffn_gate.weight");
-            let nm_up = format!("blk.{l}.ffn_up.weight");
-            let fused_gate_up = hdr.tensor(&nm_gate).is_none();
-            let wdown = stage_mat(&mut rt, &format!("blk.{l}.ffn_down.weight"));
 
             let is_local_layer = match cfg.arch.as_str() {
                 "gemma3" => (l + 1) % 6 != 0,
@@ -745,22 +974,52 @@ impl GgufLlm {
             } else {
                 ops.push(Op::ResNorm { bf: bo, bx, bh, wnext: w_ffn_norm, n: cfg.hidden, eps: cfg.eps });
             }
-            if fused_gate_up {
-                // Fused [gate | up] in `ffn_up.weight` (Phi-3 / Phi-4)
-                let wgu = stage_mat(&mut rt, &nm_up);
-                ops.push(Op::Matvec { w: wgu, x: bh, y: bgu, inn: cfg.hidden, out: 2 * cfg.ff, pro: Prologue::None, cap: 0.0 });
-                let u_off = bgu + (cfg.ff * 4) as u64;
-                if cfg.is_geglu {
-                    ops.push(Op::Act { g: bgu, u: u_off, o: bm, n: cfg.ff });
+            let next_norm = if l + 1 < cfg.layers { attn_norms[l + 1] } else { w_out_norm };
+            if hdr.tensor(&format!("blk.{l}.ffn_gate_exps.weight")).is_some() {
+                // Resident experts. The router picks top-k after this segment,
+                // and only those experts are encoded. Copying the stack through
+                // the stage buffer every token would read more bytes than the matvecs.
+                let gate = stage_expert(&mut rt, &format!("blk.{l}.ffn_gate_exps.weight"));
+                let up = stage_expert(&mut rt, &format!("blk.{l}.ffn_up_exps.weight"));
+                let down = stage_expert(&mut rt, &format!("blk.{l}.ffn_down_exps.weight"));
+                let gin_name = format!("blk.{l}.ffn_gate_inp.weight");
+                let gin = hdr.tensor(&gin_name).unwrap_or_else(|| panic!("missing tensor {gin_name}"));
+                assert_eq!(gin.dims[0], cfg.hidden as u64, "{gin_name} input dim");
+                assert_eq!(gin.dims[1], n_expert as u64, "{gin_name} expert dim");
+                let router_w = stage_mat(&mut rt, &gin_name);
+                let router_cpu = if matches!(gin.dtype, 0 | 1 | 30) {
+                    Some(read_tensor_f32(bytes, hdr.data_start, gin))
                 } else {
-                    ops.push(Op::SiluMul { g: bgu, u: u_off, o: bm, n: cfg.ff });
-                }
+                    ops.push(Op::Matvec {
+                        w: router_w,
+                        x: bh,
+                        y: brouter,
+                        inn: cfg.hidden,
+                        out: n_expert,
+                        pro: Prologue::None,
+                        cap: 0.0,
+                    });
+                    None
+                };
+                moe_layers.push(MoeLayer {
+                    ops_lo: layer_lo,
+                    ops_hi: ops.len(),
+                    gate,
+                    up,
+                    down,
+                    router_w: Some(router_w),
+                    router_cpu,
+                    next_norm,
+                });
+                layer_lo = ops.len();
             } else {
-                let dt_gate = hdr.tensor(&nm_gate).unwrap().dtype;
-                let dt_up = hdr.tensor(&nm_up).unwrap().dtype;
-                if stacked_on && dt_gate == dt_up {
-                    // Stacked Gate|Up into 1 matvec!
-                    let wgu = stage_mat_stack(&mut rt, &[nm_gate, nm_up]);
+                let nm_gate = format!("blk.{l}.ffn_gate.weight");
+                let nm_up = format!("blk.{l}.ffn_up.weight");
+                let fused_gate_up = hdr.tensor(&nm_gate).is_none();
+                let wdown = stage_mat(&mut rt, &format!("blk.{l}.ffn_down.weight"));
+                if fused_gate_up {
+                    // Fused [gate | up] in `ffn_up.weight` (Phi-3 / Phi-4)
+                    let wgu = stage_mat(&mut rt, &nm_up);
                     ops.push(Op::Matvec { w: wgu, x: bh, y: bgu, inn: cfg.hidden, out: 2 * cfg.ff, pro: Prologue::None, cap: 0.0 });
                     let u_off = bgu + (cfg.ff * 4) as u64;
                     if cfg.is_geglu {
@@ -769,28 +1028,43 @@ impl GgufLlm {
                         ops.push(Op::SiluMul { g: bgu, u: u_off, o: bm, n: cfg.ff });
                     }
                 } else {
-                    let wgate = stage_mat(&mut rt, &nm_gate);
-                    let wup = stage_mat(&mut rt, &nm_up);
-                    let bu_sep = bgu + (MAX_BATCH * cfg.ff * 4) as u64;
-                    ops.push(Op::Matvec { w: wgate, x: bh, y: bgu, inn: cfg.hidden, out: cfg.ff, pro: Prologue::None, cap: 0.0 });
-                    ops.push(Op::Matvec { w: wup, x: bh, y: bu_sep, inn: cfg.hidden, out: cfg.ff, pro: Prologue::None, cap: 0.0 });
-                    if cfg.is_geglu {
-                        ops.push(Op::Act { g: bgu, u: bu_sep, o: bm, n: cfg.ff });
+                    let dt_gate = hdr.tensor(&nm_gate).unwrap().dtype;
+                    let dt_up = hdr.tensor(&nm_up).unwrap().dtype;
+                    if stacked_on && dt_gate == dt_up {
+                        // Stacked Gate|Up into 1 matvec!
+                        let wgu = stage_mat_stack(&mut rt, &[nm_gate, nm_up]);
+                        ops.push(Op::Matvec { w: wgu, x: bh, y: bgu, inn: cfg.hidden, out: 2 * cfg.ff, pro: Prologue::None, cap: 0.0 });
+                        let u_off = bgu + (cfg.ff * 4) as u64;
+                        if cfg.is_geglu {
+                            ops.push(Op::Act { g: bgu, u: u_off, o: bm, n: cfg.ff });
+                        } else {
+                            ops.push(Op::SiluMul { g: bgu, u: u_off, o: bm, n: cfg.ff });
+                        }
                     } else {
-                        ops.push(Op::SiluMul { g: bgu, u: bu_sep, o: bm, n: cfg.ff });
+                        let wgate = stage_mat(&mut rt, &nm_gate);
+                        let wup = stage_mat(&mut rt, &nm_up);
+                        let bu_sep = bgu + (MAX_BATCH * cfg.ff * 4) as u64;
+                        ops.push(Op::Matvec { w: wgate, x: bh, y: bgu, inn: cfg.hidden, out: cfg.ff, pro: Prologue::None, cap: 0.0 });
+                        ops.push(Op::Matvec { w: wup, x: bh, y: bu_sep, inn: cfg.hidden, out: cfg.ff, pro: Prologue::None, cap: 0.0 });
+                        if cfg.is_geglu {
+                            ops.push(Op::Act { g: bgu, u: bu_sep, o: bm, n: cfg.ff });
+                        } else {
+                            ops.push(Op::SiluMul { g: bgu, u: bu_sep, o: bm, n: cfg.ff });
+                        }
                     }
                 }
-            }
-            ops.push(Op::Matvec { w: wdown, x: bm, y: bo, inn: cfg.ff, out: cfg.hidden, pro: Prologue::None, cap: 0.0 });
-            let next_norm = if l + 1 < cfg.layers { attn_norms[l + 1] } else { w_out_norm };
-            if let Some(wpf) = w_post_ffn {
-                // Gemma-2 / Gemma-3 post-FFN RMSNorm + residual + next RMSNorm
-                ops.push(Op::TailNorm { bf: bo, bx, bh, wpf, wnext: next_norm, n: cfg.hidden, eps: cfg.eps, los: 1.0 });
-            } else {
-                ops.push(Op::ResNorm { bf: bo, bx, bh, wnext: next_norm, n: cfg.hidden, eps: cfg.eps });
+                ops.push(Op::Matvec { w: wdown, x: bm, y: bo, inn: cfg.ff, out: cfg.hidden, pro: Prologue::None, cap: 0.0 });
+                if let Some(wpf) = w_post_ffn {
+                    // Gemma-2 / Gemma-3 post-FFN RMSNorm + residual + next RMSNorm
+                    ops.push(Op::TailNorm { bf: bo, bx, bh, wpf, wnext: next_norm, n: cfg.hidden, eps: cfg.eps, los: 1.0 });
+                } else {
+                    ops.push(Op::ResNorm { bf: bo, bx, bh, wnext: next_norm, n: cfg.hidden, eps: cfg.eps });
+                }
+                layer_lo = ops.len();
             }
         }
-        ops.push(Op::Matvec {
+        debug_assert!(layer_lo <= ops.len());
+        let lm_op = Op::Matvec {
             w: wlm,
             x: bh,
             y: blogits,
@@ -798,7 +1072,57 @@ impl GgufLlm {
             out: cfg.vocab,
             pro: Prologue::None,
             cap: cfg.final_logit_softcap,
-        });
+        };
+        let moe = if moe_layers.is_empty() {
+            ops.push(lm_op);
+            None
+        } else {
+            assert_eq!(moe_layers.len(), cfg.layers, "every MoE layer must carry expert tensors");
+            // These matvecs are never executed. They only make prewarm compile
+            // the expert and lm-head shapes, which are absent from the per-layer ranges.
+            let layer0 = &moe_layers[0];
+            ops.push(Op::Matvec {
+                w: layer0.gate,
+                x: bh,
+                y: bgu,
+                inn: cfg.hidden,
+                out: cfg.ff,
+                pro: Prologue::None,
+                cap: 0.0,
+            });
+            ops.push(Op::Matvec {
+                w: layer0.down,
+                x: bm,
+                y: bo,
+                inn: cfg.ff,
+                out: cfg.hidden,
+                pro: Prologue::None,
+                cap: 0.0,
+            });
+            ops.push(lm_op.clone());
+            let meta = moe_meta.unwrap();
+            Some(MoePlan {
+                layers: moe_layers,
+                n_expert: meta.n_expert,
+                n_used: meta.n_used,
+                ff: cfg.ff,
+                norm_topk: meta.norm_topk,
+                weight_scale: meta.weight_scale,
+                bx,
+                bh,
+                bo,
+                bgu,
+                bu: bgu + (cfg.ff * 4) as u64,
+                bm,
+                brouter,
+                bacc,
+                bids,
+                bscales,
+                lm: lm_op,
+                hidden_buf: vec![0.0; cfg.hidden],
+                score_buf: vec![0.0; meta.n_expert],
+            })
+        };
 
         rt.set_embed(wemb, cfg.hidden, cfg.embed_scale);
         rt.finish_staging();
@@ -825,6 +1149,7 @@ impl GgufLlm {
             rt,
             graph,
             kv,
+            moe,
             fr_ref,
             pos: 0,
             cached_tokens: Vec::new(),
@@ -923,11 +1248,237 @@ impl GgufLlm {
     pub fn forward_logits(&mut self, tok: u32) -> &[f32] {
         self.ensure_capacity(1);
         let pos = self.pos;
+        if self.moe.is_some() {
+            self.forward_moe(tok);
+            self.pos += 1;
+            self.cached_tokens.push(tok);
+            let off = self.graph.logits;
+            let n = self.graph.vocab;
+            return self.rt.act_slice(off, n);
+        }
         self.pos += 1;
         self.cached_tokens.push(tok);
         self.rt
             .encode_token_gpu_embed_logits(&self.graph, &self.kv, pos, tok)
             .expect("forward_logits failed")
+    }
+
+    /// Q4_K gate/up, Q4_K or Q6_K down, F32 router, at most 8 of 256 experts.
+    /// Q4_K_M mixes those down quants across layers. That is the shape the
+    /// fused command buffer knows how to run.
+    fn moe_fused_ok(&self) -> bool {
+        let Some(plan) = self.moe.as_ref() else { return false };
+        if plan.n_used == 0 || plan.n_used > 8 || plan.n_expert == 0 || plan.n_expert > 256 {
+            return false;
+        }
+        plan.layers.iter().all(|layer| {
+            layer.gate.fmt == Fmt::Q4_K
+                && layer.up.fmt == Fmt::Q4_K
+                && matches!(layer.down.fmt, Fmt::Q4_K | Fmt::Q6_K)
+                && layer.router_w.is_some_and(|w| w.fmt == Fmt::F32)
+        })
+    }
+
+    /// One GPU submission per token: attention, router, and the selected
+    /// experts. Expert ids never come back to the CPU.
+    fn forward_moe_fused(&mut self, tok: u32) {
+        let pos = self.pos;
+        let hidden = self.cfg.hidden;
+        let eps = self.cfg.eps;
+        let GgufLlm { rt, graph, kv, moe, .. } = self;
+        let plan = moe.as_ref().expect("fused MoE");
+        let ff = plan.ff;
+        let n_expert = plan.n_expert;
+        let k = plan.n_used;
+        let norm = plan.norm_topk;
+        let scale = if plan.weight_scale == 0.0 { 1.0 } else { plan.weight_scale };
+        rt.submit_encoder(|runtime, enc| {
+            assert!(
+                runtime.encode_embed(enc, graph.x, tok),
+                "MoE embed failed"
+            );
+            for layer in &plan.layers {
+                for op in &graph.ops[layer.ops_lo..layer.ops_hi] {
+                    runtime.encode_op(enc, op, kv, pos);
+                }
+                let router = layer.router_w.expect("F32 router");
+                runtime.encode_moe_route(
+                    enc,
+                    router.off,
+                    plan.bh,
+                    plan.brouter,
+                    plan.bids,
+                    plan.bscales,
+                    n_expert,
+                    hidden,
+                    k,
+                    norm,
+                    scale,
+                );
+                runtime.encode_op(enc, &Op::Zero { x: plan.bacc, n: hidden }, kv, pos);
+                // Selected experts share one grid. Slot s of each activation
+                // is a contiguous vector, so gate and up must not overlap.
+                let up_base = plan.bgu + (k * ff * 4) as u64;
+                runtime.encode_q4k_indexed(
+                    enc, layer.gate.off, plan.bids, plan.bh, plan.bgu, ff, hidden, k, 0,
+                );
+                runtime.encode_q4k_indexed(
+                    enc, layer.up.off, plan.bids, plan.bh, up_base, ff, hidden, k, 0,
+                );
+                runtime.encode_moe_silu(enc, plan.bgu, up_base, plan.bm, ff, k);
+                match layer.down.fmt {
+                    Fmt::Q4_K => runtime.encode_q4k_indexed(
+                        enc, layer.down.off, plan.bids, plan.bm, plan.bo, hidden, ff, k, ff as u64,
+                    ),
+                    Fmt::Q6_K => runtime.encode_q6k_indexed(
+                        enc, layer.down.off, plan.bids, plan.bm, plan.bo, hidden, ff, k, ff as u64,
+                    ),
+                    Fmt::Q4_0 | Fmt::Q5_K | Fmt::Q8_0 | Fmt::F16 | Fmt::BF16 | Fmt::F32
+                    | Fmt::MlxQ4 | Fmt::MlxQ2 => {
+                        unreachable!("fused MoE only indexes Q4_K and Q6_K down projections")
+                    }
+                }
+                runtime.encode_moe_fma(enc, plan.bacc, plan.bo, plan.bscales, hidden, k);
+                runtime.encode_op(
+                    enc,
+                    &Op::ResNorm {
+                        bf: plan.bacc,
+                        bx: plan.bx,
+                        bh: plan.bh,
+                        wnext: layer.next_norm,
+                        n: hidden,
+                        eps,
+                    },
+                    kv,
+                    pos,
+                );
+            }
+            runtime.encode_op(enc, &plan.lm, kv, pos);
+        });
+    }
+
+    /// Attention, then only the router's top-k experts. Leaves logits in `graph.logits`.
+    fn forward_moe(&mut self, tok: u32) {
+        if self.moe_fused_ok() {
+            self.forward_moe_fused(tok);
+            return;
+        }
+        let n_layers = self.moe.as_ref().expect("MoE forward").layers.len();
+        let pos = self.pos;
+        for li in 0..n_layers {
+            let (lo, hi) = {
+                let layer = &self.moe.as_ref().unwrap().layers[li];
+                (layer.ops_lo, layer.ops_hi)
+            };
+            let seg = self.graph.ops[lo..hi].to_vec();
+            let ok = if li == 0 {
+                self.rt.encode_embed_ops(&self.graph, &self.kv, pos, tok, &seg)
+            } else {
+                self.rt.encode_segment(&seg, &self.kv, pos)
+            };
+            assert!(ok, "MoE attention segment {li} failed");
+            let selected = self.route_layer(li);
+            let expert_ops = self.expert_ops(li, &selected, li + 1 == n_layers);
+            assert!(
+                self.rt.encode_segment(&expert_ops, &self.kv, pos),
+                "MoE expert segment {li} failed"
+            );
+        }
+    }
+
+    fn route_layer(&mut self, li: usize) -> Vec<(usize, f32)> {
+        let (n_expert, k, norm, scale, gpu) = {
+            let plan = self.moe.as_ref().unwrap();
+            (
+                plan.n_expert,
+                plan.n_used,
+                plan.norm_topk,
+                plan.weight_scale,
+                plan.layers[li].router_w.is_some(),
+            )
+        };
+        if gpu {
+            let mut scores = std::mem::take(&mut self.moe.as_mut().unwrap().score_buf);
+            if scores.len() != n_expert {
+                scores.resize(n_expert, 0.0);
+            }
+            let off = self.moe.as_ref().unwrap().brouter;
+            self.rt.read_act(off, &mut scores);
+            let selected = route_topk(&scores, k, norm, scale);
+            self.moe.as_mut().unwrap().score_buf = scores;
+            selected
+        } else {
+            let hidden = self.cfg.hidden;
+            let mut h = std::mem::take(&mut self.moe.as_mut().unwrap().hidden_buf);
+            if h.len() != hidden {
+                h.resize(hidden, 0.0);
+            }
+            let bh = self.moe.as_ref().unwrap().bh;
+            self.rt.read_act(bh, &mut h);
+            let mut scores = std::mem::take(&mut self.moe.as_mut().unwrap().score_buf);
+            if scores.len() != n_expert {
+                scores.resize(n_expert, 0.0);
+            }
+            {
+                let w = self.moe.as_ref().unwrap().layers[li].router_cpu.as_ref().unwrap();
+                router_logits(w, &h, n_expert, hidden, &mut scores);
+            }
+            let selected = route_topk(&scores, k, norm, scale);
+            let plan = self.moe.as_mut().unwrap();
+            plan.hidden_buf = h;
+            plan.score_buf = scores;
+            selected
+        }
+    }
+
+    fn expert_ops(&self, li: usize, selected: &[(usize, f32)], last: bool) -> Vec<Op> {
+        let plan = self.moe.as_ref().unwrap();
+        let layer = &plan.layers[li];
+        let hidden = self.cfg.hidden;
+        let ff = plan.ff;
+        let mut ops = Vec::with_capacity(selected.len() * 5 + 3);
+        ops.push(Op::Zero { x: plan.bacc, n: hidden });
+        for &(id, weight) in selected {
+            let gate = expert_slice(layer.gate, id, ff as u64, hidden as u64);
+            let up = expert_slice(layer.up, id, ff as u64, hidden as u64);
+            let down = expert_slice(layer.down, id, hidden as u64, ff as u64);
+            ops.push(Op::Matvec {
+                w: gate, x: plan.bh, y: plan.bgu, inn: hidden, out: ff, pro: Prologue::None, cap: 0.0,
+            });
+            ops.push(Op::Matvec {
+                w: up, x: plan.bh, y: plan.bu, inn: hidden, out: ff, pro: Prologue::None, cap: 0.0,
+            });
+            ops.push(Op::SiluMul { g: plan.bgu, u: plan.bu, o: plan.bm, n: ff });
+            ops.push(Op::Matvec {
+                w: down, x: plan.bm, y: plan.bo, inn: ff, out: hidden, pro: Prologue::None, cap: 0.0,
+            });
+            ops.push(Op::Fma { x: plan.bacc, f: plan.bo, n: hidden, s: weight });
+        }
+        ops.push(Op::ResNorm {
+            bf: plan.bacc,
+            bx: plan.bx,
+            bh: plan.bh,
+            wnext: layer.next_norm,
+            n: hidden,
+            eps: self.cfg.eps,
+        });
+        if last {
+            ops.push(plan.lm.clone());
+        }
+        ops
+    }
+
+    fn moe_token(&self) -> u32 {
+        let logits = self.rt.act_slice(self.graph.logits, self.graph.vocab);
+        let mut best_i = 0u32;
+        let mut best = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best {
+                best = v;
+                best_i = i as u32;
+            }
+        }
+        best_i
     }
 
     pub fn reset(&mut self) {
@@ -995,7 +1546,7 @@ impl GgufLlm {
         let mut i = 0usize;
         while i < tokens.len() {
             let rem = tokens.len() - i;
-            if batch_prefill && rem >= 2 {
+            if self.moe.is_none() && batch_prefill && rem >= 2 {
                 let mut k = rem.min(pbatch);
                 let max_free = self.kv.cap.saturating_sub(self.n_keep).max(2);
                 k = k.min(max_free);
@@ -1009,10 +1560,14 @@ impl GgufLlm {
                 i += k;
             } else {
                 self.ensure_capacity(1);
-                let pred = self
-                    .rt
-                    .encode_token_gpu_embed_argmax(&self.graph, &self.kv, self.pos, tokens[i])
-                    .expect("single-token prefill failed");
+                let pred = if self.moe.is_some() {
+                    self.forward_moe(tokens[i]);
+                    self.moe_token()
+                } else {
+                    self.rt
+                        .encode_token_gpu_embed_argmax(&self.graph, &self.kv, self.pos, tokens[i])
+                        .expect("single-token prefill failed")
+                };
                 last = Some(pred);
                 self.pos += 1;
                 i += 1;
@@ -1029,6 +1584,42 @@ impl GgufLlm {
         let t0 = std::time::Instant::now();
         self.sync_prefix(&prompt[..prompt.len() - 1], batch_prefill);
         let prefill_s = t0.elapsed().as_secs_f64();
+
+        if self.moe.is_some() {
+            self.reset_timing_stats();
+            let t1 = std::time::Instant::now();
+            let mut cur = *prompt.last().unwrap();
+            let mut out = Vec::with_capacity(gen);
+            for _ in 0..gen {
+                self.ensure_capacity(1);
+                self.forward_moe(cur);
+                let pred = self.moe_token();
+                self.cached_tokens.push(cur);
+                self.pos += 1;
+                out.push(pred);
+                cur = pred;
+            }
+            let decode_s = t1.elapsed().as_secs_f64();
+            if std::env::var("UNDERKEEL_DEBUG").is_ok() {
+                let (enc, wall, n) = self.timing_stats();
+                eprintln!(
+                    "[moe] segments {n} encode {:.1} ms gpu {:.1} ms decode {:.1} ms",
+                    enc * 1e3,
+                    wall * 1e3,
+                    decode_s * 1e3
+                );
+            }
+            return GenStats {
+                tokens: out,
+                prefill_s,
+                decode_s,
+                rounds: 0,
+                drafted: 0,
+                accepted: 0,
+                n1_steps: gen,
+                tree_rescues: 0,
+            };
+        }
 
         let t1 = std::time::Instant::now();
         let cur = *prompt.last().unwrap();
@@ -1065,6 +1656,10 @@ impl GgufLlm {
         batch_prefill: bool,
     ) -> GenStats {
         assert!(!prompt.is_empty() && gen > 0);
+        if self.moe.is_some() {
+            self.reset();
+            return self.generate_n1(prompt, gen, false);
+        }
         let k = k.clamp(2, MAX_SPEC_BATCH);
         self.prewarm_batch(&[2, k]);
         self.reset();
@@ -1679,7 +2274,7 @@ impl GgufLlm {
         let mut sampler = crate::sampler::Sampler::new(sampling.clone());
         let mut json_fsm = json_vocab.map(|_| crate::sampler::JsonConstraint::new());
 
-        if json_vocab.is_none() {
+        if self.moe.is_none() && json_vocab.is_none() {
             if let Some(nk) = ngram_k {
                 if greedy && nk >= 2 {
                     let k = nk.clamp(2, MAX_SPEC_BATCH);
@@ -1770,7 +2365,24 @@ impl GgufLlm {
 
         while out.len() < max_tokens {
             self.ensure_capacity(1);
-            let pred = if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
+            let pred = if self.moe.is_some() {
+                self.forward_moe(cur);
+                if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
+                    let logits = self.rt.act_slice(self.graph.logits, self.graph.vocab).to_vec();
+                    let id = sampler.sample_with_filter(&logits, &history, |cand| {
+                        vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
+                    });
+                    if let Some(bytes) = vb.get(id as usize) {
+                        fsm.advance(bytes);
+                    }
+                    id
+                } else if greedy {
+                    self.moe_token()
+                } else {
+                    let logits = self.rt.act_slice(self.graph.logits, self.graph.vocab).to_vec();
+                    sampler.sample(&logits, &history)
+                }
+            } else if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
                 let logits = self
                     .rt
                     .encode_token_gpu_embed_logits(&self.graph, &self.kv, self.pos, cur)
@@ -1838,5 +2450,20 @@ impl GgufLlm {
             }
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod moe_route_tests {
+    use super::route_topk;
+
+    #[test]
+    fn softmax_topk_renormalizes() {
+        let logits = [0.0, 0.0, 10.0, 10.0];
+        let selected = route_topk(&logits, 2, true, 0.0);
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().all(|(i, _)| *i == 2 || *i == 3));
+        let sum: f32 = selected.iter().map(|(_, w)| *w).sum();
+        assert!((sum - 1.0).abs() < 1e-5, "selected weights sum to {sum}");
     }
 }
