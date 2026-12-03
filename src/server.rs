@@ -1046,6 +1046,31 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                 .collect();
             write_json(&mut stream, "200 OK", &json!({"object": "list", "data": models}));
         }
+        ("GET", "/v1/audio/status") => {
+            write_json(&mut stream, "200 OK", &crate::tts::status_body());
+        }
+        ("POST", "/v1/audio/speech") => {
+            // TTS spike: native Talker path not loaded yet. Voice Studio uses hybrid fallback.
+            let req: Value = serde_json::from_slice(&body_bytes).unwrap_or(json!({}));
+            let want_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+            let input = req.get("input").and_then(|v| v.as_str()).unwrap_or("");
+            if want_stream {
+                let body = crate::tts::speech_stream_stub(input);
+                let resp = format!(
+                    "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            } else {
+                write_json(
+                    &mut stream,
+                    "501 Not Implemented",
+                    &crate::tts::speech_not_ready_body(),
+                );
+            }
+        }
         ("GET", "/api/tags") => {
             let models: Vec<Value> = list_local_models()
                 .into_iter()

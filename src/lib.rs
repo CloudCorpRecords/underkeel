@@ -12,3 +12,4 @@ pub mod registry;
 pub mod sampler;
 pub mod server;
 pub mod tokenizer;
+pub mod tts;

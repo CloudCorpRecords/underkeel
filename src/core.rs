@@ -4928,6 +4928,11 @@ pub struct Runtime {
     keel_q4_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_q6k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u32, usize, bool, bool), ComputePipelineState>>,
     keel_q4k_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q4k_id_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
+    keel_q6k_id_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
+    moe_route_pipe: std::cell::RefCell<Option<(ComputePipelineState, ComputePipelineState)>>,
+    moe_fma_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_silu_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
     keel_q4k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_q5k_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_q5k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
@@ -4974,6 +4979,37 @@ pub struct Runtime {
 }
 
 #[cfg(target_os = "macos")]
+/// Point a Keel matvec at every selected expert in one launch. Grid depth
+/// is the expert count: threadgroup z selects `eid[z]`, and that expert's
+/// rows land at `y[z * rows + row]`. One small expert cannot fill the GPU,
+/// so the eight selected experts share the dispatch.
+fn indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64, groups: u64) -> String {
+    let src = src.replacen(
+        "device const uchar* w [[buffer(0)]],",
+        "device const uchar* w_base [[buffer(0)]],",
+        1,
+    );
+    let src = src.replacen(
+        "device const float* x [[buffer(1)]],",
+        "device const float* x_base [[buffer(1)]],",
+        1,
+    );
+    let src = src.replacen(
+        "device float* y [[buffer(2)]],",
+        "device float* y_base [[buffer(2)]],\n    device const uint* eid [[buffer(3)]],",
+        1,
+    );
+    let needle = "uint tg [[threadgroup_position_in_grid]],\n    uint sg [[simdgroup_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]])\n{";
+    let insert = format!(
+        "uint tg_lin [[threadgroup_position_in_grid]],\n    uint sg [[simdgroup_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]])\n{{\n    uint slot = tg_lin / {groups}u;\n    uint tg = tg_lin - slot * {groups}u;\n    device const uchar* w = w_base + ulong(eid[slot]) * {stride}ul;\n    device const float* x = x_base + ulong(slot) * {x_stride}ul;\n    device float* y = y_base + ulong(slot) * {rows}ul;"
+    );
+    assert!(
+        src.contains(needle),
+        "Keel matvec source did not match the indexed-expert header"
+    );
+    src.replacen(needle, &insert, 1)
+}
+
 fn pipe(device: &Device, lib_src: &str, func: &str) -> Result<ComputePipelineState, String> {
     let lib = device
         .new_library_with_source(lib_src, &CompileOptions::new())
@@ -5518,6 +5554,11 @@ impl Runtime {
             keel_q4_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q6k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_id_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_id_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            moe_route_pipe: std::cell::RefCell::new(None),
+            moe_fma_pipe: std::cell::RefCell::new(None),
+            moe_silu_pipe: std::cell::RefCell::new(None),
             keel_q4k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q5k_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q5k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -5668,6 +5709,15 @@ impl Runtime {
         unsafe {
             let dst = (act.contents() as *mut u8).add(off as usize) as *mut f32;
             std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        }
+    }
+
+    /// Host-view an activation slot. Valid until the next call that rewrites it.
+    pub fn act_slice(&self, off: Act, n: usize) -> &[f32] {
+        let act = self.act.as_ref().expect("act_slice before begin_model");
+        unsafe {
+            let ptr = (act.contents() as *const u8).add(off as usize) as *const f32;
+            std::slice::from_raw_parts(ptr, n)
         }
     }
 
@@ -6389,6 +6439,79 @@ impl Runtime {
         let act_ref = self.act.as_ref()?;
         let ptr = unsafe { (act_ref.contents() as *const u8).add(g.logits as usize) as *const f32 };
         Some(unsafe { std::slice::from_raw_parts(ptr, g.vocab) })
+    }
+
+    /// Embed `tok` into `g.x` and run `ops` in one command buffer.
+    /// Used by the MoE driver, which splits a token into an attention
+    /// segment and a data-dependent expert segment.
+    pub fn encode_embed_ops(
+        &mut self,
+        g: &Graph,
+        kv: &KvState,
+        pos: usize,
+        tok: u32,
+        ops: &[Op],
+    ) -> bool {
+        self.arena_stage = None;
+        let (wemb, hidden, scale) = match self.embed_q6k {
+            Some(v) => v,
+            None => return false,
+        };
+        let (p_emb, emb_blocks, emb_nt) = match self.embed_1_spec(wemb, hidden) {
+            Some(v) => v,
+            None => return false,
+        };
+        if kv.buf.is_none() || pos >= kv.cap || !self.ops_supported(ops) {
+            return false;
+        }
+        let arena = match self.arena.as_ref() {
+            Some(a) => a,
+            None => return false,
+        };
+        let act = match self.act.as_ref() {
+            Some(a) => a,
+            None => return false,
+        };
+        unsafe {
+            let dst = (self.argmax_buf.contents() as *mut u8).add(2048) as *mut u32;
+            *dst = tok;
+        }
+        #[repr(C)]
+        struct EmbedP {
+            base_off: u64,
+            blocks: u32,
+            scale: f32,
+        }
+        let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&p_emb);
+            enc.set_buffer(0, Some(arena), 0);
+            enc.set_buffer(1, Some(&self.argmax_buf), 2048);
+            enc.set_buffer(2, Some(act), g.x);
+            enc.set_bytes(
+                3,
+                std::mem::size_of::<EmbedP>() as u64,
+                &emb_prm as *const EmbedP as *const std::ffi::c_void,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize { width: emb_blocks as u64, height: 1, depth: 1 },
+                MTLSize { width: emb_nt, height: 1, depth: 1 },
+            );
+            for op in ops {
+                self.encode_op(&enc, op, kv, pos);
+            }
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        cmd.commit();
+        cmd.wait_until_completed();
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += 1;
+        true
     }
 
     pub fn encode_tokens_greedy_async(
@@ -7618,7 +7741,417 @@ impl Runtime {
         true
     }
 
-    fn encode_op(&self, enc: &ComputeCommandEncoderRef, op: &Op, kv: &KvState, pos: usize) {
+    pub fn submit_encoder<F>(&mut self, f: F) -> bool
+    where
+        F: FnOnce(&Runtime, &ComputeCommandEncoderRef),
+    {
+        self.arena_stage = None;
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            f(self, &enc);
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        cmd.commit();
+        cmd.wait_until_completed();
+        if cmd.status() == MTLCommandBufferStatus::Error {
+            panic!("MoE command buffer failed");
+        }
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += 1;
+        true
+    }
+
+    pub(crate) fn encode_embed(&self, enc: &ComputeCommandEncoderRef, x: Act, tok: u32) -> bool {
+        let (wemb, hidden, scale) = match self.embed_q6k {
+            Some(v) => v,
+            None => return false,
+        };
+        let (p_emb, emb_blocks, emb_nt) = match self.embed_1_spec(wemb, hidden) {
+            Some(v) => v,
+            None => return false,
+        };
+        let arena = match self.arena.as_ref() {
+            Some(a) => a,
+            None => return false,
+        };
+        let act = match self.act.as_ref() {
+            Some(a) => a,
+            None => return false,
+        };
+        unsafe {
+            let dst = (self.argmax_buf.contents() as *mut u8).add(2048) as *mut u32;
+            *dst = tok;
+        }
+        #[repr(C)]
+        struct EmbedP {
+            base_off: u64,
+            blocks: u32,
+            scale: f32,
+        }
+        let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
+        enc.set_compute_pipeline_state(&p_emb);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_buffer(1, Some(&self.argmax_buf), 2048);
+        enc.set_buffer(2, Some(act), x);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<EmbedP>() as u64,
+            &emb_prm as *const EmbedP as *const std::ffi::c_void,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize { width: emb_blocks as u64, height: 1, depth: 1 },
+            MTLSize { width: emb_nt, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    fn q4k_indexed_pipe(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_id_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let stride = (rows as u64) * ((cols as u64) / 256) * 144;
+        let groups = crate::keel::q4k_grid(rows).0 as u64;
+        let src = indexed_expert_msl(
+            crate::keel::q4k_matvec_program().msl_q4k(rows, cols),
+            stride,
+            rows as u64,
+            x_stride,
+            groups,
+        );
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").unwrap_or_else(|e| {
+            panic!("indexed Q4_K pipeline: {e}\n{src}")
+        });
+        self.keel_q4k_id_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    fn q6k_indexed_pipe(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q6k_id_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let stride = (rows as u64) * ((cols as u64) / 256) * 210;
+        let groups = crate::keel::q6k_grid(rows).0 as u64;
+        let src = indexed_expert_msl(
+            crate::keel::q6k_matvec_program().msl_q6k(rows, cols, 0.0),
+            stride,
+            rows as u64,
+            x_stride,
+            groups,
+        );
+        let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k").unwrap_or_else(|e| {
+            panic!("indexed Q6_K pipeline: {e}\n{src}")
+        });
+        self.keel_q6k_id_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    pub(crate) fn encode_q4k_indexed(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        base_off: u64,
+        ids_off: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        x_stride: u64,
+    ) {
+        let kpipe = self.q4k_indexed_pipe(rows, cols, x_stride);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&kpipe);
+        enc.set_buffer(0, Some(arena), base_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids_off);
+        let (groups, threads) = crate::keel::q4k_grid(rows);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+    }
+
+    pub(crate) fn encode_q6k_indexed(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        base_off: u64,
+        ids_off: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        x_stride: u64,
+    ) {
+        let kpipe = self.q6k_indexed_pipe(rows, cols, x_stride);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&kpipe);
+        enc.set_buffer(0, Some(arena), base_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids_off);
+        let (groups, threads) = crate::keel::q6k_grid(rows);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+    }
+
+    fn moe_route_pipeline(&self) -> (ComputePipelineState, ComputePipelineState) {
+        if let Some(p) = self.moe_route_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct RouteP { uint n_expert; uint hidden; uint k; uint norm; float scale; };
+kernel void moe_route_dot(
+    device const float* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* logits [[buffer(2)]],
+    constant RouteP& p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]])
+{
+    uint eid = tg * 32u + sg;
+    if (eid >= p.n_expert) return;
+    device const float* row = w + eid * p.hidden;
+    float4 acc = float4(0.0f);
+    uint h4 = p.hidden >> 2u;
+    for (uint i = lane; i < h4; i += 32u) {
+        acc += ((device const float4*)row)[i] * ((device const float4*)x)[i];
+    }
+    float s = acc.x + acc.y + acc.z + acc.w;
+    s = simd_sum(s);
+    if (lane == 0u) logits[eid] = s;
+}
+kernel void moe_route_topk(
+    device const float* logits [[buffer(0)]],
+    device uint* ids [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    constant RouteP& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float probs[256];
+    if (tid != 0u) return;
+    float m = -1.0e30f;
+    for (uint i = 0u; i < p.n_expert; i++) m = max(m, logits[i]);
+    float sum = 0.0f;
+    for (uint i = 0u; i < p.n_expert; i++) {
+        float e = exp(logits[i] - m);
+        probs[i] = e;
+        sum += e;
+    }
+    float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (uint i = 0u; i < p.n_expert; i++) probs[i] *= inv;
+    for (uint s = 0u; s < p.k; s++) {
+        uint best = 0u;
+        float bv = -1.0f;
+        for (uint i = 0u; i < p.n_expert; i++) {
+            if (probs[i] > bv) { bv = probs[i]; best = i; }
+        }
+        ids[s] = best;
+        scales[s] = bv;
+        probs[best] = -1.0f;
+    }
+    if (p.norm != 0u) {
+        float ssum = 0.0f;
+        for (uint s = 0u; s < p.k; s++) ssum += scales[s];
+        float invs = ssum > 0.0f ? 1.0f / ssum : 0.0f;
+        for (uint s = 0u; s < p.k; s++) scales[s] *= invs;
+    }
+    for (uint s = 0u; s < p.k; s++) scales[s] *= p.scale;
+}
+"#;
+        let dot = pipe(&self.device, src, "moe_route_dot").expect("moe route dot pipeline");
+        let topk = pipe(&self.device, src, "moe_route_topk").expect("moe route topk pipeline");
+        *self.moe_route_pipe.borrow_mut() = Some((dot.clone(), topk.clone()));
+        (dot, topk)
+    }
+
+    fn moe_fma_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_fma_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct FmaKP { uint n; uint k; };
+kernel void moe_fma(
+    device float* y [[buffer(0)]],
+    device const float* f [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    constant FmaKP& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < p.n) {
+        float a = 0.0f;
+        for (uint s = 0u; s < p.k; s++) a += scales[s] * f[s * p.n + tid];
+        y[tid] += a;
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_fma").expect("moe fma pipeline");
+        *self.moe_fma_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    pub(crate) fn encode_moe_route(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        router_off: u64,
+        x: Act,
+        logits_off: Act,
+        ids_off: Act,
+        scales_off: Act,
+        n_expert: usize,
+        hidden: usize,
+        k: usize,
+        norm: bool,
+        scale: f32,
+    ) {
+        #[repr(C)]
+        struct RouteP {
+            n_expert: u32,
+            hidden: u32,
+            k: u32,
+            norm: u32,
+            scale: f32,
+        }
+        let p = RouteP {
+            n_expert: n_expert as u32,
+            hidden: hidden as u32,
+            k: k as u32,
+            norm: u32::from(norm),
+            scale,
+        };
+        let (dot, topk) = self.moe_route_pipeline();
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        assert!(hidden % 4 == 0, "MoE router hidden {hidden} must be a multiple of 4");
+        assert!(n_expert <= 256 && n_expert > 0, "MoE router supports 1 to 256 experts");
+        let groups = n_expert.div_ceil(32);
+        enc.set_compute_pipeline_state(&dot);
+        enc.set_buffer(0, Some(arena), router_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), logits_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: groups as u64, height: 1, depth: 1 },
+            MTLSize { width: 1024, height: 1, depth: 1 },
+        );
+        enc.set_compute_pipeline_state(&topk);
+        enc.set_buffer(0, Some(act), logits_off);
+        enc.set_buffer(1, Some(act), ids_off);
+        enc.set_buffer(2, Some(act), scales_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 32, height: 1, depth: 1 },
+        );
+    }
+
+    fn moe_silu_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_silu_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct SiluKP { uint n; uint k; };
+kernel void moe_silu_k(
+    device const float* g [[buffer(0)]],
+    device const float* u [[buffer(1)]],
+    device float* o [[buffer(2)]],
+    constant SiluKP& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint total = p.n * p.k;
+    if (tid < total) {
+        float x = g[tid];
+        o[tid] = (x / (1.0f + exp(-x))) * u[tid];
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_silu_k").expect("moe silu pipeline");
+        *self.moe_silu_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    pub(crate) fn encode_moe_silu(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        g: Act,
+        u: Act,
+        o: Act,
+        n: usize,
+        k: usize,
+    ) {
+        #[repr(C)]
+        struct SiluKP {
+            n: u32,
+            k: u32,
+        }
+        let p = SiluKP { n: n as u32, k: k as u32 };
+        let pipe = self.moe_silu_pipeline();
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(act), g);
+        enc.set_buffer(1, Some(act), u);
+        enc.set_buffer(2, Some(act), o);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<SiluKP>() as u64,
+            &p as *const SiluKP as *const std::ffi::c_void,
+        );
+        let groups = (n * k).div_ceil(256);
+        enc.dispatch_thread_groups(
+            MTLSize { width: groups as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    pub(crate) fn encode_moe_fma(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        y: Act,
+        f: Act,
+        scales_off: Act,
+        n: usize,
+        k: usize,
+    ) {
+        #[repr(C)]
+        struct FmaKP {
+            n: u32,
+            k: u32,
+        }
+        let p = FmaKP { n: n as u32, k: k as u32 };
+        let pipe = self.moe_fma_pipeline();
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(act), y);
+        enc.set_buffer(1, Some(act), f);
+        enc.set_buffer(2, Some(act), scales_off);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<FmaKP>() as u64,
+            &p as *const FmaKP as *const std::ffi::c_void,
+        );
+        let groups = n.div_ceil(256);
+        enc.dispatch_thread_groups(
+            MTLSize { width: groups as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    pub(crate) fn encode_op(&self, enc: &ComputeCommandEncoderRef, op: &Op, kv: &KvState, pos: usize) {
         match op {
             Op::Matvec { w, x, y, inn, out, pro, cap } => {
                 self.enc_matvec(enc, w, *x, *y, *inn, *out, *cap, pro);

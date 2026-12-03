@@ -54,6 +54,16 @@ pub const ALIASES: &[ModelAlias] = &[
         description: "Qwen3 8B — flagship reasoning, coding & tool-calling model",
     },
     ModelAlias {
+        name: "qwen3-moe:30b",
+        family: "Qwen3",
+        hf_repo: "bartowski/Qwen_Qwen3-30B-A3B-GGUF",
+        filename: "Qwen_Qwen3-30B-A3B-Q4_K_M.gguf",
+        quant: "Q4_K_M",
+        size_gb: 17.35,
+        recommended_ram_gb: 24,
+        description: "Qwen3 30B-A3B — 128 experts, 8 active (~3B parameters read per token)",
+    },
+    ModelAlias {
         name: "llama3.2:1b",
         family: "Llama 3",
         hf_repo: "bartowski/Llama-3.2-1B-Instruct-GGUF",

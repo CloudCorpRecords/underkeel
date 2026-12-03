@@ -90,9 +90,14 @@ impl UnderkeelEngine {
         if arch != "gemma4" {
             let has_attn = hdr.tensor("blk.0.attn_q.weight").is_some()
                 || hdr.tensor("blk.0.attn_qkv.weight").is_some();
-            let has_ffn = hdr.tensor("blk.0.ffn_down.weight").is_some()
-                && hdr.tensor("blk.0.ffn_up.weight").is_some()
-                && hdr.tensor("blk.0.ffn_norm.weight").is_some();
+            let has_dense_ffn = hdr.tensor("blk.0.ffn_down.weight").is_some()
+                && hdr.tensor("blk.0.ffn_up.weight").is_some();
+            let has_moe_ffn = hdr.tensor("blk.0.ffn_gate_exps.weight").is_some()
+                && hdr.tensor("blk.0.ffn_up_exps.weight").is_some()
+                && hdr.tensor("blk.0.ffn_down_exps.weight").is_some()
+                && hdr.tensor("blk.0.ffn_gate_inp.weight").is_some();
+            let has_ffn = hdr.tensor("blk.0.ffn_norm.weight").is_some()
+                && (has_dense_ffn || has_moe_ffn);
             if !has_attn || !has_ffn {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
