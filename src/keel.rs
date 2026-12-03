@@ -5978,6 +5978,54 @@ pub fn q4k_grid(rows: usize) -> (usize, usize) {
     (rows.div_ceil(16), 128)
 }
 
+/// ROUND15: Q4_K geometry selection for the PLAIN (non-indexed) matvec
+/// (`UNDERKEEL_Q4K_GEO` = "NSGxNR", e.g. "4x2"), mirroring the Q5_K
+/// ROUND12 pattern. Explicit env only -- no scoped default until a
+/// geometry wins a model-level A/B. Applies only to 2048..=4096-row
+/// shapes that tile exactly (the Q-proj / down-projection band named
+/// in ROUND14); every other shape keeps stock 4x4. `off`/`0`/`stock`
+/// force stock. The rpt row body is per-row independent, so geometry
+/// variants are bit-identical by construction (verified by md5/KL
+/// before any default flip, as with Q5_K).
+pub fn q4k_geo() -> Option<(usize, usize)> {
+    static GEO: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *GEO.get_or_init(|| {
+        let Ok(v) = std::env::var("UNDERKEEL_Q4K_GEO") else {
+            return None;
+        };
+        if v == "off" || v == "0" || v == "stock" {
+            return None;
+        }
+        let (a, b) = v.split_once('x')?;
+        let nsg: usize = a.parse().ok()?;
+        let nr: usize = b.parse().ok()?;
+        if (1..=8).contains(&nsg) && (1..=8).contains(&nr) {
+            Some((nsg, nr))
+        } else {
+            None
+        }
+    })
+}
+
+/// The Q4_K geo geometry applicable to `rows`, if any (see `q4k_geo`).
+pub fn q4k_geo_for(rows: usize) -> Option<(usize, usize)> {
+    let g = q4k_geo()?;
+    if (2048..=4096).contains(&rows) && rows % (g.0 * g.1) == 0 {
+        Some(g)
+    } else {
+        None
+    }
+}
+
+/// Dispatch geometry matching `q4k_geo_for`: geo grid when a geo
+/// geometry applies to `rows`, else the stock `q4k_grid`.
+pub fn q4k_geo_grid(rows: usize) -> (usize, usize) {
+    match q4k_geo_for(rows) {
+        Some((nsg, nr)) => (rows / (nsg * nr), nsg * 32),
+        None => q4k_grid(rows),
+    }
+}
+
 /// Grid for the indexed-expert Q4_K variant at 32 rows/TG (8 simdgroups).
 pub fn q4k_indexed_grid(rows: usize) -> (usize, usize) {
     let nsg = idx_nsg();

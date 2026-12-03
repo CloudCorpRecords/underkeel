@@ -4967,6 +4967,7 @@ pub struct Runtime {
     keel_q4_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_q6k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u32, usize, bool, bool), ComputePipelineState>>,
     keel_q4k_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q4k_geo_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), ComputePipelineState>>, // ROUND15: per-(out,inn,nsg,nr) Q4_K geometry-variant pipelines
     keel_qkv_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), ComputePipelineState>>, // ROUND12: lazy per-(qk_rows,v_rows,inn) fused QKV pipelines
     keel_q4k_id_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
     keel_q6k_id_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
@@ -6018,6 +6019,7 @@ impl Runtime {
             keel_q4_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q6k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_geo_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_qkv_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_id_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q6k_id_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -6393,6 +6395,23 @@ impl Runtime {
         p
     }
 
+    /// ROUND15: Q4_K pipe honoring `q4k_geo_for`, paired with
+    /// `q4k_geo_grid`; falls back to the stock pipe when no geo
+    /// geometry applies. Indexed/batched Q4_K paths keep stock pipes.
+    fn keel_q4k_pipe_geo(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        let Some((nsg, nr)) = crate::keel::q4k_geo_for(rows) else {
+            return self.keel_q4k_pipe(rows, cols);
+        };
+        let key = (rows, cols, nsg, nr);
+        if let Some(p) = self.keel_q4k_geo_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, nsg, nr);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("keel q4k geo pipeline");
+        self.keel_q4k_geo_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
     fn keel_q4k_b_pipe(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> ComputePipelineState {
         let k_key = if k >= 9 && fp16_mma { 64 } else { k };
         let key = (rows, cols, k_key, fp16_mma);
@@ -6519,7 +6538,7 @@ impl Runtime {
                 match w.fmt {
                     Fmt::Q4_0 if self.keel_q4_active(*out) => { let _ = self.keel_q4_pipe(*out, *inn); }
                     Fmt::Q6_K if self.keel_q6k_active(*out) => { let _ = self.keel_q6k_pipe(*out, *inn, *cap); }
-                    Fmt::Q4_K => { let _ = self.keel_q4k_pipe(*out, *inn); }
+                    Fmt::Q4_K => { let _ = self.keel_q4k_pipe_geo(*out, *inn); }
                     Fmt::Q5_K => { let _ = self.keel_q5k_pipe(*out, *inn); }
                     Fmt::Q8_0 => { let _ = self.keel_q8_0_pipe(*out, *inn); }
                     Fmt::F16 => { let _ = self.keel_f16_pipe(*out, *inn); }
@@ -7623,12 +7642,12 @@ impl Runtime {
                             }
                             Fmt::Q4_K => {
                                 if single_last {
-                                    let kp = self.keel_q4k_pipe(*out, *inn);
+                                    let kp = self.keel_q4k_pipe_geo(*out, *inn);
                                     enc.set_compute_pipeline_state(&kp);
                                     enc.set_buffer(0, Some(arena), w.off);
                                     enc.set_buffer(1, Some(act), x_off);
                                     enc.set_buffer(2, Some(act), *y);
-                                    let (groups, threads) = crate::keel::q4k_grid(*out);
+                                    let (groups, threads) = crate::keel::q4k_geo_grid(*out);
                                     enc.dispatch_thread_groups(
                                         MTLSize { width: groups as u64, height: 1, depth: 1 },
                                         MTLSize { width: threads as u64, height: 1, depth: 1 },
@@ -11727,10 +11746,10 @@ kernel void moe_route1(
             Fmt::MlxQ4 => return,
             Fmt::MlxQ2 => return,
             Fmt::Q4_K => {
-                let kpipe = self.keel_q4k_pipe(out, inn);
+                let kpipe = self.keel_q4k_pipe_geo(out, inn);
                 enc.set_compute_pipeline_state(&kpipe);
                 enc.set_buffer(0, Some(arena), w.off);
-                let (groups, threads) = crate::keel::q4k_grid(out);
+                let (groups, threads) = crate::keel::q4k_geo_grid(out);
                 enc.dispatch_thread_groups(
                     MTLSize { width: groups as u64, height: 1, depth: 1 },
                     MTLSize { width: threads as u64, height: 1, depth: 1 },
