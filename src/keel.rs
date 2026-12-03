@@ -6013,10 +6013,41 @@ fn q4k_geo_explicit() -> bool {
     *SET.get_or_init(|| std::env::var("UNDERKEEL_Q4K_GEO").is_ok())
 }
 
+/// PHASE17 (screening gate): env gate for plain Q4_K geometry in the
+/// (4096, 8192] rows band — the dense QKV-projection shapes (5120, 6144)
+/// that sit outside the Phase 11 scoped band and have never been
+/// screened. `UNDERKEEL_Q4K_GEO_WIDE` = "NSGxNR" mirroring
+/// `UNDERKEEL_Q4K_GEO`; unset (or off/0/stock) = no change anywhere.
+pub fn q4k_geo_wide() -> Option<(usize, usize)> {
+    static GEO: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *GEO.get_or_init(|| {
+        let Ok(v) = std::env::var("UNDERKEEL_Q4K_GEO_WIDE") else {
+            return None;
+        };
+        if v == "off" || v == "0" || v == "stock" {
+            return None;
+        }
+        let (a, b) = v.split_once('x')?;
+        let nsg: usize = a.parse().ok()?;
+        let nr: usize = b.parse().ok()?;
+        if (1..=8).contains(&nsg) && (1..=8).contains(&nr) {
+            Some((nsg, nr))
+        } else {
+            None
+        }
+    })
+}
+
 /// The Q4_K geo geometry applicable to `rows`, if any: the env
 /// geometry when it tiles an in-band shape, else the rows-scoped
 /// ROUND15 default. Single source of the pipe/grid decision.
 pub fn q4k_geo_for(rows: usize) -> Option<(usize, usize)> {
+    // PHASE17: the wide-band screening gate owns (4096, 8192] while set.
+    if (4097..=8192).contains(&rows) {
+        if let Some(g) = q4k_geo_wide() {
+            return Some(g).filter(|&(nsg, nr)| rows % (nsg * nr) == 0);
+        }
+    }
     if let Some(g) = q4k_geo() {
         return Some(g).filter(|&(nsg, nr)| {
             (2048..=4096).contains(&rows) && rows % (nsg * nr) == 0
