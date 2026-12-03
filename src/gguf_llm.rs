@@ -1654,6 +1654,10 @@ impl GgufLlm {
                 // is a contiguous vector, so gate and up must not overlap.
                 let up_base = plan.bgu + (k * ff * 4) as u64;
                 if abl != "noexperts" && abl != "bare" && abl != "noexp_nolm" {
+                // ROUND15 (harness-only): experts sub-split skips --
+                // nogateup | nodown | nodownq6k | nodownq4k. Timing-only;
+                // skipped stages read stale buffers, output is garbage.
+                if abl != "nogateup" {
                 if use_sel {
                     // ROUND13: dual gate+up+SiLU with in-kernel topk
                     // selection (ids/scales written by TG0).
@@ -1675,6 +1679,11 @@ impl GgufLlm {
                 );
                 runtime.encode_moe_silu(enc, plan.bgu, up_base, plan.bm, ff, k);
                 }
+                } // abl != nogateup
+                if abl != "nodown"
+                    && !(abl == "nodownq6k" && layer.down.fmt == Fmt::Q6_K)
+                    && !(abl == "nodownq4k" && layer.down.fmt == Fmt::Q4_K)
+                {
                 match layer.down.fmt {
                     Fmt::Q4_K => runtime.encode_q4k_indexed(
                         enc, layer.down.off, plan.bids, plan.bm, plan.bo, hidden, ff, k, ff as u64,
@@ -1688,6 +1697,7 @@ impl GgufLlm {
                         unreachable!("fused MoE only indexes Q4_K and Q6_K down projections")
                     }
                 }
+                } // abl != nodown
                 } // abl != noexperts
                 // ROUND6 v2 (copy-only): FMA overwrites bacc (no Zero op
                 // needed), then the stock ResNorm. Combine-norm single-TG
