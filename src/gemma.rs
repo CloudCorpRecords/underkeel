@@ -3890,7 +3890,7 @@ fn build_core_graph(m: &GemmaModel, rt: &mut crate::core::Runtime) -> Option<cra
                 kvh,
                 win: if swa { cfg.sliding_window } else { 0 },
                 scale: 1.0,
-                prep: Some(crate::core::AttnPrep { nq: n_q, nk: n_k, fr, v_from_k: !swa, eps }),
+                prep: Some(crate::core::AttnPrep { nq: n_q, nk: n_k, fr, v_from_k: !swa, eps, v_norm: true }),
             });
         } else if use_prep {
             ops.push(Op::Prep {
