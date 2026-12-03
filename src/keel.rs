@@ -5980,8 +5980,8 @@ pub fn q4k_grid(rows: usize) -> (usize, usize) {
 
 /// ROUND15: Q4_K geometry selection for the PLAIN (non-indexed) matvec
 /// (`UNDERKEEL_Q4K_GEO` = "NSGxNR", e.g. "4x2"), mirroring the Q5_K
-/// ROUND12 pattern. Explicit env only -- no scoped default until a
-/// geometry wins a model-level A/B. Applies only to 2048..=4096-row
+/// ROUND12 pattern. Unset (the default): the rows-scoped 2x4 geometry
+/// in `q4k_geo_for`. Applies only to 2048..=4096-row
 /// shapes that tile exactly (the Q-proj / down-projection band named
 /// in ROUND14); every other shape keeps stock 4x4. `off`/`0`/`stock`
 /// force stock. The rpt row body is per-row independent, so geometry
@@ -6007,11 +6007,34 @@ pub fn q4k_geo() -> Option<(usize, usize)> {
     })
 }
 
-/// The Q4_K geo geometry applicable to `rows`, if any (see `q4k_geo`).
+/// Whether UNDERKEEL_Q4K_GEO was explicitly set (to anything).
+fn q4k_geo_explicit() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| std::env::var("UNDERKEEL_Q4K_GEO").is_ok())
+}
+
+/// The Q4_K geo geometry applicable to `rows`, if any: the env
+/// geometry when it tiles an in-band shape, else the rows-scoped
+/// ROUND15 default. Single source of the pipe/grid decision.
 pub fn q4k_geo_for(rows: usize) -> Option<(usize, usize)> {
-    let g = q4k_geo()?;
-    if (2048..=4096).contains(&rows) && rows % (g.0 * g.1) == 0 {
-        Some(g)
+    if let Some(g) = q4k_geo() {
+        return Some(g).filter(|&(nsg, nr)| {
+            (2048..=4096).contains(&rows) && rows % (nsg * nr) == 0
+        });
+    }
+    if q4k_geo_explicit() {
+        return None; // explicitly off / stock / unparseable
+    }
+    // Unset: the rows-scoped Phase 11 default. 2x4 (8 rows/TG,
+    // 64 threads) won the model-level screen + interleaved A/B on
+    // Qwen3-MoE Q-proj (4096 rows): run median 559.6 vs stock
+    // 567.5 ms/64tok, 4/4 pair wins on invocation bests, generation
+    // md5 and KL bit-identical to stock. 1x4 was statistically tied
+    // (same run median); 2x4 took the pair-win tiebreak. All nr=2
+    // variants and 4x2/8x2 lost; nr=8 does not generate (the rpt
+    // generator declares accumulators for nr <= 4 only).
+    if (2048..=4096).contains(&rows) && rows % 8 == 0 {
+        Some((2, 4))
     } else {
         None
     }
