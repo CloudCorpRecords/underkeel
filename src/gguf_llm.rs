@@ -2070,7 +2070,7 @@ impl GgufLlm {
     }
 
     /// PHASE26 (Milestone B lever 1): admission for the grouped MXFP4
-    /// expert path. Env-gated (UNDERKEEL_GPTOSS_GROUPED=1, default off);
+    /// expert path. Env-gated (default ON since the B-line merge, BLINE-DECISION; UNDERKEEL_GPTOSS_GROUPED=0 restores the generic path);
     /// requires the gpt-oss class end to end — MXFP4 gate/up/down on
     /// every layer, clamped SwigluOAI (the grouped gateup kernel fuses
     /// that exact activation), top-k ≤ 8 (slot scratch capacity), and
@@ -2078,7 +2078,7 @@ impl GgufLlm {
     /// generic per-expert op path.
     fn moe_grouped_ok(&self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_GROUPED").map(|v| v == "1").unwrap_or(false)) {
+        if !*ON.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_GROUPED").map(|v| v != "0").unwrap_or(true)) {
             return false;
         }
         let Some(plan) = self.moe.as_ref() else { return false };
@@ -2154,12 +2154,12 @@ impl GgufLlm {
 
     /// PHASE27 (Milestone B phase 2, lever 1): admission for the
     /// async submission structure. Env-gated
-    /// (UNDERKEEL_GPTOSS_ASYNC=1, default off) and only ever entered
+    /// (default ON since the B-line merge; UNDERKEEL_GPTOSS_ASYNC=0 opts out) and only ever entered
     /// when the grouped MXFP4 admission already holds, so the stock
     /// and generic paths are structurally untouched.
     fn moe_async_enabled(&self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_ASYNC").map(|v| v == "1").unwrap_or(false))
+        *ON.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_ASYNC").map(|v| v != "0").unwrap_or(true))
     }
 
     /// PHASE27: encode_experts_grouped with the wait removed — same
@@ -2219,14 +2219,14 @@ impl GgufLlm {
 
     /// PHASE28 (Milestone B phase 3, lever 1): admission for
     /// GPU-side routing on the grouped path. Env-gated
-    /// (UNDERKEEL_GPTOSS_GPUROUTE=1, default off); entered only from
+    /// (default ON since the B-line merge; UNDERKEEL_GPTOSS_GPUROUTE=0 opts out); entered only from
     /// the grouped+async dispatch, and requires an F32 GPU-staged
     /// router on every layer plus the dot2/topk3 envelope
     /// (n_expert <= 128, k <= 8, ROUTE2 active). Anything else keeps
     /// the CPU route_layer path inside forward_moe_async.
     fn moe_groute_ok(&self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_GPUROUTE").map(|v| v == "1").unwrap_or(false)) {
+        if !*ON.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_GPUROUTE").map(|v| v != "0").unwrap_or(true)) {
             return false;
         }
         if std::env::var("UNDERKEEL_ROUTE2").map(|v| v == "0").unwrap_or(false) {
@@ -2413,9 +2413,9 @@ impl GgufLlm {
         static P28N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         use std::sync::atomic::Ordering::Relaxed as P28O;
         static P29ONELAYER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let onelayer = *P29ONELAYER.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_ONELAYER").map(|v| v == "1").unwrap_or(false));
+        let onelayer = *P29ONELAYER.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_ONELAYER").map(|v| v != "0").unwrap_or(true));
         static P29ONETOKEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let onetoken = *P29ONETOKEN.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_ONETOKEN").map(|v| v == "1").unwrap_or(false));
+        let onetoken = *P29ONETOKEN.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_ONETOKEN").map(|v| v != "0").unwrap_or(true));
         static P29S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static P29W: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static P29N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
