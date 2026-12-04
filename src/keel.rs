@@ -6370,6 +6370,162 @@ pub fn q4k_dual_grid(rows: usize) -> (usize, usize) {
     (rows.div_ceil(nsg * dual_nr_for(rows)), nsg * 32)
 }
 
+/// PHASE33: env gate for the 2-slot-wide dual-sel variant
+/// (UNDERKEEL_DUAL_WIDE=2). One threadgroup owns two expert
+/// slots: the redundant per-TG selection prologue and the
+/// per-slot x reload are paid once per two slots; every row
+/// keeps its exact stock arithmetic. Default off.
+pub fn dual_wide() -> usize {
+    static W: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("UNDERKEEL_DUAL_WIDE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n == 2)
+            .unwrap_or(0)
+    })
+}
+
+/// PHASE33: env gate for the repartitioned indexed Q4_K body
+/// (UNDERKEEL_Q4K_IDX3=1), live only at nb==3 (cols==768).
+/// Default off.
+pub fn q4k_idx3_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_Q4K_IDX3").is_ok_and(|v| v != "0"))
+}
+
+/// Grid for the wide dual: same per-slot groups/threads as
+/// q4k_dual_grid, half the slot count.
+
+/// PHASE33: standalone source for the repartitioned indexed
+/// Q4_K kernel (nb==3 shapes only). Lane layout: 8 lanes per
+/// row (the msl_q4k_rpt per-lane chunk math verbatim), 4 rows
+/// per simdgroup, blocks walked sequentially per lane; the
+/// activation vector is staged once per threadgroup. The
+/// per-row reduction (per-lane block-order accumulation +
+/// 8-lane butterfly) differs from the stock simd_sum order,
+/// so this body is NOT bit-exact by construction; it ships
+/// only behind UNDERKEEL_Q4K_IDX3 with the gate as judge.
+pub fn msl_q4k_idx3(
+    rows: usize,
+    cols: usize,
+    nsg: usize,
+    groups: usize,
+    x_stride: u64,
+) -> String {
+    let nb = cols / 256;
+    assert!(nb == 3, "idx3 is specialized to nb==3");
+    assert!(rows % (nsg * 4) == 0, "idx3 requires exact tiling");
+    let row_bytes = nb * 144;
+    let stride = rows * row_bytes;
+    IDX3_TEMPLATE
+        .replace("__ROWS__", &rows.to_string())
+        .replace("__COLS__", &cols.to_string())
+        .replace("__NB__", &nb.to_string())
+        .replace("__NSG__", &nsg.to_string())
+        .replace("__GROUPS__", &groups.to_string())
+        .replace("__STRIDE__", &stride.to_string())
+        .replace("__ROW_BYTES__", &row_bytes.to_string())
+        .replace("__XSTRIDE__", &x_stride.to_string())
+}
+
+const IDX3_TEMPLATE: &str = r##"#include <metal_stdlib>
+using namespace metal;
+// PHASE33 IDX3: repartitioned indexed Q4_K (nb==3), TG-staged x.
+kernel void keel_q4k_matvec_q4k(
+    device const uchar* w_base [[buffer(0)]],
+    device const float* x_base [[buffer(1)]],
+    device float* y_base [[buffer(2)]],
+    device const uint* eid [[buffer(3)]],
+    uint tg_lin [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tcount [[threads_per_threadgroup]])
+{
+    uint slot = tg_lin / __GROUPS__u;
+    uint tg = tg_lin - slot * __GROUPS__u;
+    device const uchar* w = w_base + ulong(eid[slot]) * __STRIDE__ul;
+    device const float* x = x_base + ulong(slot) * __XSTRIDE__ul;
+    device float* y = y_base + ulong(slot) * __ROWS__ul;
+    threadgroup float xs[__COLS__];
+    for (uint i = tid; i < __COLS__u; i += tcount) xs[i] = x[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint rg = lane >> 3u;
+    const uint lt = lane & 7u;
+    const uint row = (tg * __NSG__u + sg) * 4u + rg;
+    const uint ic = lt >> 1u;
+    const uint il = lt & 1u;
+    const uint q_off = 16u + (ic << 5u) + (il << 4u);
+    const uint x_off = (ic << 6u) + (il << 4u);
+    const uint sh = (ic & 1u) << 4u;
+    const bool is_lo = ic < 2u;
+    device const uchar* rows_p = w + ulong(row) * __ROW_BYTES__ul;
+    float acc = 0.0f;
+    for (uint b = 0u; b < __NB__u; b++) {
+        threadgroup const float* xb = xs + b * 256u + x_off;
+        float4 xa0 = *(threadgroup const float4*)(xb);
+        float4 xa1 = *(threadgroup const float4*)(xb + 4u);
+        float4 xa2 = *(threadgroup const float4*)(xb + 8u);
+        float4 xa3 = *(threadgroup const float4*)(xb + 12u);
+        float4 xb0 = *(threadgroup const float4*)(xb + 32u);
+        float4 xb1 = *(threadgroup const float4*)(xb + 36u);
+        float4 xb2 = *(threadgroup const float4*)(xb + 40u);
+        float4 xb3 = *(threadgroup const float4*)(xb + 44u);
+        float sa = (xa0.x+xa0.y+xa0.z+xa0.w)+(xa1.x+xa1.y+xa1.z+xa1.w)+(xa2.x+xa2.y+xa2.z+xa2.w)+(xa3.x+xa3.y+xa3.z+xa3.w);
+        float sb = (xb0.x+xb0.y+xb0.z+xb0.w)+(xb1.x+xb1.y+xb1.z+xb1.w)+(xb2.x+xb2.y+xb2.z+xb2.w)+(xb3.x+xb3.y+xb3.z+xb3.w);
+        float ya0=xa0.x, ya1=xa0.y*0.00390625f, ya2=xa0.z, ya3=xa0.w*0.00390625f;
+        float ya4=xa1.x, ya5=xa1.y*0.00390625f, ya6=xa1.z, ya7=xa1.w*0.00390625f;
+        float ya8=xa2.x, ya9=xa2.y*0.00390625f, ya10=xa2.z, ya11=xa2.w*0.00390625f;
+        float ya12=xa3.x, ya13=xa3.y*0.00390625f, ya14=xa3.z, ya15=xa3.w*0.00390625f;
+        float yb0=xb0.x*0.0625f, yb1=xb0.y*0.000244140625f, yb2=xb0.z*0.0625f, yb3=xb0.w*0.000244140625f;
+        float yb4=xb1.x*0.0625f, yb5=xb1.y*0.000244140625f, yb6=xb1.z*0.0625f, yb7=xb1.w*0.000244140625f;
+        float yb8=xb2.x*0.0625f, yb9=xb2.y*0.000244140625f, yb10=xb2.z*0.0625f, yb11=xb2.w*0.000244140625f;
+        float yb12=xb3.x*0.0625f, yb13=xb3.y*0.000244140625f, yb14=xb3.z*0.0625f, yb15=xb3.w*0.000244140625f;
+        device const uchar* rb = rows_p + ulong(b) * 144ul;
+        half2 dm = *(device const half2*)rb;
+        uint s0 = *(device const uint*)(rb + 4u);
+        uint s1 = *(device const uint*)(rb + 8u);
+        uint s2 = *(device const uint*)(rb + 12u);
+        uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+        uint sc_lo = is_lo ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+        uint sc_hi = is_lo ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+        uint m_lo  = is_lo ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+        uint m_hi  = is_lo ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+        device const ushort4* qp = (device const ushort4*)(rb + q_off);
+        ushort4 qa = qp[0];
+        ushort4 qb = qp[1];
+        float dlo = (ya0 * float(qa.x & 0x000Fu) + ya1 * float(qa.x & 0x0F00u))
+                  + (ya2 * float(qa.y & 0x000Fu) + ya3 * float(qa.y & 0x0F00u))
+                  + (ya4 * float(qa.z & 0x000Fu) + ya5 * float(qa.z & 0x0F00u))
+                  + (ya6 * float(qa.w & 0x000Fu) + ya7 * float(qa.w & 0x0F00u))
+                  + (ya8 * float(qb.x & 0x000Fu) + ya9 * float(qb.x & 0x0F00u))
+                  + (ya10 * float(qb.y & 0x000Fu) + ya11 * float(qb.y & 0x0F00u))
+                  + (ya12 * float(qb.z & 0x000Fu) + ya13 * float(qb.z & 0x0F00u))
+                  + (ya14 * float(qb.w & 0x000Fu) + ya15 * float(qb.w & 0x0F00u));
+        float dhi = (yb0 * float(qa.x & 0x00F0u) + yb1 * float(qa.x & 0xF000u))
+                  + (yb2 * float(qa.y & 0x00F0u) + yb3 * float(qa.y & 0xF000u))
+                  + (yb4 * float(qa.z & 0x00F0u) + yb5 * float(qa.z & 0xF000u))
+                  + (yb6 * float(qa.w & 0x00F0u) + yb7 * float(qa.w & 0xF000u))
+                  + (yb8 * float(qb.x & 0x00F0u) + yb9 * float(qb.x & 0xF000u))
+                  + (yb10 * float(qb.y & 0x00F0u) + yb11 * float(qb.y & 0xF000u))
+                  + (yb12 * float(qb.z & 0x00F0u) + yb13 * float(qb.z & 0xF000u))
+                  + (yb14 * float(qb.w & 0x00F0u) + yb15 * float(qb.w & 0xF000u));
+        acc += float(dm.x) * (dlo * float(sc_lo) + dhi * float(sc_hi))
+             - float(dm.y) * (sa * float(m_lo) + sb * float(m_hi));
+    }
+    acc += simd_shuffle_xor(acc, 1u);
+    acc += simd_shuffle_xor(acc, 2u);
+    acc += simd_shuffle_xor(acc, 4u);
+    if (lt == 0u) y[row] = acc;
+}
+"##;
+
+pub fn q4k_dual_wide_grid(rows: usize, k: usize) -> (usize, usize) {
+    let (groups, threads) = q4k_dual_grid(rows);
+    (groups * (k / 2), threads)
+}
+
 pub fn idx_nsg() -> usize {
     static NSG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *NSG.get_or_init(|| {

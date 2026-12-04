@@ -5539,6 +5539,8 @@ pub struct Runtime {
     keel_q6k_id_gpf_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>, // ROUND13 gpf variant
     keel_q4k_dual_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_q4k_dual_sel_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q4k_dual_sel_wide_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q4k_idx3_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
     keel_q4k_dual_v_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
     keel_q4k_dual_sel_v_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, usize), ComputePipelineState>>,
     keel_q4k_grp_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
@@ -5956,6 +5958,47 @@ fn dual_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64,
 /// tie-break), so the derived ids are bit-identical to topk3's.
 fn dual_sel_indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64) -> String {
     dual_sel_indexed_expert_msl_n(src, stride, rows, x_stride, crate::keel::idx_nsg(), 4)
+}
+
+/// PHASE33: 2-slot-wide variant of the dual-sel source. The
+/// selection prologue (identical for every TG) runs once, then
+/// the post-barrier body executes twice, once per owned slot,
+/// with per-slot accumulators re-initialised inside the loop.
+/// Every row keeps its exact stock arithmetic (independent
+/// accumulators, same block order, same reduction), so the
+/// variant is bit-exact by construction. Requires x_stride==0
+/// (the decode sel pipe always bakes 0).
+fn dual_sel_wide_msl(src: String, groups: u64, rows: u64) -> String {
+    let decl_old = format!(
+        "uint slot = tg_lin / {groups}u;\n    uint tg = tg_lin - slot * {groups}u;"
+    );
+    assert!(src.contains(&decl_old), "wide: slot decl needle");
+    let src = src.replacen(
+        &decl_old,
+        &format!(
+            "uint slotp = tg_lin / {groups}u;\n    uint tg = tg_lin - slotp * {groups}u;\n    uint slot = slotp * 2u;"
+        ),
+        1,
+    );
+    let barrier = "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    assert!(src.contains(barrier), "wide: barrier needle");
+    let src = src.replacen(
+        barrier,
+        &format!(
+            "{barrier}    for (uint sw = 0u; sw < 2u; sw++) {{\n    uint slot_w = slot + sw;"
+        ),
+        1,
+    );
+    assert!(src.contains("tg_sel_id[slot]"), "wide: eid needle");
+    let src = src.replace("tg_sel_id[slot]", "tg_sel_id[slot_w]");
+    let y_old = format!("ulong(slot) * {rows}ul");
+    assert!(src.contains(&y_old), "wide: y needle");
+    let src = src.replace(&y_old, &format!("ulong(slot_w) * {rows}ul"));
+    assert!(src.contains("ulong(slot) * 0ul"), "wide: x needle (x_stride must be 0)");
+    let src = src.replace("ulong(slot) * 0ul", "ulong(slot_w) * 0ul");
+    let trimmed = src.trim_end();
+    assert!(trimmed.ends_with('}'), "wide: kernel must end with a brace");
+    format!("{}\n    }}\n}}\n", &trimmed[..trimmed.len() - 1])
 }
 
 fn dual_sel_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64, nsg: usize, nr: usize) -> String {
@@ -6740,6 +6783,8 @@ impl Runtime {
             keel_q6k_id_gpf_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_dual_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_dual_sel_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_dual_sel_wide_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_idx3_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_dual_v_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_dual_sel_v_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_grp_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -9802,6 +9847,21 @@ impl Runtime {
 
     // ROUND13 (copy-only): sel-dual pipe (dual gate+up kernel with the
     // redundant in-kernel topk selection; see dual_sel_indexed_expert_msl).
+    // PHASE33: wide (2-slot) dual-sel pipe, env UNDERKEEL_DUAL_WIDE=2.
+    fn q4k_dual_sel_wide_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_dual_sel_wide_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        let stride = (rows * (cols / 256) * 144) as u64;
+        let src = dual_sel_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        let groups = crate::keel::q4k_dual_grid(rows).0 as u64;
+        let src = dual_sel_wide_msl(src, groups, rows as u64);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual-sel wide pipeline");
+        self.keel_q4k_dual_sel_wide_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
     fn q4k_dual_sel_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
         if let Some(p) = self.keel_q4k_dual_sel_pipes.borrow().get(&(rows, cols)) {
             return p.clone();
@@ -9809,6 +9869,9 @@ impl Runtime {
         let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
         let stride = (rows * (cols / 256) * 144) as u64;
         let src = dual_sel_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        if std::env::var("UNDERKEEL_DUMP_MSL").is_ok() {
+            eprintln!("===DUALSEL MSL BEGIN===\n{src}\n===DUALSEL MSL END===");
+        }
         let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual-sel indexed pipeline");
         self.keel_q4k_dual_sel_pipes.borrow_mut().insert((rows, cols), p.clone());
         p
@@ -9852,7 +9915,12 @@ impl Runtime {
             norm: u32::from(norm),
             scale,
         };
-        let kpipe = self.q4k_dual_sel_pipe(rows, cols);
+        let wide = crate::keel::dual_wide() == 2 && k % 2 == 0;
+        let kpipe = if wide {
+            self.q4k_dual_sel_wide_pipe(rows, cols)
+        } else {
+            self.q4k_dual_sel_pipe(rows, cols)
+        };
         enc.set_compute_pipeline_state(&kpipe);
         let arena = self.arena.as_ref().expect("weight arena");
         let act = self.act.as_ref().expect("act arena");
@@ -9865,9 +9933,14 @@ impl Runtime {
         enc.set_buffer(6, Some(act), ids);
         enc.set_buffer(7, Some(act), scales);
         enc.set_bytes(8, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
-        let (groups, threads) = crate::keel::q4k_dual_grid(rows);
+        let (groups, threads) = if wide {
+            crate::keel::q4k_dual_wide_grid(rows, k)
+        } else {
+            let (g, t) = crate::keel::q4k_dual_grid(rows);
+            (g * k, t)
+        };
         enc.dispatch_thread_groups(
-            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: groups as u64, height: 1, depth: 1 },
             MTLSize { width: threads as u64, height: 1, depth: 1 },
         );
     }
@@ -10097,6 +10170,21 @@ impl Runtime {
         );
     }
 
+    // PHASE33: repartitioned indexed Q4_K pipe (nb==3 only),
+    // env UNDERKEEL_Q4K_IDX3=1.
+    fn q4k_idx3_pipe(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_idx3_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let groups = crate::keel::q4k_indexed_grid(rows).0;
+        let src = crate::keel::msl_q4k_idx3(rows, cols, crate::keel::idx_nsg(), groups, x_stride);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").unwrap_or_else(|e| {
+            panic!("idx3 Q4_K pipeline: {e}\n{src}")
+        });
+        self.keel_q4k_idx3_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
     pub(crate) fn encode_q4k_indexed(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -10109,7 +10197,11 @@ impl Runtime {
         k: usize,
         x_stride: u64,
     ) {
-        let kpipe = self.q4k_indexed_pipe(rows, cols, x_stride);
+        let kpipe = if crate::keel::q4k_idx3_enabled() && cols == 768 {
+            self.q4k_idx3_pipe(rows, cols, x_stride)
+        } else {
+            self.q4k_indexed_pipe(rows, cols, x_stride)
+        };
         let arena = self.arena.as_ref().expect("weight arena");
         let act = self.act.as_ref().expect("act arena");
         enc.set_compute_pipeline_state(&kpipe);
