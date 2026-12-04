@@ -5544,6 +5544,7 @@ pub struct Runtime {
     keel_q4k_dual_v_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
     keel_q4k_dual_sel_v_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, usize), ComputePipelineState>>,
     keel_q4k_grp_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_grp_b_pipes: std::cell::RefCell<std::collections::HashMap<(u8, usize, usize, u32), ComputePipelineState>>, // PHASE37: grouped-expert DIRECT_B MMA pipes, per (fmt tag, out, inn, cap bits)
     keel_q4k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_q6k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
     moe_route_pipe: std::cell::RefCell<Option<(ComputePipelineState, ComputePipelineState)>>,
@@ -5642,6 +5643,55 @@ fn indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64, groups
         "Keel matvec source did not match the indexed-expert header"
     );
     src.replacen(needle, &insert, 1)
+}
+
+/// PHASE37: grouped-expert variant of a keel DIRECT_B batch (FP16-MMA)
+/// kernel. The stock batch kernel multiplies ONE weight matrix by a
+/// [k][inn] activation batch whose transpose lives in x_ht. The grouped
+/// form multiplies, in ONE dispatch, every active expert's matrix by
+/// that expert's contiguous slice of the grouped activation rows:
+/// threadgroup z selects the group, buffer(4) carries the same
+/// (eid, first row, count) descriptors the CPU grouping already
+/// writes, k_len becomes the group's own count, the weight base gains
+/// eid * stride, and every x_ht / y token index gains the group's
+/// first row. Unlike the ROUND10 grouped-tile kernel — scalar FP32
+/// math, gate/up only, weight dequantized per 4-row sub-batch — this
+/// is the tensor-core DIRECT_B body verbatim, applied to all three
+/// expert projections; the only new arithmetic is index arithmetic.
+/// Reduction order per output is the DIRECT_B order (KL-class, the
+/// Phase 36 class), not the indexed kernel's.
+fn grouped_expert_mma_msl(src: String, stride: u64) -> String {
+    let needle = "    constant uint2& kp [[buffer(3)]],";
+    assert!(src.contains(needle), "grouped MMA: kp buffer needle");
+    let src = src.replacen(
+        needle,
+        "    constant uint2& kp [[buffer(3)]],\n    device const uint* groups [[buffer(4)]],",
+        1,
+    );
+    let needle = "    uint2 tg [[threadgroup_position_in_grid]],";
+    assert!(src.contains(needle), "grouped MMA: tg needle");
+    let src = src.replacen(needle, "    uint3 tg [[threadgroup_position_in_grid]],", 1);
+    let needle = "    uint2 tid2 [[thread_position_in_threadgroup]])";
+    assert!(src.contains(needle), "grouped MMA: tid2 needle");
+    let src = src.replacen(needle, "    uint3 tid2 [[thread_position_in_threadgroup]])", 1);
+    let needle = "    const uint k_len = kp.x;";
+    assert!(src.contains(needle), "grouped MMA: k_len needle");
+    let src = src.replacen(
+        needle,
+        "    const uint grp = tg.z;\n    const uint eid = groups[grp * 3u];\n    const uint tok_base = groups[grp * 3u + 1u];\n    const uint k_len = groups[grp * 3u + 2u];",
+        1,
+    );
+    let needle = "    device const uchar* row_p = w + ulong(min(tg_row + r_loc,";
+    assert!(src.contains(needle), "grouped MMA: row_p needle");
+    let src = src.replacen(
+        needle,
+        &format!("    device const uchar* row_p = w + ulong(eid) * {stride}ul + ulong(min(tg_row + r_loc,"),
+        1,
+    );
+    assert!(src.contains("* k_pad + n_base"), "grouped MMA: x_ht needle");
+    let src = src.replace("* k_pad + n_base", "* k_pad + tok_base + n_base");
+    assert!(src.contains("y[ulong(n_base + pl)"), "grouped MMA: y needle");
+    src.replace("y[ulong(n_base + pl)", "y[ulong(tok_base + n_base + pl)")
 }
 
 /// ROUND13 (copy-only): slot-interleaved variant of indexed_expert_msl.
@@ -6788,6 +6838,7 @@ impl Runtime {
             keel_q4k_dual_v_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_dual_sel_v_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_grp_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_grp_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_comb_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q6k_comb_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             moe_route_pipe: std::cell::RefCell::new(None),
@@ -12104,6 +12155,182 @@ kernel void moe_bcombine_k(
             MTLSize { width: th as u64, height: 1, depth: 1 },
         );
         true
+    }
+
+    /// PHASE37: grouped-expert DIRECT_B MMA pipe for one expert
+    /// projection format/shape. Source is the stock batch kernel
+    /// (k normalized to 64, as in keel_q4k_b_pipe) lowered through
+    /// grouped_expert_mma_msl.
+    fn keel_grouped_b_pipe(&self, fmt: Fmt, rows: usize, cols: usize, cap: f32) -> Option<ComputePipelineState> {
+        let (tag, stride): (u8, u64) = match fmt {
+            Fmt::Q4_K if cols % 256 == 0 => (4, (rows * (cols / 256) * 144) as u64),
+            Fmt::Q6_K if cols % 256 == 0 => (6, (rows * (cols / 256) * 210) as u64),
+            _ => return None,
+        };
+        let key = (tag, rows, cols, cap.to_bits());
+        if let Some(p) = self.keel_grp_b_pipes.borrow().get(&key) {
+            return Some(p.clone());
+        }
+        let src = match fmt {
+            Fmt::Q4_K => crate::keel::q4k_matvec_program().msl_q4k_batch_ex(rows, cols, 64, true),
+            Fmt::Q6_K => crate::keel::q6k_matvec_program().msl_q6k_batch_ex(rows, cols, cap, 64, false, true),
+            _ => unreachable!(),
+        };
+        let src = grouped_expert_mma_msl(src, stride);
+        let fn_name = match fmt {
+            Fmt::Q4_K => "keel_q4k_matvec_q4k_b",
+            _ => "keel_q6k_matvec_q6k_b",
+        };
+        let p = pipe(&self.device, &src, fn_name).unwrap_or_else(|e| {
+            panic!("grouped expert MMA pipeline: {e}\n{src}")
+        });
+        self.keel_grp_b_pipes.borrow_mut().insert(key, p.clone());
+        Some(p)
+    }
+
+    /// PHASE37: grouped expert GEMM for one projection over the
+    /// whole grouped row set: transpose x [total][inn] f32 ->
+    /// x_ht[inn][k_pad] f16 once, then ONE grouped DIRECT_B dispatch
+    /// (grid depth = active groups; each z-slice multiplies its
+    /// expert's matrix by its own rows). `groups_off` carries
+    /// (eid, first row, count) u32 triples; `max_cnt` bounds the
+    /// token-tile grid height. Returns false when the format/shape
+    /// has no grouped MMA variant or scratch is missing — the
+    /// caller falls back to the indexed path for the whole stage.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_expert_grouped_gemm(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: TensorRef,
+        groups_off: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        cap: f32,
+        ngroups: usize,
+        total_rows: usize,
+        max_cnt: usize,
+    ) -> bool {
+        if total_rows < 9 || ngroups == 0 || max_cnt == 0 || !self.prefill_fp16_mma {
+            return false;
+        }
+        let Some(p_tr) = self.pipes.f32_to_f16_t.as_ref() else {
+            return false;
+        };
+        let Some(x_ht) = self.x_ht_buf.as_ref() else {
+            return false;
+        };
+        let k_pad = (total_rows + 63) & !63;
+        if (cols * k_pad * 2) as u64 > x_ht.length() {
+            return false;
+        }
+        let Some(kp) = self.keel_grouped_b_pipe(w.fmt, rows, cols, cap) else {
+            return false;
+        };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let tr_dims = [total_rows as u32, cols as u32, k_pad as u32];
+        enc.set_compute_pipeline_state(p_tr);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: cols.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+            MTLSize { width: 32, height: 8, depth: 1 },
+        );
+        self.encode_expert_grouped_gemm_ht(enc, &kp, w, groups_off, y, rows, ngroups, max_cnt, total_rows, k_pad)
+    }
+
+    /// PHASE37: the grouped DIRECT_B dispatch alone, against an
+    /// x_ht transpose already encoded by
+    /// encode_expert_grouped_gemm (same encoder, earlier). Lets the
+    /// gate and up projections share ONE transpose of the gathered
+    /// activations instead of paying it per projection.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_expert_grouped_gemm_ht(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        kp: &ComputePipelineState,
+        w: TensorRef,
+        groups_off: Act,
+        y: Act,
+        rows: usize,
+        ngroups: usize,
+        max_cnt: usize,
+        total_rows: usize,
+        k_pad: usize,
+    ) -> bool {
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let Some(x_ht) = self.x_ht_buf.as_ref() else {
+            return false;
+        };
+        enc.set_compute_pipeline_state(kp);
+        enc.set_buffer(0, Some(arena), w.off);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_buffer(2, Some(act), y);
+        let kp_2d = [total_rows as u32, k_pad as u32];
+        enc.set_bytes(3, 8, kp_2d.as_ptr() as *const _);
+        enc.set_buffer(4, Some(act), groups_off);
+        let (gx, gy, th) = crate::keel::mma_f16_grid_2d(rows, max_cnt);
+        enc.dispatch_thread_groups(
+            MTLSize { width: gx as u64, height: gy as u64, depth: ngroups as u64 },
+            MTLSize { width: th as u64, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    /// PHASE37: gate+up pair sharing one activation transpose:
+    /// transpose x once, then two grouped DIRECT_B dispatches
+    /// (gate -> y1, up -> y2) against the same x_ht.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_expert_grouped_gemm_pair(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w1: TensorRef,
+        w2: TensorRef,
+        groups_off: Act,
+        x: Act,
+        y1: Act,
+        y2: Act,
+        rows: usize,
+        cols: usize,
+        ngroups: usize,
+        total_rows: usize,
+        max_cnt: usize,
+    ) -> bool {
+        if total_rows < 9 || ngroups == 0 || max_cnt == 0 || !self.prefill_fp16_mma {
+            return false;
+        }
+        let Some(p_tr) = self.pipes.f32_to_f16_t.as_ref() else {
+            return false;
+        };
+        let Some(x_ht) = self.x_ht_buf.as_ref() else {
+            return false;
+        };
+        let k_pad = (total_rows + 63) & !63;
+        if (cols * k_pad * 2) as u64 > x_ht.length() {
+            return false;
+        }
+        let Some(kp1) = self.keel_grouped_b_pipe(w1.fmt, rows, cols, 0.0) else {
+            return false;
+        };
+        let Some(kp2) = self.keel_grouped_b_pipe(w2.fmt, rows, cols, 0.0) else {
+            return false;
+        };
+        let act = self.act.as_ref().expect("act arena");
+        let tr_dims = [total_rows as u32, cols as u32, k_pad as u32];
+        enc.set_compute_pipeline_state(p_tr);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: cols.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+            MTLSize { width: 32, height: 8, depth: 1 },
+        );
+        self.encode_expert_grouped_gemm_ht(enc, &kp1, w1, groups_off, y1, rows, ngroups, max_cnt, total_rows, k_pad)
+            && self.encode_expert_grouped_gemm_ht(enc, &kp2, w2, groups_off, y2, rows, ngroups, max_cnt, total_rows, k_pad)
     }
 
     pub(crate) fn encode_moe_fma(

@@ -46,6 +46,19 @@ pub fn prefill_gemm_override() -> i32 {
     PREFILL_GEMM_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// PHASE37: in-process override for the grouped expert GEMM gate
+/// harness (-1 = env decides, 0 = forced off, 1 = forced on).
+static EXPERT_GEMM_OVERRIDE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_expert_gemm_override(v: i32) {
+    EXPERT_GEMM_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn expert_gemm_override() -> i32 {
+    EXPERT_GEMM_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Read-only mmap wrapper (zero extra dependencies; Unix mmap + Windows MapViewOfFile).
 struct MmapFile {
     ptr: *const u8,
@@ -2745,7 +2758,22 @@ impl GgufLlm {
             1 => true,
             _ => std::env::var("UNDERKEEL_PREFILL_GEMM").map(|v| v != "0").unwrap_or(true),
         };
+        // PHASE37: grouped expert GEMM (DIRECT_B MMA over expert
+        // buckets) in place of the indexed expert stage; opt-in
+        // until gated + formal-proven. KL-class by construction
+        // (same f16-transpose + tiled-MMA reduction class as
+        // Phase 36). UNDERKEEL_EXPERT_GEMM=1 enables; the fagate
+        // override wins over the env.
+        let p37_expert_gemm = match expert_gemm_override() {
+            0 => false,
+            1 => true,
+            _ => std::env::var("UNDERKEEL_EXPERT_GEMM").map(|v| v == "1").unwrap_or(false),
+        };
         let (mut t_a, mut t_g, mut t_b) = (0.0f64, 0.0f64, 0.0f64);
+        // PHASE37 pricing harness (env-gated, read-only): per-layer
+        // expert bucket counts for this chunk, printed once below.
+        let p37_stats = std::env::var("UNDERKEEL_P37_ROUTE_STATS").is_ok();
+        let mut p37_counts: Vec<usize> = Vec::new();
         let mut pred: Option<u32> = None;
         let mut lm_logits: Vec<f32> = Vec::new();
         {
@@ -2775,6 +2803,12 @@ impl GgufLlm {
                 // (O's q_dim) at this chunk's padded batch.
                 let k_pad = (t_n + 63) & !63;
                 rt.ensure_x_ht((q_dim * k_pad * 2) as u64);
+            }
+            if p37_expert_gemm {
+                // x_ht scratch for the widest expert input (gate/up
+                // read `hidden` columns) at the grouped-row padded
+                // batch (arena capacity bound).
+                rt.ensure_x_ht((hidden * MOE_PREFILL_ROWS * 2) as u64);
             }
             // (graph base, graph row, batch base, batch row), in elems.
             let table: [(Act, usize, Act, usize); 7] = [
@@ -2971,8 +3005,12 @@ impl GgufLlm {
                 rt.read_act(plan.pbids, &mut ids_f);
                 groups.clear();
                 let rows_used = moe_group_rows(&ids_f, t_n, k, n_expert, plan.pidx, plan.pslotrow, plan.peid, rt, &mut groups);
-                if r10_grouped {
+                if p37_stats {
+                    p37_counts.extend(groups.iter().map(|&(_, _, c)| c));
+                }
+                if r10_grouped || p37_expert_gemm {
                     // ROUND10: (eid, r0, cnt) descriptors for the grouped-tile kernel.
+                    // PHASE37: the same descriptors drive the grouped MMA dispatch.
                     let mut gf: Vec<f32> = Vec::with_capacity(groups.len() * 3);
                     for &(e, r0, c) in &groups {
                         gf.push(f32::from_bits(e as u32));
@@ -2983,6 +3021,7 @@ impl GgufLlm {
                 }
                 if dbg_t { t_g += t0.elapsed().as_secs_f64(); }
                 let t0 = std::time::Instant::now();
+                let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
                 let skip_exp = std::env::var("UNDERKEEL_R9_SKIP_EXPERTS").is_ok();
                 rt.submit_encoder(|runtime, enc| {
                     runtime.encode_gather_rows(enc, plan.bh, plan.pidx, plan.pgx, rows_used, hidden);
@@ -3016,12 +3055,18 @@ impl GgufLlm {
                             }
                         }
                     } else {
-                        // ROUND9b: gate/up/silu/down as FOUR indexed-kernel
-                        // dispatches for the whole grouped row set (slot =
-                        // grouped row, eid = per-row expert via PEID, x =
-                        // the row's own gathered activation). Same kernels
-                        // the per-token fused decode path uses.
-                        if r10_grouped && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K {
+                        // PHASE37: grouped expert GEMM — gate and up as
+                        // grouped DIRECT_B MMA dispatches over the
+                        // expert buckets, stock silu, then the down
+                        // projection in the same grouped form. Any
+                        // stage that declines (format/shape/scratch)
+                        // falls back to the indexed stage below for
+                        // the whole projection set.
+                        let p37_gu = p37_expert_gemm
+                            && runtime.encode_expert_grouped_gemm_pair(enc, layer.gate, layer.up, plan.pgroups, plan.pgx, plan.pgg, plan.pgu, ff, hidden, groups.len(), rows_used, max_cnt);
+                        if p37_gu {
+                            runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
+                        } else if r10_grouped && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K {
                             // ROUND10: grouped-tile gate and up (weight
                             // blocks dequantized once per 4 same-expert
                             // rows), then the stock silu combine.
@@ -3037,10 +3082,14 @@ impl GgufLlm {
                             // dispatch (dual kernel, strided x).
                             runtime.encode_q4k_dual_b(enc, layer.gate.off, layer.up.off, plan.peid, plan.pgx, plan.pgm, ff, hidden, rows_used, hidden as u64);
                         }
-                        match layer.down.fmt {
-                            Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64),
-                            Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64, crate::keel::q6k_repack_enabled()),
-                            _ => unreachable!("down fmt escaped moe_fused_ok"),
+                        let p37_down = p37_gu
+                            && runtime.encode_expert_grouped_gemm(enc, layer.down, plan.pgroups, plan.pgm, plan.pgo, hidden, ff, 0.0, groups.len(), rows_used, max_cnt);
+                        if !p37_down {
+                            match layer.down.fmt {
+                                Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64),
+                                Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64, crate::keel::q6k_repack_enabled()),
+                                _ => unreachable!("down fmt escaped moe_fused_ok"),
+                            }
                         }
                     }
                     runtime.encode_bcombine(enc, plan.pgo, plan.pslotrow, plan.pbscales, plan.bo, hidden, k, t_n);
@@ -3053,6 +3102,29 @@ impl GgufLlm {
             }
             if dbg_t {
                 eprintln!("[r9] chunk t={t_n} submitA={:.1}ms group={:.1}ms submitB={:.1}ms", t_a * 1e3, t_g * 1e3, t_b * 1e3);
+            }
+            if p37_stats && !p37_counts.is_empty() {
+                let mut sorted = p37_counts.clone();
+                sorted.sort_unstable();
+                let assignments: usize = sorted.iter().sum();
+                let q = |p: usize| sorted[((sorted.len() - 1) * p) / 100];
+                let share = |lo: usize, hi: usize| {
+                    let a: usize = sorted.iter().filter(|&&c| c >= lo && c <= hi).sum();
+                    let n = sorted.iter().filter(|&&c| c >= lo && c <= hi).count();
+                    (n, a)
+                };
+                let b1 = share(1, 1);
+                let b2 = share(2, 3);
+                let b4 = share(4, 7);
+                let b8 = share(8, 15);
+                let b16 = share(16, 31);
+                let b32 = share(32, usize::MAX);
+                eprintln!(
+                    "[p37-route] chunk t={} groups={} assignments={} active_per_layer={:.1} mean={:.2} p50={} p90={} p99={} max={} buckets(groups/assign) 1:{}/{} 2-3:{}/{} 4-7:{}/{} 8-15:{}/{} 16-31:{}/{} 32+:{}/{}",
+                    t_n, sorted.len(), assignments, sorted.len() as f64 / plan.layers.len() as f64,
+                    assignments as f64 / sorted.len() as f64, q(50), q(90), q(99), sorted[sorted.len() - 1],
+                    b1.0, b1.1, b2.0, b2.1, b4.0, b4.1, b8.0, b8.1, b16.0, b16.1, b32.0, b32.1,
+                );
             }
             if want_pred {
                 rt.submit_encoder(|runtime, enc| {
