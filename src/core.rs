@@ -6006,12 +6006,26 @@ fn mxfp4_grp_src(rows: usize, cols: usize, nsg: usize, nr: usize, kind: u8) -> S
     // 61.7-63.6 paired) — the uint->float conversions cost more
     // than the selects they replaced. Do not re-attempt without a
     // conversion-free form.
-    let tab = r#"inline float keel_mxfp4_tab(uint nib) {
+    // PHASE28 (timing-only ablation arms, output garbage by design):
+    // UNDERKEEL_MXFP4_ABLATE=decode swaps the select-chain tab for a
+    // bare conversion (prices the decode ALU share); =loads pins
+    // every block load to block 0 (prices the DRAM weight-traffic
+    // share). Never set outside a pricing run.
+    let ablate = std::env::var("UNDERKEEL_MXFP4_ABLATE").unwrap_or_default();
+    let tab = if ablate == "decode" {
+        r#"inline float keel_mxfp4_tab(uint nib) {
+    return float(nib);
+}
+"#
+    } else {
+        r#"inline float keel_mxfp4_tab(uint nib) {
     uint m = nib & 7u;
     float v = m <= 4u ? float(m) : (m == 5u ? 6.0f : (m == 6u ? 8.0f : 12.0f));
     return (nib & 8u) != 0u ? -v : v;
 }
-"#;
+"#
+    };
+    let blkoff = if ablate == "loads" { "0ul" } else { "ulong(b) * 17ul" };
     // Per-row body for one matrix whose row-block base is `rows_v`
     // (a device uchar* at first_row), accumulating into sum{sfx}{r}.
     let row_body = |rows_v: &str, sfx: &str| -> String {
@@ -6019,7 +6033,7 @@ fn mxfp4_grp_src(rows: usize, cols: usize, nsg: usize, nr: usize, kind: u8) -> S
         for r in 0..nr {
             s.push_str(&format!(
                 r#"        {{
-            device const uchar* rb = {rows_v} + {r}ul * {row_bytes}ul + ulong(b) * 17ul;
+            device const uchar* rb = {rows_v} + {r}ul * {row_bytes}ul + {blkoff};
             uint e = rb[0];
             float d = e < 2u ? as_type<float>(0x00200000u << e) : as_type<float>((e - 1u) << 23u);
             packed_uchar4 q0 = *(device const packed_uchar4*)(rb + 1u + qoff);
@@ -10802,6 +10816,58 @@ impl Runtime {
         true
     }
 
+    /// PHASE28: ONLY the topk3 half of encode_moe_route (selection
+    /// from precomputed logits). Pairs with encode_moe_route_dot2
+    /// so a caller can interpose work (the gpt-oss router-bias add)
+    /// between the dot and the selection. Returns false when the
+    /// route2 path is not active or the shape escapes topk3's
+    /// envelope, so the caller falls back to the stock route.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_moe_route_topk3_only(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        logits_off: Act,
+        ids_off: Act,
+        scales_off: Act,
+        n_expert: usize,
+        hidden: usize,
+        k: usize,
+        norm: bool,
+        scale: f32,
+    ) -> bool {
+        #[repr(C)]
+        struct RouteP {
+            n_expert: u32,
+            hidden: u32,
+            k: u32,
+            norm: u32,
+            scale: f32,
+        }
+        static ROUTE2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let route2 = *ROUTE2.get_or_init(|| std::env::var("UNDERKEEL_ROUTE2").map(|v| v != "0").unwrap_or(true));
+        if !route2 || k == 0 || k > 8 || n_expert == 0 || n_expert > 128 {
+            return false;
+        }
+        let p = RouteP {
+            n_expert: n_expert as u32,
+            hidden: hidden as u32,
+            k: k as u32,
+            norm: u32::from(norm),
+            scale,
+        };
+        let act = self.act.as_ref().expect("act arena");
+        let topk3 = self.moe_topk3_pipeline();
+        enc.set_compute_pipeline_state(&topk3);
+        enc.set_buffer(0, Some(act), logits_off);
+        enc.set_buffer(1, Some(act), ids_off);
+        enc.set_buffer(2, Some(act), scales_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 32, height: 1, depth: 1 },
+        );
+        true
+    }
 
     // ROUND9c (copy-only): strided-x variant of the fused dual
     // gate+up+SiLU indexed kernel for grouped prefill rows: slot =
