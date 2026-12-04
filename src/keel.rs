@@ -6389,7 +6389,25 @@ pub fn dual_wide() -> usize {
 /// PHASE33: env gate for the repartitioned indexed Q4_K body
 /// (UNDERKEEL_Q4K_IDX3=1), live only at nb==3 (cols==768).
 /// Default off.
+///
+/// PHASE34: in-process override for the fagate harness, which
+/// must record under the true stock config and replay under
+/// the candidate inside one process (the env read is
+/// process-global). -1 = unset (env decides), 0 = forced off,
+/// 1 = forced on. Only the gate harness sets it.
+static Q4K_IDX3_OVERRIDE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_q4k_idx3_override(v: i32) {
+    Q4K_IDX3_OVERRIDE.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn q4k_idx3_enabled() -> bool {
+    match Q4K_IDX3_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("UNDERKEEL_Q4K_IDX3").is_ok_and(|v| v != "0"))
 }
