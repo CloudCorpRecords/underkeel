@@ -10217,6 +10217,70 @@ impl Runtime {
         Some(self.chain_cmd_commit(cmd))
     }
 
+    /// PHASE29: encode a segment's ops into a CALLER-PROVIDED
+    /// command buffer (one serial encoder), for merged submits.
+    /// Returns false — encoding nothing — when the segment is
+    /// unsupported, so callers pre-check every segment before
+    /// opening a merged buffer. Does not touch the chain.
+    pub fn encode_segment_into(&mut self, cmd: &CommandBufferRef, ops: &[Op], kv: &KvState, pos: usize) -> bool {
+        if kv.buf.is_none() || !self.ops_supported(ops) {
+            return false;
+        }
+        self.encode_ops_into(cmd, ops, kv, pos);
+        true
+    }
+
+    /// PHASE29 (v2): encode a segment's ops onto a CALLER-OWNED
+    /// serial encoder (shared with whatever the caller encodes
+    /// next on the same encoder). The merged submit shapes put
+    /// the attention segment and the experts body on ONE encoder
+    /// because cross-encoder order inside a buffer is NOT a
+    /// serialization mechanism for hazard-untracked resources
+    /// (measured: two-encoder merge corrupts output while
+    /// running faster — the encoders overlapped). Returns false
+    /// — encoding nothing — when the segment is unsupported or
+    /// the concurrent-encoder diagnostic is active (whose
+    /// level/barrier structure this flat loop does not
+    /// reproduce); callers pre-check with merged_segment_ok.
+    pub fn encode_segment_on(&self, enc: &ComputeCommandEncoderRef, ops: &[Op], kv: &KvState, pos: usize) -> bool {
+        if self.concurrent_on || kv.buf.is_none() || !self.ops_supported(ops) {
+            return false;
+        }
+        for op in ops {
+            self.encode_op(enc, op, kv, pos);
+        }
+        true
+    }
+
+    /// PHASE29: admission predicate for the merged submit
+    /// shapes — every segment must be flat-encodable on a shared
+    /// serial encoder (see encode_segment_on).
+    pub fn merged_segment_ok(&self, ops: &[Op], kv: &KvState) -> bool {
+        !self.concurrent_on && kv.buf.is_some() && self.ops_supported(ops)
+    }
+
+    /// PHASE29: ONE chained command buffer whose contents the
+    /// closure builds — any mix of encode_segment_into calls and
+    /// caller-created encoders, in order. Ordering against the
+    /// previous chained buffer is the shared-event chain, exactly
+    /// as submit_encoder_chained; ordering WITHIN the buffer is
+    /// the serial-encoder model every sync path relies on. The
+    /// caller must only encode pre-checked segments
+    /// (encode_segment_into reports false for unsupported ones):
+    /// a partial encode followed by a fallback would execute the
+    /// encoded prefix twice.
+    pub fn submit_chained_multi<F>(&mut self, f: F) -> Option<CommandBuffer>
+    where
+        F: FnOnce(&mut Runtime, &CommandBufferRef),
+    {
+        self.arena_stage = None;
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.chain_cmd_begin();
+        f(self, &cmd);
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        Some(self.chain_cmd_commit(cmd))
+    }
+
     /// PHASE27 (harness-only): absolute GPU (start, end) timestamps
     /// of a completed command buffer. (0, -1) when unavailable.
     pub fn cmd_gpu_times(cmd: &CommandBufferRef) -> (f64, f64) {
