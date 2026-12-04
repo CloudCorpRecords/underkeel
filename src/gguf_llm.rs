@@ -800,6 +800,10 @@ pub struct GgufLlm {
     /// forward skips the lm_head + argmax for this token (its
     /// prediction is discarded by the caller anyway).
     pub moe_skip_lm: bool,
+    /// Non-macOS MoE logits readback buffer for `forward_logits`
+    /// (macOS returns a zero-copy slice of the unified-memory arena
+    /// instead). Owned so the &[f32] return type holds on CUDA too.
+    logits_buf: Vec<f32>,
 }
 
 impl GgufLlm {
@@ -1576,6 +1580,7 @@ impl GgufLlm {
             n_keep: 4,
             kv_shifts: 0,
             moe_skip_lm: false,
+            logits_buf: Vec::new(),
         }
     }
 
@@ -1698,7 +1703,10 @@ impl GgufLlm {
             #[cfg(target_os = "macos")]
             return self.rt.act_slice(off, n);
             #[cfg(not(target_os = "macos"))]
-            unreachable!("MoE forward is Metal-only in this build (forward_logits off={off}, n={n})");
+            {
+                self.logits_buf = self.act_vec(off, n);
+                return &self.logits_buf;
+            }
         }
         self.pos += 1;
         self.cached_tokens.push(tok);
@@ -1973,12 +1981,8 @@ impl GgufLlm {
     }
 
     /// Attention, then only the router's top-k experts. Leaves logits in `graph.logits`.
-    #[cfg(not(target_os = "macos"))]
-    fn forward_moe(&mut self, _tok: u32) {
-        panic!("MoE forward is Metal-only in this build (forward_moe)");
-    }
-
-    #[cfg(target_os = "macos")]
+    /// Platform-neutral: it drives the runtime through encode_embed_ops /
+    /// encode_segment / read_act only, which both backends implement.
     fn forward_moe(&mut self, tok: u32) {
         if self.moe_fused_ok() {
             self.forward_moe_fused(tok);
@@ -2173,7 +2177,18 @@ impl GgufLlm {
 
     #[cfg(not(target_os = "macos"))]
     fn moe_token(&self) -> u32 {
-        panic!("MoE forward is Metal-only in this build (moe_token)");
+        // No GPU-argmax fast path off macOS: copy the logits out and
+        // scan on CPU - the Metal body's own fallback math.
+        let logits = self.act_vec(self.graph.logits, self.graph.vocab);
+        let mut best_i = 0u32;
+        let mut best = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best {
+                best = v;
+                best_i = i as u32;
+            }
+        }
+        best_i
     }
 
     #[cfg(target_os = "macos")]
