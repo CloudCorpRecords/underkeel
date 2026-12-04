@@ -59,6 +59,32 @@ pub fn expert_gemm_override() -> i32 {
     EXPERT_GEMM_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// PHASE39: in-process override for the hybrid expert split gate
+/// (-1 = unset, 0 = forced off, 1 = forced on).
+static P39_HYBRID_OVERRIDE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_p39_hybrid_override(v: i32) {
+    P39_HYBRID_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn p39_hybrid_override() -> i32 {
+    P39_HYBRID_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// PHASE38: in-process override for the FA2-MMA prefill attention
+/// gate harness (-1 = env decides, 0 = forced off, 1 = forced on).
+static ATTN_FA2_OVERRIDE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_attn_fa2_override(v: i32) {
+    ATTN_FA2_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn attn_fa2_override() -> i32 {
+    ATTN_FA2_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Read-only mmap wrapper (zero extra dependencies; Unix mmap + Windows MapViewOfFile).
 struct MmapFile {
     ptr: *const u8,
@@ -386,6 +412,7 @@ fn moe_group_rows(
     peid: Act,
     rt: &Runtime,
     groups: &mut Vec<(usize, usize, usize)>,
+    split_t: usize,
 ) -> usize {
     let mut counts = vec![0usize; n_expert];
     for t in 0..t_n {
@@ -398,16 +425,29 @@ fn moe_group_rows(
     }
     let mut starts = vec![0usize; n_expert];
     let mut r = 0usize;
-    for e in 0..n_expert {
-        starts[e] = r;
-        let mut rem = counts[e];
-        while rem > 0 {
-            let (consume, rows) = moe_batch_chunk(rem);
-            r += rows;
-            rem -= consume;
-        }
-        if counts[e] > 0 {
-            groups.push((e, starts[e], counts[e]));
+    // PHASE39: with split_t > 0 the experts whose bucket count is
+    // below split_t are packed FIRST (pass 0), the rest in pass 1;
+    // the hybrid stage split keys off that order. split_t == 0
+    // makes every expert "big", so pass 0 is empty and the layout
+    // is the stock expert order, byte for byte.
+    for pass in 0..2usize {
+        for e in 0..n_expert {
+            let c = counts[e];
+            if c == 0 {
+                continue;
+            }
+            let small = c < split_t;
+            if (pass == 0) != small {
+                continue;
+            }
+            starts[e] = r;
+            let mut rem = c;
+            while rem > 0 {
+                let (consume, rows) = moe_batch_chunk(rem);
+                r += rows;
+                rem -= consume;
+            }
+            groups.push((e, starts[e], c));
         }
     }
     let rows_used = r;
@@ -680,7 +720,6 @@ fn parse_config(hdr: &TypedHeader) -> LlmConfig {
     }
 }
 
-#[cfg(target_os = "macos")]
 struct MoeLayer {
     ops_lo: usize,
     ops_hi: usize,
@@ -701,7 +740,6 @@ struct MoeLayer {
     next_norm: TensorRef,
 }
 
-#[cfg(target_os = "macos")]
 struct MoePlan {
     layers: Vec<MoeLayer>,
     n_expert: usize,
@@ -746,7 +784,6 @@ struct MoePlan {
     score_buf: Vec<f32>,
 }
 
-#[cfg(target_os = "macos")]
 /// ROUND16 (harness-only): BARE-probe sample store, filled by
 /// Runtime::submit_encoder under UNDERKEEL_BARE_PROBE.
 pub static PROBE_SAMPLES: std::sync::Mutex<Vec<(f64, f64, f64)>> =
@@ -1673,6 +1710,21 @@ impl GgufLlm {
         n_discard
     }
 
+    /// Owned copy of an activation slot's first `n` f32s. macOS views the
+    /// unified-memory arena in place (Runtime::act_slice); other platforms
+    /// copy out through Runtime::read_act, which carries the same contract.
+    #[cfg(target_os = "macos")]
+    fn act_vec(&self, off: Act, n: usize) -> Vec<f32> {
+        self.rt.act_slice(off, n).to_vec()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn act_vec(&self, off: Act, n: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; n];
+        self.rt.read_act(off, &mut v);
+        v
+    }
+
     /// Forward one token at `self.pos`, advancing KV and returning a zero-copy logits slice.
     pub fn forward_logits(&mut self, tok: u32) -> &[f32] {
         self.ensure_capacity(1);
@@ -1683,7 +1735,10 @@ impl GgufLlm {
             self.cached_tokens.push(tok);
             let off = self.graph.logits;
             let n = self.graph.vocab;
+            #[cfg(target_os = "macos")]
             return self.rt.act_slice(off, n);
+            #[cfg(not(target_os = "macos"))]
+            unreachable!("MoE forward is Metal-only in this build (forward_logits off={off}, n={n})");
         }
         self.pos += 1;
         self.cached_tokens.push(tok);
@@ -1708,8 +1763,18 @@ impl GgufLlm {
         })
     }
 
+    /// Non-macOS stub: the MoE execution path drives the Metal encoder API
+    /// (submit_encoder / encode_segment / argmax_result) and has no CUDA
+    /// counterpart in this build. Fail loud at the boundary rather than
+    /// silently mis-forwarding; dense models never reach this path.
+    #[cfg(not(target_os = "macos"))]
+    fn forward_moe_fused(&mut self, _tok: u32) {
+        panic!("MoE forward is Metal-only in this build (forward_moe_fused)");
+    }
+
     /// One GPU submission per token: attention, router, and the selected
     /// experts. Expert ids never come back to the CPU.
+    #[cfg(target_os = "macos")]
     fn forward_moe_fused(&mut self, tok: u32) {
         // PHASE1 ABLATION (copy-only): UNDERKEEL_MOE_ABLATE=noexperts|noattn|nolmhead
         static ABL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1948,6 +2013,12 @@ impl GgufLlm {
     }
 
     /// Attention, then only the router's top-k experts. Leaves logits in `graph.logits`.
+    #[cfg(not(target_os = "macos"))]
+    fn forward_moe(&mut self, _tok: u32) {
+        panic!("MoE forward is Metal-only in this build (forward_moe)");
+    }
+
+    #[cfg(target_os = "macos")]
     fn forward_moe(&mut self, tok: u32) {
         if self.moe_fused_ok() {
             self.forward_moe_fused(tok);
@@ -2140,6 +2211,12 @@ impl GgufLlm {
         ops
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn moe_token(&self) -> u32 {
+        panic!("MoE forward is Metal-only in this build (moe_token)");
+    }
+
+    #[cfg(target_os = "macos")]
     fn moe_token(&self) -> u32 {
         // ROUND13 (copy-only): direct selection check. With
         // UNDERKEEL_ROUTE_SEL_CHECK=<path>, append the LAST layer's
@@ -2333,6 +2410,14 @@ impl GgufLlm {
     /// returns false with zero state change, and no stock path calls it.
     /// On success advances `self.pos` by toks.len() (KV appended per
     /// position by the StdPrep loop, exactly as sequential decode does).
+    #[cfg(not(target_os = "macos"))]
+    pub fn forward_moe_verify(&mut self, _toks: &[u32]) -> bool {
+        // The MoE spec-verify path is Metal-only in this build; false is
+        // this function's documented unavailable state (zero state change).
+        false
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn forward_moe_verify(&mut self, toks: &[u32]) -> bool {
         if std::env::var("UNDERKEEL_SPEC_VERIFY").map(|v| v != "1").unwrap_or(true) {
             return false;
@@ -2713,12 +2798,18 @@ impl GgufLlm {
         let base = self.graph.logits;
         let mut rows = Vec::with_capacity(toks.len());
         for t in 0..toks.len() {
-            rows.push(self.rt.act_slice(base + (t * vocab * 4) as u64, vocab).to_vec());
+            rows.push(self.act_vec(base + (t * vocab * 4) as u64, vocab));
         }
         Some(rows)
     }
 
 
+    #[cfg(not(target_os = "macos"))]
+    fn prefill_moe_chunk(&mut self, _tokens: &[u32], _want_pred: bool) -> Option<u32> {
+        panic!("MoE forward is Metal-only in this build (prefill_moe_chunk)");
+    }
+
+    #[cfg(target_os = "macos")]
     fn prefill_moe_chunk(&mut self, tokens: &[u32], want_pred: bool) -> Option<u32> {
         let t_n = tokens.len();
         let hidden = self.cfg.hidden;
@@ -2770,6 +2861,49 @@ impl GgufLlm {
             0 => false,
             1 => true,
             _ => std::env::var("UNDERKEEL_EXPERT_GEMM").map(|v| v != "0").unwrap_or(true),
+        };
+        // PHASE39: hybrid expert split is the scoped MoE prefill
+        // default — buckets below the threshold run the indexed
+        // stage instead of the grouped GEMM (their 64-wide token
+        // tiles are mostly pad: measured fill 0.52-0.57 steady,
+        // 0.29 on the cold chunk; the indexed stage's per-row cost
+        // crosses the grouped padded-row cost at bucket ~18).
+        // Gate: fagate P39 PASS (argmax 2688/2688, mean KL
+        // 1.868e-6, fresh chains identical incl. the 1024/2048
+        // arms); formals n=5 702.0/710.2/692.6 vs Phase 38's
+        // 601.4/649.5/659.2. KL-class (small buckets take the
+        // indexed reduction order); UNDERKEEL_P39_HYBRID=0
+        // restores the Phase 38 config exactly; the fagate
+        // override wins over the env. Threshold:
+        // UNDERKEEL_P39_HYBRID_T (default 24).
+        let p39_hybrid = match p39_hybrid_override() {
+            0 => false,
+            1 => true,
+            _ => std::env::var("UNDERKEEL_P39_HYBRID").map(|v| v != "0").unwrap_or(true),
+        };
+        let p39_t: usize = std::env::var("UNDERKEEL_P39_HYBRID_T")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(24);
+        let split_t = if p39_hybrid { p39_t } else { 0 };
+        // PHASE38 pricing arms (TIMING ONLY - outputs are garbage;
+        // for submitA stage bounds in a pricing run, never a config):
+        // skip the Attn dispatch / the StdPrep dispatch in submitA.
+        let p38_skip_attn = std::env::var("UNDERKEEL_P38_SKIP_ATTN").is_ok();
+        let p38_skip_prep = std::env::var("UNDERKEEL_P38_SKIP_PREP").is_ok();
+        // PHASE38: batched flash attention (FA2 MMA pipes) for the
+        // prefill attention core in place of scalar attn_flash_b is
+        // the scoped default for MoE prefill attention. Gate: fagate
+        // ATTN mode PASS (argmax 2688/2688, mean KL 9.43e-7, fresh
+        // chains identical incl. the 1024/2048 arms); formals n=5
+        // 601.4/649.5/659.2 vs Phase 37 539.0/507.7/429.7. KL-class
+        // by construction (half-fragment staging), NOT bit-exact;
+        // UNDERKEEL_P38_ATTN=0 restores attn_flash_b exactly; the
+        // fagate override wins over the env.
+        let p38_attn = match attn_fa2_override() {
+            0 => false,
+            1 => true,
+            _ => std::env::var("UNDERKEEL_P38_ATTN").map(|v| v != "0").unwrap_or(true),
         };
         let (mut t_a, mut t_g, mut t_b) = (0.0f64, 0.0f64, 0.0f64);
         // PHASE37 pricing harness (env-gated, read-only): per-layer
@@ -2912,7 +3046,7 @@ impl GgufLlm {
                                 // ROUND10: one batched std_prep_g_b dispatch
                                 // for all T rows (strides derived from the
                                 // offset map); fallback = per-token loop.
-                                let batched = r10_prep_b && runtime.encode_std_prep_b(
+                                let batched = !p38_skip_prep && r10_prep_b && runtime.encode_std_prep_b(
                                     enc, kv,
                                     map_off(*q, 0), map_off(*kk, 0), map_off(*v, 0),
                                     *layer, *nq, *nk, *fr, *heads, *kvh, *hd,
@@ -2921,7 +3055,9 @@ impl GgufLlm {
                                     ((map_off(*kk, 1) - map_off(*kk, 0)) / 4) as usize,
                                     ((map_off(*v, 1) - map_off(*v, 0)) / 4) as usize,
                                 );
-                                if !batched {
+                                if p38_skip_prep {
+                                    // PHASE38 pricing skip (timing bound only).
+                                } else if !batched {
                                     for t in 0..t_n {
                                         let mut o2 = op.clone();
                                         if let Op::StdPrep { q, k: kk, v, .. } = &mut o2 {
@@ -2938,13 +3074,22 @@ impl GgufLlm {
                                 // for all T rows (only when the op carries
                                 // no fused prep of its own); fallback =
                                 // per-token loop.
-                                let batched = r10_attn_b && prep.is_none() && runtime.encode_attn_flash_b(
+                                let fa2 = !p38_skip_attn && p38_attn && prep.is_none() && t_n >= 32
+                                    && (*hd == 64 || *hd == 128) && runtime.encode_attn_fa2_mma(
                                     enc, map_off(*q, 0), kv, *layer, map_off(*out, 0),
                                     *heads, *hd, *kvh, *win, *scale, start_pos, t_n,
                                     ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
                                     ((map_off(*out, 1) - map_off(*out, 0)) / 4) as usize,
                                 );
-                                if !batched {
+                                let batched = fa2 || (!p38_skip_attn && r10_attn_b && prep.is_none() && runtime.encode_attn_flash_b(
+                                    enc, map_off(*q, 0), kv, *layer, map_off(*out, 0),
+                                    *heads, *hd, *kvh, *win, *scale, start_pos, t_n,
+                                    ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
+                                    ((map_off(*out, 1) - map_off(*out, 0)) / 4) as usize,
+                                ));
+                                if p38_skip_attn {
+                                    // PHASE38 pricing skip (timing bound only).
+                                } else if !batched {
                                     for t in 0..t_n {
                                         let mut o2 = op.clone();
                                         if let Op::Attn { q, k: kk, v, out, .. } = &mut o2 {
@@ -3006,7 +3151,7 @@ impl GgufLlm {
                 // CPU grouping (submit_encoder has waited, ids are final).
                 rt.read_act(plan.pbids, &mut ids_f);
                 groups.clear();
-                let rows_used = moe_group_rows(&ids_f, t_n, k, n_expert, plan.pidx, plan.pslotrow, plan.peid, rt, &mut groups);
+                let rows_used = moe_group_rows(&ids_f, t_n, k, n_expert, plan.pidx, plan.pslotrow, plan.peid, rt, &mut groups, split_t);
                 if p37_stats {
                     p37_counts.extend(groups.iter().map(|&(_, _, c)| c));
                 }
@@ -3024,6 +3169,27 @@ impl GgufLlm {
                 if dbg_t { t_g += t0.elapsed().as_secs_f64(); }
                 let t0 = std::time::Instant::now();
                 let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
+                // PHASE39: the small groups are the prefix of the
+                // (possibly reordered) groups vec; small_rows is
+                // the first big group's start (rows are packed
+                // small-first when split_t > 0).
+                let n_small = if split_t > 0 {
+                    groups.iter().take_while(|&&(_, _, c)| c < split_t).count()
+                } else {
+                    0
+                };
+                let small_rows = if n_small == 0 {
+                    0
+                } else if n_small < groups.len() {
+                    groups[n_small].1
+                } else {
+                    rows_used
+                };
+                let max_cnt_big = groups[n_small..]
+                    .iter()
+                    .map(|&(_, _, c)| c)
+                    .max()
+                    .unwrap_or(0);
                 let skip_exp = std::env::var("UNDERKEEL_R9_SKIP_EXPERTS").is_ok();
                 rt.submit_encoder(|runtime, enc| {
                     runtime.encode_gather_rows(enc, plan.bh, plan.pidx, plan.pgx, rows_used, hidden);
@@ -3064,10 +3230,30 @@ impl GgufLlm {
                         // stage that declines (format/shape/scratch)
                         // falls back to the indexed stage below for
                         // the whole projection set.
-                        let p37_gu = p37_expert_gemm
-                            && runtime.encode_expert_grouped_gemm_pair(enc, layer.gate, layer.up, plan.pgroups, plan.pgx, plan.pgg, plan.pgu, ff, hidden, groups.len(), rows_used, max_cnt);
+                        // PHASE39: hybrid split — the grouped GEMM
+                        // covers the big buckets only (descriptors
+                        // offset by n_small); small buckets take
+                        // the indexed stage below.
+                        let hyb = p39_hybrid && p37_expert_gemm && n_small > 0
+                            && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K;
+                        let p37_gu = if hyb {
+                            runtime.encode_expert_grouped_gemm_pair(enc, layer.gate, layer.up, plan.pgroups + (n_small * 12) as u64, plan.pgx, plan.pgg, plan.pgu, ff, hidden, groups.len() - n_small, rows_used, max_cnt_big)
+                        } else {
+                            p37_expert_gemm
+                                && runtime.encode_expert_grouped_gemm_pair(enc, layer.gate, layer.up, plan.pgroups, plan.pgx, plan.pgg, plan.pgu, ff, hidden, groups.len(), rows_used, max_cnt)
+                        };
                         if p37_gu {
-                            runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
+                            if hyb {
+                                // Big rows [small_rows, rows_used):
+                                // stock silu over that range only.
+                                runtime.encode_moe_silu(enc, plan.pgg + (small_rows * ff * 4) as u64, plan.pgu + (small_rows * ff * 4) as u64, plan.pgm + (small_rows * ff * 4) as u64, ff, rows_used - small_rows);
+                                // Small rows [0, small_rows): fused
+                                // indexed gate+up+SiLU (ROUND9c dual
+                                // kernel, the pre-Phase-37 stage).
+                                runtime.encode_q4k_dual_b(enc, layer.gate.off, layer.up.off, plan.peid, plan.pgx, plan.pgm, ff, hidden, small_rows, hidden as u64);
+                            } else {
+                                runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
+                            }
                         } else if r10_grouped && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K {
                             // ROUND10: grouped-tile gate and up (weight
                             // blocks dequantized once per 4 same-expert
@@ -3084,9 +3270,29 @@ impl GgufLlm {
                             // dispatch (dual kernel, strided x).
                             runtime.encode_q4k_dual_b(enc, layer.gate.off, layer.up.off, plan.peid, plan.pgx, plan.pgm, ff, hidden, rows_used, hidden as u64);
                         }
-                        let p37_down = p37_gu
-                            && runtime.encode_expert_grouped_gemm(enc, layer.down, plan.pgroups, plan.pgm, plan.pgo, hidden, ff, 0.0, groups.len(), rows_used, max_cnt);
-                        if !p37_down {
+                        let p37_down = if hyb {
+                            p37_gu && runtime.encode_expert_grouped_gemm(enc, layer.down, plan.pgroups + (n_small * 12) as u64, plan.pgm, plan.pgo, hidden, ff, 0.0, groups.len() - n_small, rows_used, max_cnt_big)
+                        } else {
+                            p37_gu && runtime.encode_expert_grouped_gemm(enc, layer.down, plan.pgroups, plan.pgm, plan.pgo, hidden, ff, 0.0, groups.len(), rows_used, max_cnt)
+                        };
+                        if p37_gu && hyb {
+                            // PHASE39: small rows always take the
+                            // indexed down in hybrid mode; if the
+                            // grouped down declined for the big
+                            // rows, they take it too (range-shifted).
+                            match layer.down.fmt {
+                                Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, small_rows, ff as u64),
+                                Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, small_rows, ff as u64, crate::keel::q6k_repack_enabled()),
+                                _ => unreachable!("down fmt escaped moe_fused_ok"),
+                            }
+                            if !p37_down {
+                                match layer.down.fmt {
+                                    Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid + (small_rows * 4) as u64, plan.pgm + (small_rows * ff * 4) as u64, plan.pgo + (small_rows * hidden * 4) as u64, hidden, ff, rows_used - small_rows, ff as u64),
+                                    Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid + (small_rows * 4) as u64, plan.pgm + (small_rows * ff * 4) as u64, plan.pgo + (small_rows * hidden * 4) as u64, hidden, ff, rows_used - small_rows, ff as u64, crate::keel::q6k_repack_enabled()),
+                                    _ => unreachable!("down fmt escaped moe_fused_ok"),
+                                }
+                            }
+                        } else if !p37_down {
                             match layer.down.fmt {
                                 Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64),
                                 Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64, crate::keel::q6k_repack_enabled()),
@@ -4039,7 +4245,7 @@ impl GgufLlm {
             let pred = if self.moe.is_some() {
                 self.forward_moe(cur);
                 if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
-                    let logits = self.rt.act_slice(self.graph.logits, self.graph.vocab).to_vec();
+                    let logits = self.act_vec(self.graph.logits, self.graph.vocab);
                     let id = sampler.sample_with_filter(&logits, &history, |cand| {
                         vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
                     });
@@ -4050,7 +4256,7 @@ impl GgufLlm {
                 } else if greedy {
                     self.moe_token()
                 } else {
-                    let logits = self.rt.act_slice(self.graph.logits, self.graph.vocab).to_vec();
+                    let logits = self.act_vec(self.graph.logits, self.graph.vocab);
                     sampler.sample(&logits, &history)
                 }
             } else if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
