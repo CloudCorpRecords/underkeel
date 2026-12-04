@@ -6413,7 +6413,8 @@ pub fn q5k_matvec_program() -> KernelProgram {
 ///
 /// - Explicit env value: that geometry, any row count.
 /// - `UNDERKEEL_Q5K_GEO=off` (or "0" / "stock"): stock 4x4.
-/// - Unset (the default): 4x2 for rows < 4096, stock above. The
+/// - Unset (the default): 1x2 at rows == 2048 (Phase 24, see
+///   q5k_geo_for), else 4x2 for rows < 4096, stock above. The
 ///   4x2 win is a TG-starvation fix (Phase 8: MoE O-proj at 2048
 ///   rows, stock 128 TGs -> +3.6% decode, all A/B pairs won); at
 ///   4096 rows stock already launches 256 TGs and the measured
@@ -6455,8 +6456,16 @@ pub fn q5k_geo_for(rows: usize) -> Option<(usize, usize)> {
     if q5k_geo_explicit() {
         return None; // explicitly off / stock / unparseable
     }
-    // Unset: the rows-scoped Phase 8 default (see q5k_geo docs).
-    if rows < 4096 && rows % 8 == 0 {
+    // Unset: the rows-scoped defaults (see q5k_geo docs).
+    if rows == 2048 {
+        // Phase 24: at the MoE O-projection point (2048 rows),
+        // 1x2 (2 rows/TG, 1024 TGs) beat the Phase 8 (4,2) by a
+        // paired +2.39% whole-token (5/5 pairs, verdict WIN),
+        // generation md5 / KL bit-exact. Scoped to exactly the
+        // measured shape; every other row count keeps its prior
+        // default until screened.
+        Some((1, 2))
+    } else if rows < 4096 && rows % 8 == 0 {
         Some((4, 2))
     } else {
         None
