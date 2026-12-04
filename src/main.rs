@@ -242,7 +242,7 @@ fn main() {
                 std::process::exit(1);
             }
             if args.len() < 3 {
-                eprintln!("Usage: underkeel specverify <model> [--k 2] [--mode check|bench] [--prompt-len 128] [--passes 2] [--gen 64]");
+                eprintln!("Usage: underkeel specverify <model> [--k 2] [--mode check|bench|checkbig] [--prompt-len 128] [--passes 2] [--gen 64]");
                 std::process::exit(1);
             }
             let model_spec = &args[2];
@@ -275,6 +275,9 @@ fn main() {
                 "The capital of France is",
                 "In a shocking turn of events, the committee announced",
                 "The history of the steam engine begins in the first century",
+                "The quick brown fox jumps over the lazy dog near the river bank",
+                "Scientists at the university published a study showing that",
+                "To make the sauce, first melt the butter in a large pan over medium heat",
             ];
             let mut prompts: Vec<Vec<u32>> = Vec::new();
             for s in seeds {

@@ -567,6 +567,69 @@ impl UnderkeelEngine {
                     );
                 }
             }
+        } else if mode == "checkbig" {
+            // SPEC-VERIFY M2 Step 2 gate harness: long-stream verify
+            // vs sequential comparison at EVERY position, aggregated.
+            // Positions per prompt = gen (the gate run uses --gen 448
+            // with the 6 standard seeds = 2,688 positions at any k).
+            // Phase A records the sequential greedy chain (inputs +
+            // logit rows); Phase B replays the same inputs through
+            // verify passes and compares row by row.
+            let mut tot_pos = 0usize;
+            let mut tot_agree = 0usize;
+            let mut sum_kl_sv = 0f64;
+            let mut sum_kl_vs = 0f64;
+            let mut max_dlogit = 0f32;
+            'prompts: for (pi, prompt) in prompts.iter().enumerate() {
+                let cur = *prompt.last().expect("prompt");
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                let mut inputs: Vec<u32> = Vec::with_capacity(gen + 1);
+                let mut seq_rows: Vec<Vec<f32>> = Vec::with_capacity(gen);
+                inputs.push(cur);
+                for i in 0..gen {
+                    let l = llm.forward_logits(inputs[i]).to_vec();
+                    inputs.push(argmax(&l));
+                    seq_rows.push(l);
+                }
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                for (ci, chunk) in inputs[..gen].chunks(k).enumerate() {
+                    let ver_rows = match llm.spec_verify_logits(chunk) {
+                        Some(r) => r,
+                        None => {
+                            println!("checkbig prompt[{pi}]: VERIFY DECLINED at chunk {ci}");
+                            break 'prompts;
+                        }
+                    };
+                    for (j, vr) in ver_rows.iter().enumerate() {
+                        let sr = &seq_rows[ci * k + j];
+                        if argmax(sr) == argmax(vr) {
+                            tot_agree += 1;
+                        }
+                        sum_kl_sv += kl_psq(sr, vr);
+                        sum_kl_vs += kl_psq(vr, sr);
+                        for t in 0..sr.len() {
+                            let d = (sr[t] - vr[t]).abs();
+                            if d > max_dlogit {
+                                max_dlogit = d;
+                            }
+                        }
+                        tot_pos += 1;
+                    }
+                }
+                println!(
+                    "checkbig prompt[{pi}]: cumulative positions={tot_pos} agree={tot_agree}"
+                );
+            }
+            let n = tot_pos.max(1) as f64;
+            println!(
+                "checkbig SUMMARY: positions={tot_pos} agree={tot_agree} ({:.4}%) meanKL(seq||ver)={:.3e} meanKL(ver||seq)={:.3e} max|dlogit|={:.6}",
+                100.0 * tot_agree as f64 / n,
+                sum_kl_sv / n,
+                sum_kl_vs / n,
+                max_dlogit
+            );
         } else if mode == "bench" {
             let prompt = &prompts[0];
             let cur = *prompt.last().expect("prompt");

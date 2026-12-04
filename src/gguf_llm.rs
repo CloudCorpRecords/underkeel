@@ -2204,14 +2204,30 @@ impl GgufLlm {
                             }
                             Op::Matvec { w, x, y, inn, out, cap, .. } => {
                                 let yb = if *y == plan.bqkv { plan.pq } else { *y };
-                                match w.fmt {
-                                    Fmt::Q4_K => runtime.encode_q4k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
-                                    Fmt::Q6_K => runtime.encode_q6k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64, false),
-                                    Fmt::Q5_K => runtime.encode_q5k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
-                                    Fmt::Q8_0 => runtime.encode_q8_0_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
-                                    _ => unreachable!("spec-verify segment matvec fmt escaped the batch classifier"),
+                                // SPEC-VERIFY M2 Step 2 (SV_BATCH): true
+                                // batch matvec for the shared matrices -
+                                // each weight tile is loaded once and
+                                // applied to all t_n rows (keel *_batch
+                                // kernels via encode_matvec_b). Layout
+                                // guard: the batch kernel writes y rows
+                                // at stride `out`, while the bqkv output
+                                // lands in PQ at row stride qk_row, so
+                                // the batch form is valid there only
+                                // when qk_row == out. Per-op fallback to
+                                // the M1 indexed form whenever the batch
+                                // encoder declines (rows < 2, fmt).
+                                let batched = sv_batch
+                                    && (*y != plan.bqkv || qk_row == *out)
+                                    && runtime.encode_matvec_b(enc, *w, *x, yb, *inn, *out, *cap, t_n);
+                                if !batched {
+                                    match w.fmt {
+                                        Fmt::Q4_K => runtime.encode_q4k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                        Fmt::Q6_K => runtime.encode_q6k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64, false),
+                                        Fmt::Q5_K => runtime.encode_q5k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                        Fmt::Q8_0 => runtime.encode_q8_0_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                        _ => unreachable!("spec-verify segment matvec fmt escaped the batch classifier"),
+                                    }
                                 }
-                                let _ = cap;
                             }
                             Op::AddBias { v, b, n } => {
                                 assert!(
@@ -2423,13 +2439,22 @@ impl GgufLlm {
                 }
                 // lm_head for every position (batched indexed matvec into
                 // graph.logits rows; pz = all-zero expert ids).
-                if let Op::Matvec { w, inn, out, .. } = &plan.lm {
+                if let Op::Matvec { w, inn, out, cap, .. } = &plan.lm {
+                    // SPEC-VERIFY M2 Step 2 (SV_BATCH): batch lm_head -
+                    // the head is the largest single shared matrix
+                    // (0.255 GB, streamed t_n times by the indexed
+                    // form). cap == 0.0 was asserted at fn entry.
+                    // Fallback to the indexed form on decline.
+                    let batched_lm = sv_batch
+                        && runtime.encode_matvec_b(enc, *w, plan.bh, graph.logits, *inn, *out, *cap, t_n);
+                    if !batched_lm {
                     match w.fmt {
                         Fmt::Q4_K => runtime.encode_q4k_indexed(enc, w.off, plan.pz, plan.bh, graph.logits, *out, *inn, t_n, *inn as u64),
                         Fmt::Q6_K => runtime.encode_q6k_indexed(enc, w.off, plan.pz, plan.bh, graph.logits, *out, *inn, t_n, *inn as u64, false),
                         Fmt::Q5_K => runtime.encode_q5k_indexed(enc, w.off, plan.pz, plan.bh, graph.logits, *out, *inn, t_n, *inn as u64),
                         Fmt::Q8_0 => runtime.encode_q8_0_indexed(enc, w.off, plan.pz, plan.bh, graph.logits, *out, *inn, t_n, *inn as u64),
                         _ => unreachable!("spec-verify lm_head fmt escaped the batch classifier"),
+                    }
                     }
                 }
             });
