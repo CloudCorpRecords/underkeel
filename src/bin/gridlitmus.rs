@@ -1,3 +1,10 @@
+// This harness drives the Metal framework directly and is macOS-only;
+// off macOS the bin builds as a stub so the workspace compiles.
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
+mod imp {
 // ROUND16 Task 3 (harness-only, standalone): Metal grid-sync litmus.
 // Question: can N threadgroups of ONE dispatch be simultaneously
 // resident and synchronize through device atomics (arrive-and-spin)?
@@ -46,7 +53,7 @@ kernel void grid_sync(
 }
 "#;
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     let ntg: u32 = args.get(1).map(|s| s.parse().unwrap()).unwrap_or(16);
     let threads: u64 = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(256);
@@ -126,4 +133,10 @@ fn main() {
         mn
     );
     std::process::exit(if clean { 0 } else { 2 });
+}
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    imp::main();
 }
