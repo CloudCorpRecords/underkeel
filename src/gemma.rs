@@ -3714,6 +3714,7 @@ fn core_stage_raw(
         crate::core::Fmt::Q5_K => 13,
         crate::core::Fmt::Q6_K => 14,
         crate::core::Fmt::Q8_0 => 8,
+        crate::core::Fmt::Mxfp4 => 39,
         crate::core::Fmt::F16 => 1,
         crate::core::Fmt::BF16 => 30,
         crate::core::Fmt::F32 => 0,

@@ -50,6 +50,9 @@ pub enum Fmt {
     Q5_K,
     Q6_K,
     Q8_0,
+    /// GGUF MXFP4 (dtype 39): 17 bytes per 32 elements (E8M0 scale
+    /// byte + 16 packed FP4 nibble bytes). gpt-oss expert weights.
+    Mxfp4,
     F16,
     BF16,
     F32,
@@ -5011,6 +5014,7 @@ pub struct Runtime {
     keel_q5k_geo_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), ComputePipelineState>>, // ROUND12: per-(out,inn,nsg,nr) Q5_K geometry-variant pipelines
     keel_q5k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_q8_0_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_mxfp4_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_q8_0_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_f16_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_f16_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
@@ -6192,6 +6196,7 @@ impl Runtime {
             keel_q5k_geo_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q5k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q8_0_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_mxfp4_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q8_0_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_f16_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_f16_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -6566,6 +6571,16 @@ impl Runtime {
         p
     }
 
+    fn keel_mxfp4_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_mxfp4_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::mxfp4_matvec_program().msl_mxfp4(rows, cols);
+        let p = pipe(&self.device, &src, "keel_mxfp4_matvec_mxfp4").expect("keel mxfp4 pipeline");
+        self.keel_mxfp4_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
     fn keel_q8_0_b_pipe(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> ComputePipelineState {
         let k_key = if k >= 9 && fp16_mma { 64 } else { k };
         let key = (rows, cols, k_key, fp16_mma);
@@ -6673,6 +6688,7 @@ impl Runtime {
                     Fmt::Q4_K => { let _ = self.keel_q4k_pipe_geo(*out, *inn); }
                     Fmt::Q5_K => { let _ = self.keel_q5k_pipe(*out, *inn); }
                     Fmt::Q8_0 => { let _ = self.keel_q8_0_pipe(*out, *inn); }
+                    Fmt::Mxfp4 => { let _ = self.keel_mxfp4_pipe(*out, *inn); }
                     Fmt::F16 => { let _ = self.keel_f16_pipe(*out, *inn); }
                     Fmt::BF16 => { let _ = self.keel_bf16_pipe(*out, *inn); }
                     _ => {}
@@ -6729,7 +6745,7 @@ impl Runtime {
                                     return false;
                                 }
                             }
-                            Fmt::Q4_K | Fmt::Q5_K | Fmt::Q8_0 | Fmt::F16 | Fmt::BF16 => return false,
+                            Fmt::Q4_K | Fmt::Q5_K | Fmt::Q8_0 | Fmt::Mxfp4 | Fmt::F16 | Fmt::BF16 => return false,
                             Fmt::MlxQ4 => return false,
                             Fmt::MlxQ2 => return false,
                             Fmt::F32 => return false,
@@ -6756,7 +6772,7 @@ impl Runtime {
                                 return false;
                             }
                         }
-                        Fmt::Q8_0 | Fmt::F16 | Fmt::BF16 => {
+                        Fmt::Q8_0 | Fmt::Mxfp4 | Fmt::F16 | Fmt::BF16 => {
                             if *inn % 32 != 0 {
                                 return false;
                             }
@@ -12372,6 +12388,17 @@ kernel void moe_route1(
                 enc.set_compute_pipeline_state(&kpipe);
                 enc.set_buffer(0, Some(arena), w.off);
                 let (groups, threads) = crate::keel::q8_0_grid(out);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+                return;
+            }
+            Fmt::Mxfp4 => {
+                let kpipe = self.keel_mxfp4_pipe(out, inn);
+                enc.set_compute_pipeline_state(&kpipe);
+                enc.set_buffer(0, Some(arena), w.off);
+                let (groups, threads) = crate::keel::mxfp4_grid(out);
                 enc.dispatch_thread_groups(
                     MTLSize { width: groups as u64, height: 1, depth: 1 },
                     MTLSize { width: threads as u64, height: 1, depth: 1 },

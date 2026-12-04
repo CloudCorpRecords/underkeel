@@ -105,11 +105,11 @@ impl UnderkeelEngine {
                 ));
             }
             for t in &hdr.tensors {
-                if !matches!(t.dtype, 0 | 1 | 2 | 8 | 12 | 13 | 14 | 30) {
+                if !matches!(t.dtype, 0 | 1 | 2 | 8 | 12 | 13 | 14 | 30 | 39) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Unsupported,
                         format!(
-                            "Unsupported quantization dtype {} on tensor '{}'. Underkeel supports Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16, and F32.",
+                            "Unsupported quantization dtype {} on tensor '{}'. Underkeel supports Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, MXFP4, F16, BF16, and F32.",
                             t.dtype, t.name
                         ),
                     ));

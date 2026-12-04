@@ -208,6 +208,7 @@ fn gguf_fmt(dtype: u32) -> Option<Fmt> {
         13 => Some(Fmt::Q5_K),
         14 => Some(Fmt::Q6_K),
         30 => Some(Fmt::BF16),
+        39 => Some(Fmt::Mxfp4),
         _ => None,
     }
 }
@@ -253,6 +254,7 @@ fn tensor_byte_len(t: &TensorInfo) -> usize {
         12 => (nelem / 256) * 144,     // Q4_K
         13 => (nelem / 256) * 176,     // Q5_K
         14 => (nelem / 256) * 210,     // Q6_K
+        39 => (nelem / 32) * 17,       // MXFP4
         other => panic!("unsupported GGUF dtype {other} for tensor {}", t.name),
     }
 }
@@ -419,6 +421,10 @@ fn expert_slice(base: TensorRef, index: usize, rows: u64, cols: u64) -> TensorRe
         Fmt::Q8_0 => {
             assert!(cols % 32 == 0, "expert cols {cols} must be a multiple of 32");
             (cols / 32) * 34
+        }
+        Fmt::Mxfp4 => {
+            assert!(cols % 32 == 0, "expert cols {cols} must be a multiple of 32");
+            (cols / 32) * 17
         }
         Fmt::Q4_K => {
             assert!(cols % 256 == 0, "expert cols {cols} must be a multiple of 256");
@@ -1737,7 +1743,7 @@ impl GgufLlm {
                         enc, layer.down.off, plan.bids, plan.bm, plan.bo, hidden, ff, k, ff as u64,
                         crate::keel::q6k_repack_enabled(),
                     ),
-                    Fmt::Q4_0 | Fmt::Q5_K | Fmt::Q8_0 | Fmt::F16 | Fmt::BF16 | Fmt::F32
+                    Fmt::Q4_0 | Fmt::Q5_K | Fmt::Q8_0 | Fmt::Mxfp4 | Fmt::F16 | Fmt::BF16 | Fmt::F32
                     | Fmt::MlxQ4 | Fmt::MlxQ2 => {
                         unreachable!("fused MoE only indexes Q4_K and Q6_K down projections")
                     }

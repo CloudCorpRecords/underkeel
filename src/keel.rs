@@ -70,6 +70,12 @@ pub enum Stage {
     /// GGUF Q8_0 matvec: y = W x, W in raw GGUF block_q8_0 layout
     /// (34 bytes per 32 elements: f16 d, 32 int8 quants).
     Q8_0MatVec,
+    /// GGUF MXFP4 matvec: y = W x, W in raw GGUF block_mxfp4 layout
+    /// (17 bytes per 32 elements: 1 E8M0 scale byte, then 16 packed
+    /// FP4 nibble bytes; elements 0..15 are the low nibbles, elements
+    /// 16..31 the high nibbles; value = kvalues_fp4[nib] * 2^(e-128)).
+    /// The gpt-oss expert format.
+    Mxfp4MatVec,
     /// GGUF F16 matvec: y = W x, W in raw IEEE-754 half row-major layout (2 bytes/elem).
     F16MatVec,
     /// GGUF BF16 matvec: y = W x, W in raw bfloat16 row-major layout (2 bytes/elem).
@@ -118,6 +124,7 @@ impl KernelBuilder {
                 | Stage::Q4KMatVec
                 | Stage::Q5KMatVec
                 | Stage::Q8_0MatVec
+                | Stage::Mxfp4MatVec
                 | Stage::F16MatVec
                 | Stage::BF16MatVec => {}
                 Stage::SiluMul => {
@@ -141,6 +148,7 @@ impl KernelBuilder {
                 | Stage::Q4KMatVec
                 | Stage::Q5KMatVec
                 | Stage::Q8_0MatVec
+                | Stage::Mxfp4MatVec
                 | Stage::F16MatVec
                 | Stage::BF16MatVec
             )
@@ -213,6 +221,7 @@ impl KernelProgram {
                 Stage::Q4KMatVec => "q4k_matvec(gguf-block256)".to_string(),
                 Stage::Q5KMatVec => "q5k_matvec(gguf-block256)".to_string(),
                 Stage::Q8_0MatVec => "q8_0_matvec(gguf-block32)".to_string(),
+                Stage::Mxfp4MatVec => "mxfp4_matvec(gguf-block32)".to_string(),
                 Stage::F16MatVec => "f16_matvec".to_string(),
                 Stage::BF16MatVec => "bf16_matvec".to_string(),
                 Stage::SiluMul => "silu_mul".to_string(),
@@ -495,6 +504,53 @@ impl KernelProgram {
                 acc += d * sum;
             }
             *out = acc;
+        });
+        Ok(y)
+    }
+
+    /// CPU reference for GGUF MXFP4 (17 bytes per 32 elements).
+    pub fn run_cpu_mxfp4(
+        &self,
+        x: &[f32],
+        norm_w: Option<&[f32]>,
+        packed: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if rows == 0 || cols == 0 || cols % 32 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "mxfp4 requires rows>0 and cols%32==0, got {rows}x{cols}"
+            )));
+        }
+        if x.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!("x len {} != cols {cols}", x.len())));
+        }
+        let nb = cols / 32;
+        let row_bytes = nb * 17;
+        if packed.len() < rows * row_bytes {
+            return Err(KeelError::ShapeMismatch(format!(
+                "packed len {} < {}",
+                packed.len(),
+                rows * row_bytes
+            )));
+        }
+        let normed: Vec<f32>;
+        let x: &[f32] = match self.eps() {
+            Some(eps) => {
+                let w = norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+                if w.len() != cols {
+                    return Err(KeelError::ShapeMismatch("norm_w len != cols".into()));
+                }
+                normed = kernels::rmsnorm(x, w, eps);
+                &normed
+            }
+            None => x,
+        };
+        let mut y = vec![0f32; rows];
+        y.par_iter_mut().enumerate().for_each(|(r, out)| {
+            let mut row_f = vec![0f32; cols];
+            dequant_mxfp4_row(&packed[r * row_bytes..(r + 1) * row_bytes], &mut row_f);
+            *out = row_f.iter().zip(x).map(|(a, b)| a * b).sum();
         });
         Ok(y)
     }
@@ -3793,6 +3849,115 @@ kernel void {fn_name}(
         )
     }
 
+    /// Lower a Mxfp4MatVec program (GGUF block_mxfp4, 17 bytes per 32
+    /// elements) to a statically specialized Metal kernel. Same geometry
+    /// as Q8_0: 4 simdgroups x 4 rows = 16 rows/TG, 4 lanes per block
+    /// (8 blocks per simdgroup/iter); each lane owns 8 consecutive
+    /// elements of the block (low nibbles for lanes 0-1, high nibbles
+    /// for lanes 2-3). Correctness-grade: the FP4 value table is an
+    /// arithmetic select, the E8M0 scale is materialized as raw f32
+    /// bits exactly as llama.cpp's e8m0 half-scale conversion does.
+    /// Dispatch: `mxfp4_grid(rows)` -> `((rows + 15) / 16, 128)`.
+    pub fn msl_mxfp4(&self, rows: usize, cols: usize) -> String {
+        assert!(cols % 32 == 0, "mxfp4 cols must be a multiple of 32");
+        assert!(rows > 0, "mxfp4 rows must be > 0");
+        assert!(self.eps().is_none(), "msl_mxfp4 does not yet lower RmsNorm");
+        let nb = cols / 32;
+        let row_bytes = nb * 17;
+        let nsg = 4usize;
+        let nr = 4usize;
+        let fn_name = format!("keel_{}_mxfp4", self.name);
+        let exact_rows = rows % 16 == 0;
+
+        let mut row_body = String::new();
+        let mut s_write = String::new();
+        for r in 0..nr {
+            let rb_expr = if exact_rows {
+                format!("device const uchar* rb = blk + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rb = w + ulong(rr_{r}) * {row_bytes}ul + ulong(b) * 17ul;",
+                    rows - 1
+                )
+            };
+            row_body.push_str(&format!(
+                r#"        {{
+            {rb_expr}
+            uint e = rb[0];
+            float d = e == 0u ? as_type<float>(0x00200000u) : as_type<float>((e - 1u) << 23u);
+            packed_uchar4 q0 = *(device const packed_uchar4*)(rb + 1u + qoff);
+            packed_uchar4 q1 = *(device const packed_uchar4*)(rb + 5u + qoff);
+            float4 t0 = float4(keel_mxfp4_tab((uint(q0.x) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.y) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.z) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.w) >> qsh) & 0xFu));
+            float4 t1 = float4(keel_mxfp4_tab((uint(q1.x) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.y) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.z) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.w) >> qsh) & 0xFu));
+            sum{r} += d * (dot(t0, x0) + dot(t1, x1));
+        }}
+"#
+            ));
+            if exact_rows {
+                s_write.push_str(&format!("        y[first_row + {r}u] = t{r};\n"));
+            } else {
+                s_write.push_str(&format!(
+                    "        if (first_row + {r}u < {rows}u) y[first_row + {r}u] = t{r};\n"
+                ));
+            }
+        }
+        let blk_decl = if exact_rows {
+            format!("        device const uchar* blk = rows_p + ulong(b) * 17ul;\n")
+        } else {
+            String::new()
+        };
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel MXFP4 v1: 4 simdgroups x 4 rows (16 rows/TG), 4 lanes/block (8 blocks/iter),
+// packed_uchar4 nibble loads, 4x activation reuse. GPT-OSS milestone A:
+// correctness-grade native MXFP4 matvec (block = E8M0 byte + 16 qs bytes / 32 elems).
+inline float keel_mxfp4_tab(uint nib) {{
+    uint m = nib & 7u;
+    float v = m <= 4u ? float(m) : (m == 5u ? 6.0f : (m == 6u ? 8.0f : 12.0f));
+    return (nib & 8u) != 0u ? -v : v;
+}}
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 3u;
+    const uint qoff = il & 15u;
+    const uint qsh = il >= 16u ? 4u : 0u;
+{rows_p_decl}    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint b = ix; b < {nb}u; b += 8u) {{
+        device const float* xb = x + b * 32u + il;
+        float4 x0 = *(device const float4*)(xb);
+        float4 x1 = *(device const float4*)(xb + 4u);
+{blk_decl}{row_body}    }}
+    float t0 = simd_sum(sum0);
+    float t1 = simd_sum(sum1);
+    float t2 = simd_sum(sum2);
+    float t3 = simd_sum(sum3);
+    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
     /// Lower a batched Q8_0MatVec kernel for `k` positions (`k` in `2..=64`):
     /// - `k in 2..=8`: TG-staged NR=4 (`k<=4`) or NR=2 (`k<=8`), 100% FP32 exact.
     /// - `k in 9..=64` with `fp16_mma = true`: `64 x 32/64` `simdgroup_half8x8 -> float8x8`.
@@ -5882,6 +6047,33 @@ pub fn dequant_q8_0_row(row: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Dequantize one GGUF MXFP4 row (`cols % 32 == 0`) into `dst[..cols]`.
+/// Block = 17 bytes per 32 elements: [E8M0 byte][16 qs bytes]; elements
+/// 0..15 are the LOW nibbles of qs[0..15], elements 16..31 the HIGH
+/// nibbles. value = kvalues_fp4[nib] * 2^(e-128) (llama.cpp semantics:
+/// the E8M0 half-scale bit pattern, e==0 -> 2^-128 subnormal).
+pub fn dequant_mxfp4_row(row: &[u8], dst: &mut [f32]) {
+    const TAB: [f32; 16] = [
+        0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0,
+    ];
+    let nb = dst.len() / 32;
+    for b in 0..nb {
+        let blk = &row[b * 17..(b + 1) * 17];
+        let e = blk[0];
+        let d = if e == 0 {
+            f32::from_bits(0x0020_0000)
+        } else {
+            f32::from_bits(((e as u32 - 1) << 23))
+        };
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let q = blk[1 + j];
+            out[j] = TAB[(q & 0x0F) as usize] * d;
+            out[j + 16] = TAB[(q >> 4) as usize] * d;
+        }
+    }
+}
+
 /// Dequantize one GGUF Q6_K row (`cols % 256 == 0`) into `dst[..cols]`.
 pub fn dequant_q6k_row(row: &[u8], dst: &mut [f32]) {
     let nb = dst.len() / 256;
@@ -6331,6 +6523,19 @@ pub fn q8_0_grid(rows: usize) -> (usize, usize) {
     (rows.div_ceil(16), 128)
 }
 
+/// The GGUF MXFP4 Keel program: a single block_mxfp4 matvec.
+pub fn mxfp4_matvec_program() -> KernelProgram {
+    KernelBuilder::new("mxfp4_matvec")
+        .stage(Stage::Mxfp4MatVec)
+        .build()
+        .expect("mxfp4 program is valid")
+}
+
+/// Dispatch geometry for `KernelProgram::msl_mxfp4`: 4 simdgroups x 4 rows = 16 rows/TG.
+pub fn mxfp4_grid(rows: usize) -> (usize, usize) {
+    (rows.div_ceil(16), 128)
+}
+
 /// Dispatch geometry for `KernelProgram::msl_q8_0_batch`.
 pub fn q8_0_batch_grid(rows: usize, k: usize) -> (usize, usize) {
     let rpt = if k >= 9 {
@@ -6635,6 +6840,79 @@ mod tests {
         assert!(src.contains("120u")); // 3840/32 blocks, baked in
         assert!(src.contains("2160ul")); // row stride bytes, baked in
         assert!(src.contains("simd_sum"));
+    }
+
+    #[test]
+    fn mxfp4_cpu_and_metal_match() {
+        // Synthetic MXFP4: rows=20 (non-multiple of 16, exercises the
+        // clamped-row path) and rows=32 (exact path), cols=256 (8 blocks).
+        let mut s: u64 = 0x123456789abcdef;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let cols = 256usize;
+        let nb = cols / 32;
+        let x: Vec<f32> = (0..cols).map(|i| ((i * 23 % 37) as f32 - 18.0) * 0.05).collect();
+        let p = mxfp4_matvec_program();
+        for &rows in &[20usize, 32usize] {
+            let mut w = vec![0u8; rows * nb * 17];
+            for r in 0..rows {
+                for b in 0..nb {
+                    let base = (r * nb + b) * 17;
+                    // E8M0 bytes: include 0 (subnormal scale) and a
+                    // working range around 2^-7..2^0.
+                    w[base] = match (r + b) % 5 {
+                        0 => 0,
+                        1 => 118,
+                        2 => 122,
+                        3 => 124,
+                        _ => 127,
+                    };
+                    for i in 0..16 {
+                        w[base + 1 + i] = (next() & 0xFF) as u8;
+                    }
+                }
+            }
+            let y_cpu = p.run_cpu_mxfp4(&x, None, &w, rows, cols).unwrap();
+            // CPU dequant cross-check on row 0.
+            let mut row_f = vec![0f32; cols];
+            dequant_mxfp4_row(&w[0..nb * 17], &mut row_f);
+            let dot0: f32 = row_f.iter().zip(&x).map(|(a, b)| a * b).sum();
+            assert!((dot0 - y_cpu[0]).abs() < 1e-4, "mxfp4 dequant mismatch: {dot0} vs {}", y_cpu[0]);
+
+            #[cfg(target_os = "macos")]
+            {
+                use metal::*;
+                if let Some(dev) = Device::system_default() {
+                    let q = dev.new_command_queue();
+                    let src = p.msl_mxfp4(rows, cols);
+                    let lib = dev.new_library_with_source(&src, &CompileOptions::new()).expect("mxfp4 lib");
+                    let f = lib.get_function("keel_mxfp4_matvec_mxfp4", None).expect("mxfp4 fn");
+                    let pipe = dev.new_compute_pipeline_state_with_function(&f).expect("mxfp4 pipe");
+                    let bw = dev.new_buffer_with_data(w.as_ptr() as *const _, w.len() as u64, MTLResourceOptions::StorageModeShared);
+                    let bx = dev.new_buffer_with_data(x.as_ptr() as *const _, (x.len() * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let by = dev.new_buffer((rows * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let cmd = q.new_command_buffer();
+                    let enc = cmd.new_compute_command_encoder();
+                    enc.set_compute_pipeline_state(&pipe);
+                    enc.set_buffer(0, Some(&bw), 0);
+                    enc.set_buffer(1, Some(&bx), 0);
+                    enc.set_buffer(2, Some(&by), 0);
+                    let (groups, threads) = mxfp4_grid(rows);
+                    enc.dispatch_thread_groups(MTLSize::new(groups as u64, 1, 1), MTLSize::new(threads as u64, 1, 1));
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    let mut out = vec![0f32; rows];
+                    unsafe { std::ptr::copy_nonoverlapping(by.contents() as *const f32, out.as_mut_ptr(), rows); }
+                    let max_d = out.iter().zip(&y_cpu).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    assert!(max_d < 2e-3, "mxfp4 gpu max_diff={max_d} (rows={rows})");
+                }
+            }
+        }
     }
 
     #[test]
