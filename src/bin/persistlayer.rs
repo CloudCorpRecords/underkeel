@@ -1,3 +1,10 @@
+// This harness drives the Metal framework directly and is macOS-only;
+// off macOS the bin builds as a stub so the workspace compiles.
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
+mod imp {
 // ROUND17 Phase 13 — persistent-layer milestone 1 (harness-only, engine untouched).
 // One MoE layer's expert block (router -> topk -> dual gate+up -> down ->
 // combine -> ResNorm) as a SINGLE persistent dispatch, vs the same phase
@@ -551,7 +558,7 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("check");
     let w = World::new();
@@ -668,4 +675,10 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    imp::main();
 }
