@@ -58,6 +58,9 @@ struct CudaKernels {
     post_res_norm_f32: CUfunction,
     add_bias_f32: CUfunction,
     silu_mul_f32: CUfunction,
+    silu_mul_oai_f32: CUfunction,
+    matvec_mxfp4: CUfunction,
+    attn_flash_sinks: CUfunction,
     silu_mul_to_f16: CUfunction,
     silu_mul_q8_1_f32: CUfunction,
     geglu_f32: CUfunction,
@@ -280,6 +283,9 @@ impl Runtime {
                     post_res_norm_f32: get_kernel(module, "post_res_norm_f32")?,
                     add_bias_f32: get_kernel(module, "add_bias_f32")?,
                     silu_mul_f32: get_kernel(module, "silu_mul_f32")?,
+                    silu_mul_oai_f32: get_kernel(module, "silu_mul_oai_f32")?,
+                    matvec_mxfp4: get_kernel(module, "matvec_mxfp4")?,
+                    attn_flash_sinks: get_kernel(module, "attn_flash_sinks")?,
                     silu_mul_to_f16: get_kernel(module, "silu_mul_to_f16")?,
                     silu_mul_q8_1_f32: get_kernel(module, "silu_mul_q8_1_f32")?,
                     geglu_f32: get_kernel(module, "geglu_f32")?,
@@ -535,7 +541,9 @@ impl Runtime {
     pub fn ops_supported(&self, ops: &[Op]) -> bool {
         for op in ops {
             let ok = match op {
-                Op::Matvec { w, .. } => fmt_to_u32(w.fmt).is_some(),
+                Op::Matvec { w, .. } => {
+                    fmt_to_u32(w.fmt).is_some() || w.fmt == Fmt::Mxfp4
+                }
                 Op::RmsNorm { .. }
                 | Op::AddBias { .. }
                 | Op::StdPrep { .. }
@@ -548,6 +556,7 @@ impl Runtime {
                 | Op::TailNorm { .. }
                 | Op::Act { .. }
                 | Op::SiluMul { .. }
+                | Op::SiluMulOai { .. }
                 | Op::Add { .. }
                 | Op::Adds { .. }
                 | Op::Fma { .. }
@@ -559,6 +568,79 @@ impl Runtime {
                 return false;
             }
         }
+        true
+    }
+
+    /// CUDA counterpart of the Metal segment contract (gguf_llm's MoE
+    /// driver): encode one op slice as its own submission and wait.
+    /// The CPU router between segments reads activations, so the
+    /// stream sync is part of the contract. Returns false, encoding
+    /// nothing, when the KV buffer is missing or the slice is
+    /// unsupported - the same gate as core.rs's encode_segment.
+    pub fn encode_segment(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> bool {
+        if kv.buf.is_none() || !self.ops_supported(ops) {
+            return false;
+        }
+        self.bind_ctx();
+        let t0 = Instant::now();
+        // x/logits are inert for a batch-1 segment encode (the lm-head
+        // special cases key off only_last_lm_head, which stays false);
+        // u64::MAX keeps the Softcap slot comparison from ever firing.
+        let g = Graph { ops: ops.to_vec(), x: 0, logits: u64::MAX, vocab: 0 };
+        if self.encode_ops_batch(&g, kv, pos, 1, false).is_err() {
+            return false;
+        }
+        self.stat_enc += t0.elapsed().as_secs_f64();
+        self.sync_stream();
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += 1;
+        true
+    }
+
+    /// Embed `tok` into `g.x` and run `ops` as one segment - the MoE
+    /// driver's layer-0 entry, mirroring core.rs's encode_embed_ops
+    /// gates (KV present, pos in range, slice supported).
+    pub fn encode_embed_ops(
+        &mut self,
+        g: &Graph,
+        kv: &KvState,
+        pos: usize,
+        tok: u32,
+        ops: &[Op],
+    ) -> bool {
+        if kv.buf.is_none() || pos >= kv.cap || !self.ops_supported(ops) {
+            return false;
+        }
+        self.bind_ctx();
+        let t0 = Instant::now();
+        let mut p_dst = self.tok_buf.ptr;
+        let mut p_val = tok;
+        let mut params = [
+            &mut p_dst as *mut _ as *mut c_void,
+            &mut p_val as *mut _ as *mut c_void,
+        ];
+        let uploaded = unsafe {
+            launch_kernel(
+                self.kernels.set_u32,
+                (1, 1, 1),
+                (1, 1, 1),
+                0,
+                self.stream,
+                &mut params,
+            )
+            .is_ok()
+        };
+        if !uploaded || self.launch_embed(self.tok_buf.ptr, g.x, 1).is_err() {
+            return false;
+        }
+        let seg = Graph { ops: ops.to_vec(), x: g.x, logits: u64::MAX, vocab: 0 };
+        if self.encode_ops_batch(&seg, kv, pos, 1, false).is_err() {
+            return false;
+        }
+        self.stat_enc += t0.elapsed().as_secs_f64();
+        self.sync_stream();
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += 1;
         true
     }
 
@@ -969,6 +1051,7 @@ impl Runtime {
                             (Fmt::Q6_K, _) => self.kernels.matvec_q6_k,
                             (Fmt::Q8_0, 1) => self.kernels.matvec_q8_0_vec,
                             (Fmt::Q8_0, _) => self.kernels.matvec_q8_0,
+                            (Fmt::Mxfp4, _) => self.kernels.matvec_mxfp4,
                             (Fmt::F16, _) => self.kernels.matvec_f16,
                             (Fmt::BF16, _) => self.kernels.matvec_bf16,
                             (Fmt::F32, _) => self.kernels.matvec_f32,
@@ -1268,7 +1351,7 @@ impl Runtime {
                         }
                     }
                 }
-                Op::Attn { q, layer, out, heads, hd, kvh, win, scale, .. } => {
+                Op::Attn { q, layer, out, heads, hd, kvh, win, scale, sinks, .. } => {
                     let q_dim = (heads * hd) as u32;
                     let kv_dim = (kvh * hd) as u32;
                     let qstride = if batch == 1 {
@@ -1300,6 +1383,61 @@ impl Runtime {
                     } else {
                         q_dim
                     };
+
+                    // gpt-oss attention sinks: a dedicated clone of the
+                    // plain flash kernel folds the per-head sink logit
+                    // into the softmax merge as a zero-value slot.
+                    // Decode only - gpt-oss never batches (its prefill
+                    // is the generic token loop), so a batched sinks
+                    // graph is a loud error, not a silent wrong answer.
+                    if let Some(sink_ref) = sinks {
+                        if batch != 1 {
+                            return Err(
+                                "sinks attention is decode-only (batch 1)".to_string()
+                            );
+                        }
+                        let mut p_q = act_ptr + q;
+                        let mut p_kc = kv_ptr + kv.k_off[layer];
+                        let mut p_vc = kv_ptr + kv.v_off[layer];
+                        let mut p_out = act_ptr + out;
+                        let mut p_sinks = arena_ptr + sink_ref.off;
+                        let mut p_heads = heads as u32;
+                        let mut p_kvh = kvh as u32;
+                        let mut p_hd = hd as u32;
+                        let mut p_pos0 = pos0 as u32;
+                        let mut p_win = win as u32;
+                        let mut p_qs = qstride;
+                        let mut p_kvf = kv_fmt_u32;
+                        let mut p_scale = scale;
+                        let mut p_pos_ptr = pos_ptr;
+                        let mut params = [
+                            &mut p_q as *mut _ as *mut c_void,
+                            &mut p_kc as *mut _ as *mut c_void,
+                            &mut p_vc as *mut _ as *mut c_void,
+                            &mut p_out as *mut _ as *mut c_void,
+                            &mut p_heads as *mut _ as *mut c_void,
+                            &mut p_kvh as *mut _ as *mut c_void,
+                            &mut p_hd as *mut _ as *mut c_void,
+                            &mut p_pos0 as *mut _ as *mut c_void,
+                            &mut p_win as *mut _ as *mut c_void,
+                            &mut p_qs as *mut _ as *mut c_void,
+                            &mut p_kvf as *mut _ as *mut c_void,
+                            &mut p_scale as *mut _ as *mut c_void,
+                            &mut p_pos_ptr as *mut _ as *mut c_void,
+                            &mut p_sinks as *mut _ as *mut c_void,
+                        ];
+                        unsafe {
+                            launch_kernel(
+                                self.kernels.attn_flash_sinks,
+                                (heads as u32, batch as u32, 1),
+                                (128, 1, 1),
+                                0,
+                                self.stream,
+                                &mut params,
+                            )?;
+                        }
+                        continue;
+                    }
 
                     // Split-K FlashDecoding for n=1 decode when seq_len >= 64 and hd <= 128!
                     let eff_seq = if win > 0 { (pos0 + 1).min(win) } else { pos0 + 1 };
@@ -1994,6 +2132,28 @@ impl Runtime {
                     unsafe {
                         launch_kernel(func, (gx, batch as u32, 1), (256, 1, 1), 0, self.stream, &mut params)?;
                     }
+                    }
+                }
+                Op::SiluMulOai { g: og, u, o, n } => {
+                    let mut p_g = act_ptr + og;
+                    let mut p_u = act_ptr + u;
+                    let mut p_o = act_ptr + o;
+                    let mut p_n = n as u32;
+                    let mut params = [
+                        &mut p_g as *mut _ as *mut c_void,
+                        &mut p_u as *mut _ as *mut c_void,
+                        &mut p_o as *mut _ as *mut c_void,
+                        &mut p_n as *mut _ as *mut c_void,
+                    ];
+                    unsafe {
+                        launch_kernel(
+                            self.kernels.silu_mul_oai_f32,
+                            (((n + 255) / 256) as u32, batch as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            self.stream,
+                            &mut params,
+                        )?;
                     }
                 }
                 Op::Add { x, a, n } => {
