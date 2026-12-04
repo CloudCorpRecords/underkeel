@@ -6415,7 +6415,7 @@ pub fn q5k_matvec_program() -> KernelProgram {
 ///
 /// - Explicit env value: that geometry, any row count.
 /// - `UNDERKEEL_Q5K_GEO=off` (or "0" / "stock"): stock 4x4.
-/// - Unset (the default): 1x2 at rows == 2048 (Phase 24, see
+/// - Unset (the default): 1x1 at rows == 2048 (Phase 31, see
 ///   q5k_geo_for), else 4x2 for rows < 4096, stock above. The
 ///   4x2 win is a TG-starvation fix (Phase 8: MoE O-proj at 2048
 ///   rows, stock 128 TGs -> +3.6% decode, all A/B pairs won); at
@@ -6466,7 +6466,12 @@ pub fn q5k_geo_for(rows: usize) -> Option<(usize, usize)> {
         // generation md5 / KL bit-exact. Scoped to exactly the
         // measured shape; every other row count keeps its prior
         // default until screened.
-        Some((1, 2))
+        // Phase 31: 1x1 (1 row/TG, 2048 TGs) beat 1x2 by a paired
+        // +0.81 tok/s (+0.66%, 5/5 pairs, verdict WIN; sensitivity
+        // without the flagged first cycle +0.79, 4/4, clean WIN),
+        // generation md5 / KL bit-exact under the env and on this
+        // flipped build env-unset. Same scope: rows == 2048 only.
+        Some((1, 1))
     } else if rows < 4096 && rows % 8 == 0 {
         Some((4, 2))
     } else {
