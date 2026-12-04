@@ -96,7 +96,8 @@ impl UnderkeelEngine {
                 && hdr.tensor("blk.0.ffn_up_exps.weight").is_some()
                 && hdr.tensor("blk.0.ffn_down_exps.weight").is_some()
                 && hdr.tensor("blk.0.ffn_gate_inp.weight").is_some();
-            let has_ffn = hdr.tensor("blk.0.ffn_norm.weight").is_some()
+            let has_ffn = (hdr.tensor("blk.0.ffn_norm.weight").is_some()
+                || hdr.tensor("blk.0.post_attention_norm.weight").is_some())
                 && (has_dense_ffn || has_moe_ffn);
             if !has_attn || !has_ffn {
                 return Err(std::io::Error::new(
@@ -477,6 +478,36 @@ impl UnderkeelEngine {
                 }
             }
         }
+    }
+
+    /// GPT-OSS Milestone A gate harness (harness-only): teacher-forced
+    /// full-logit dump over a fixed token stream, one f32 row per input
+    /// token, for the KL-class comparison against llama.cpp's
+    /// ref_logits tool on the same stream and file.
+    pub fn logit_dump(&mut self, tokens: &[u32], out_path: &str) {
+        use std::io::Write as _;
+        let llm = match &mut self.backend {
+            Backend::Standard(llm) => llm,
+            _ => {
+                eprintln!("logitdump: standard (GGUF) backend only");
+                return;
+            }
+        };
+        let f = std::fs::File::create(out_path).expect("create logit dump");
+        let mut w = std::io::BufWriter::new(f);
+        llm.reset();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let row = llm.forward_logits(tok);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4)
+            };
+            w.write_all(bytes).expect("write logit row");
+            if (i + 1) % 500 == 0 {
+                eprintln!("logitdump: {}/{}", i + 1, tokens.len());
+            }
+        }
+        w.flush().expect("flush logit dump");
+        eprintln!("logitdump: wrote {} rows to {out_path}", tokens.len());
     }
 
     /// SPEC-VERIFY M1 harness (prototype, env-gated by the engine path

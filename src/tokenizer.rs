@@ -233,8 +233,15 @@ impl Tokenizer {
     fn encode_fragment(&self, text: &str, is_first: bool, out: &mut Vec<u32>) {
         match self.kind {
             TokenizerKind::Gpt2Bpe => {
-                let max_digits = if self.pre.contains("qwen") { 1 } else { 3 };
-                for piece in pretokenize_gpt2(text, max_digits) {
+                // o200k (gpt-oss / GPT-4o) has its own pre-tokenizer;
+                // dispatch on the GGUF pre-tokenizer name.
+                let pieces = if self.pre == "gpt-4o" {
+                    pretokenize_o200k(text)
+                } else {
+                    let max_digits = if self.pre.contains("qwen") { 1 } else { 3 };
+                    pretokenize_gpt2(text, max_digits)
+                };
+                for piece in pieces {
                     let mapped: String = piece.bytes().map(|b| self.byte_to_char[b as usize]).collect();
                     if let Some(&id) = self.token_to_id.get(&mapped) {
                         out.push(id);
@@ -852,9 +859,190 @@ fn pretokenize_gpt2(text: &str, max_digits: usize) -> Vec<&str> {
     pieces
 }
 
+/// o200k pre-tokenizer (GPT-4o / gpt-oss), mirroring llama.cpp's
+/// LLAMA_VOCAB_PRE_TYPE_GPT4O regex:
+/// `[^\r\n\p{L}\p{N}]? A* B+ (contr)? | [^\r\n\p{L}\p{N}]? A+ B* (contr)?
+///  | \p{N}{1,3} | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+`
+/// where class A = (\p{L}|\p{M}) and NOT a-z, class B = (\p{L}|\p{M})
+/// and NOT A-Z, and (contr) = `'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD]`
+/// ATTACHED to the word piece (unlike GPT-2, where it splits off).
+/// The A*/B+ alternation reduces to: scan the letter run; if it
+/// contains a B-only char (a-z), the piece ends at the end of the
+/// B-run starting at the first such char. If the whole run is
+/// A-class, A* backtracks to the LAST B-class (both-class) char and
+/// the piece ends at the end of the B-run starting there ("ZÜRICH"
+/// -> "ZÜ" + "RICH"); if no char is B-class at all, the A+ B*
+/// alternative takes the whole run ("NASA").
+fn pretokenize_o200k(text: &str) -> Vec<&str> {
+    fn is_mark(c: char) -> bool {
+        matches!(c,
+            '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}' | '\u{0591}'..='\u{05bd}'
+            | '\u{0610}'..='\u{061a}' | '\u{064b}'..='\u{065f}' | '\u{0670}'..='\u{0670}'
+            | '\u{06d6}'..='\u{06dc}' | '\u{0e31}'..='\u{0e31}' | '\u{0e34}'..='\u{0e3a}'
+            | '\u{0e47}'..='\u{0e4e}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}' | '\u{3099}'..='\u{309a}' | '\u{fe20}'..='\u{fe2f}')
+    }
+    let is_lm = |c: char| c.is_alphabetic() || is_mark(c);
+    let is_a = |c: char| is_lm(c) && !c.is_ascii_lowercase();
+    let is_b = |c: char| is_lm(c) && !c.is_ascii_uppercase();
+
+    let mut pieces = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+
+    let slice = |a: usize, b: usize| -> &str {
+        let start = chars[a].0;
+        let end = if b < n { chars[b].0 } else { text.len() };
+        &text[start..end]
+    };
+
+    while i < n {
+        let c = chars[i].1;
+        // 1. Word: optional single prefix char [^\r\n\p{L}\p{N}] then a
+        // letter/mark run, then an optional attached contraction.
+        let word_start = if is_lm(c) {
+            Some(i)
+        } else if c != '\r' && c != '\n' && !c.is_numeric() && i + 1 < n && is_lm(chars[i + 1].1) {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(mut j) = word_start {
+            // Letter run [j0, run_end).
+            let j0 = j;
+            let mut run_end = j;
+            while run_end < n && is_lm(chars[run_end].1) {
+                run_end += 1;
+            }
+            // First not-A char inside the run (a B-only char, a-z):
+            // the piece ends at the end of the B-run starting there.
+            let mut p = j0;
+            while p < run_end && is_a(chars[p].1) {
+                p += 1;
+            }
+            if p < run_end {
+                let mut q = p;
+                while q < run_end && is_b(chars[q].1) {
+                    q += 1;
+                }
+                j = q;
+            } else {
+                // Whole run is A-class: A* backtracks to the last
+                // B-class char; without one, A+ B* takes the full run.
+                let mut end = run_end;
+                let mut s = run_end;
+                while s > j0 {
+                    s -= 1;
+                    if is_b(chars[s].1) {
+                        let mut q = s;
+                        while q < run_end && is_b(chars[q].1) {
+                            q += 1;
+                        }
+                        end = q;
+                        break;
+                    }
+                }
+                j = end;
+            }
+            // Optional contraction, attached.
+            if j < n && chars[j].1 == '\'' && j + 1 < n {
+                let c1 = chars[j + 1].1;
+                let c2 = if j + 2 < n { Some(chars[j + 2].1) } else { None };
+                if matches!((c1, c2), ('r' | 'R', Some('e' | 'E')) | ('v' | 'V', Some('e' | 'E')) | ('l' | 'L', Some('l' | 'L'))) {
+                    j += 3;
+                } else if matches!(c1, 's' | 'S' | 't' | 'T' | 'm' | 'M' | 'd' | 'D') {
+                    j += 2;
+                }
+            }
+            pieces.push(slice(i, j));
+            i = j;
+            continue;
+        }
+        // 2. \p{N}{1,3}
+        if c.is_numeric() {
+            let mut j = i + 1;
+            while j < n && j - i < 3 && chars[j].1.is_numeric() {
+                j += 1;
+            }
+            pieces.push(slice(i, j));
+            i = j;
+            continue;
+        }
+        // 3.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        let is_punct = |ch: char| !ch.is_whitespace() && !is_lm(ch) && !ch.is_numeric();
+        if is_punct(c) || (c == ' ' && i + 1 < n && is_punct(chars[i + 1].1)) {
+            let mut j = if c == ' ' { i + 2 } else { i + 1 };
+            while j < n && is_punct(chars[j].1) {
+                j += 1;
+            }
+            while j < n && matches!(chars[j].1, '\r' | '\n' | '/') {
+                j += 1;
+            }
+            pieces.push(slice(i, j));
+            i = j;
+            continue;
+        }
+        // 4. \s*[\r\n]+ | \s+(?!\S) | \s+  (same shape as the GPT-2 splitter)
+        if c.is_whitespace() {
+            let mut j = i;
+            let mut last_nl = None;
+            while j < n && chars[j].1.is_whitespace() {
+                if chars[j].1 == '\r' || chars[j].1 == '\n' {
+                    last_nl = Some(j);
+                }
+                j += 1;
+            }
+            if let Some(nl) = last_nl {
+                pieces.push(slice(i, nl + 1));
+                i = nl + 1;
+                continue;
+            }
+            if j < n && j - i > 1 {
+                pieces.push(slice(i, j - 1));
+                i = j - 1;
+                continue;
+            }
+            pieces.push(slice(i, j));
+            i = j;
+            continue;
+        }
+        // Fallback single char.
+        pieces.push(slice(i, i + 1));
+        i += 1;
+    }
+    pieces
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn o200k_pretokenizer_cases() {
+        assert_eq!(
+            pretokenize_o200k("The capital of France is"),
+            vec!["The", " capital", " of", " France", " is"]
+        );
+        // Case-run splitting: A* B+ / A+ B* alternation.
+        assert_eq!(pretokenize_o200k("McDonald's"), vec!["Mc", "Donald's"]);
+        assert_eq!(pretokenize_o200k("NASA"), vec!["NASA"]);
+        // All-A run with a both-class char: A* backtracks onto it.
+        assert_eq!(pretokenize_o200k("ZÜRICH"), vec!["ZÜ", "RICH"]);
+        assert_eq!(pretokenize_o200k("Æthelstan"), vec!["Æthelstan"]);
+        assert_eq!(pretokenize_o200k("HELLOworld"), vec!["HELLOworld"]);
+        assert_eq!(pretokenize_o200k("helloWORLD"), vec!["hello", "WORLD"]);
+        // Contractions attach to the word piece.
+        assert_eq!(pretokenize_o200k("don't can't we've"), vec!["don't", " can't", " we've"]);
+        // Digits group by 1-3.
+        assert_eq!(pretokenize_o200k("abc1234567"), vec!["abc", "123", "456", "7"]);
+        assert_eq!(pretokenize_o200k("3.14159"), vec!["3", ".", "141", "59"]);
+        // Punctuation with the [\r\n/]* tail and prefix-attached words.
+        assert_eq!(pretokenize_o200k("Hello, world!"), vec!["Hello", ",", " world", "!"]);
+        assert_eq!(pretokenize_o200k("a/b"), vec!["a", "/b"]);
+        // Whitespace/newline handling.
+        assert_eq!(pretokenize_o200k("one\n\ntwo  three"), vec!["one", "\n\n", "two", " ", " three"]);
+    }
 
     #[test]
     fn gpt2_pretokenizer_basic() {

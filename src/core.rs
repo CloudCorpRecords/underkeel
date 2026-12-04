@@ -184,6 +184,11 @@ pub enum Op {
         win: usize,
         scale: f32,
         prep: Option<AttnPrep>,
+        /// Attention sinks (gpt-oss): per-head logit added to the
+        /// softmax denominator with zero value contribution. When set,
+        /// enc_attn forces the split-K path (split 0 seeds its online
+        /// softmax state with the sink); stock ops carry None.
+        sinks: Option<TensorRef>,
     },
     /// Post-attention RMSNorm (in place) + residual add + FFN RMSNorm,
     /// one dispatch (phase-5 fusion, re-homed as a generic op).
@@ -436,6 +441,16 @@ pub enum Op {
     },
     /// o[i] = silu(g[i]) * u[i] (SwiGLU activation).
     SiluMul {
+        g: Act,
+        u: Act,
+        o: Act,
+        n: usize,
+    },
+    /// o[i] = silu_oai(g[i]) * (u[i] + 1) with clamped SwigluOAI
+    /// (gpt-oss): x = min(g, 7) (upper clamp only), y = clamp(u, -7, 7),
+    /// o = (x / (1 + exp(-1.702 * x))) * (y + 1). Arch-gated: only
+    /// gpt-oss graphs carry this op.
+    SiluMulOai {
         g: Act,
         u: Act,
         o: Act,
@@ -2153,6 +2168,19 @@ kernel void silu_mul_g(
 {
     if (tid < prm.n) { float x = g[tid]; o[tid] = (x / (1.0f + exp(-x))) * u[tid]; }
 }
+kernel void silu_mul_oai_g(
+    device const float* g [[buffer(0)]],
+    device const float* u [[buffer(1)]],
+    device float* o [[buffer(2)]],
+    constant N1P& prm [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < prm.n) {
+        float x = min(g[tid], 7.0f);
+        float y = clamp(u[tid], -7.0f, 7.0f);
+        o[tid] = (x / (1.0f + exp(-1.702f * x))) * (y + 1.0f);
+    }
+}
 kernel void gate_mul_g(
     device float* x [[buffer(0)]],
     device const float* gate [[buffer(1)]],
@@ -2223,6 +2251,7 @@ struct Pipes {
     delta_gnorm: Option<ComputePipelineState>,
     head_prep: Option<ComputePipelineState>,
     silu_mul: Option<ComputePipelineState>,
+    silu_mul_oai: Option<ComputePipelineState>,
     gate_mul: Option<ComputePipelineState>,
     scale_sigmoid: Option<ComputePipelineState>,
     fma: Option<ComputePipelineState>,
@@ -3093,6 +3122,7 @@ struct SplitKP {
     float scale;
     uint n_splits;
     uint nsg;
+    uint has_sink;
 };
 
 struct AttnFlashBP {
@@ -3117,6 +3147,7 @@ kernel void attn_splitk_p1(
     device float2* ml_out [[buffer(3)]],
     device float* o_out [[buffer(4)]],
     constant SplitKP& prm [[buffer(5)]],
+    device const float* sinks [[buffer(6)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tid2 [[thread_position_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -3130,7 +3161,7 @@ kernel void attn_splitk_p1(
     uint p_end = min(p_beg + chunk, prm.npos);
     uint slot = head * prm.n_splits + sp;
     if (p_beg >= p_end) {
-        if (tid == 0u) ml_out[slot] = float2(-1e30f, 0.0f);
+        if (tid == 0u) ml_out[slot] = (prm.has_sink != 0u && sp == 0u) ? float2(sinks[head], 1.0f) : float2(-1e30f, 0.0f);
         if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = 0.0f;
         if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = 0.0f;
         return;
@@ -3148,6 +3179,7 @@ kernel void attn_splitk_p1(
     const uint kvh_off = kvh_i * prm.hd;
     const ulong qstride = ulong(prm.qkv_dim);
     float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.has_sink != 0u && sp == 0u) { cur_m = sinks[head]; cur_l = 1.0f; }
     float acc0 = 0.0f, acc1 = 0.0f;
 
     for (uint base = p_beg; base < p_end; base += 64u) {
@@ -3217,6 +3249,7 @@ kernel void attn_splitk_p1_f16(
     device float2* ml_out [[buffer(3)]],
     device float* o_out [[buffer(4)]],
     constant SplitKP& prm [[buffer(5)]],
+    device const float* sinks [[buffer(6)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tid2 [[thread_position_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -3230,7 +3263,7 @@ kernel void attn_splitk_p1_f16(
     uint p_end = min(p_beg + chunk, prm.npos);
     uint slot = head * prm.n_splits + sp;
     if (p_beg >= p_end) {
-        if (tid == 0u) ml_out[slot] = float2(-1e30f, 0.0f);
+        if (tid == 0u) ml_out[slot] = (prm.has_sink != 0u && sp == 0u) ? float2(sinks[head], 1.0f) : float2(-1e30f, 0.0f);
         if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = 0.0f;
         if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = 0.0f;
         return;
@@ -3248,6 +3281,7 @@ kernel void attn_splitk_p1_f16(
     const uint kvh_off = kvh_i * prm.hd;
     const ulong qstride = ulong(prm.qkv_dim);
     float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.has_sink != 0u && sp == 0u) { cur_m = sinks[head]; cur_l = 1.0f; }
     float acc0 = 0.0f, acc1 = 0.0f;
 
     for (uint base = p_beg; base < p_end; base += 64u) {
@@ -3565,6 +3599,7 @@ kernel void attn_splitk_p1_q8(
     device float2* ml_out [[buffer(3)]],
     device float* o_out [[buffer(4)]],
     constant SplitKP& prm [[buffer(5)]],
+    device const float* sinks [[buffer(6)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tid2 [[thread_position_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -3578,7 +3613,7 @@ kernel void attn_splitk_p1_q8(
     uint p_end = min(p_beg + chunk, prm.npos);
     uint slot = head * prm.n_splits + sp;
     if (p_beg >= p_end) {
-        if (tid == 0u) ml_out[slot] = float2(-1e30f, 0.0f);
+        if (tid == 0u) ml_out[slot] = (prm.has_sink != 0u && sp == 0u) ? float2(sinks[head], 1.0f) : float2(-1e30f, 0.0f);
         if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = 0.0f;
         if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = 0.0f;
         return;
@@ -3596,6 +3631,7 @@ kernel void attn_splitk_p1_q8(
     const ulong row_bytes = ulong(prm.qkv_dim >> 5u) * 36ul;
     const ulong head_off = ulong(kvh_i) * ulong(nblk) * 36ul;
     float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.has_sink != 0u && sp == 0u) { cur_m = sinks[head]; cur_l = 1.0f; }
     float acc0 = 0.0f, acc1 = 0.0f;
 
     for (uint base = p_beg; base < p_end; base += 64u) {
@@ -5738,7 +5774,7 @@ fn op_access(op: &Op, pos: usize, v: &mut Vec<Acc>) -> bool {
             acc_act(v, *slot, (*n * 4) as u64, true);
             false
         }
-        Op::Act { g, u, o, n } | Op::SiluMul { g, u, o, n } => {
+        Op::Act { g, u, o, n } | Op::SiluMul { g, u, o, n } | Op::SiluMulOai { g, u, o, n } => {
             let bytes = (*n * 4) as u64;
             acc_act(v, *g, bytes, false);
             acc_act(v, *u, bytes, false);
@@ -5933,6 +5969,7 @@ impl Runtime {
                 delta_gnorm: pipe_opt(device, MSL_DELTA, "delta_gnorm_g"),
                 head_prep: pipe_opt(device, MSL_HEADPREP, "head_prep_g"),
                 silu_mul: pipe_opt(device, MSL_SMALL2, "silu_mul_g"),
+                silu_mul_oai: pipe_opt(device, MSL_SMALL2, "silu_mul_oai_g"),
                 gate_mul: pipe_opt(device, MSL_SMALL2, "gate_mul_g"),
                 scale_sigmoid: pipe_opt(device, MSL_SMALL2, "scale_sigmoid_g"),
                 fma: pipe_opt(device, MSL_SMALL2, "fma_g"),
@@ -6894,6 +6931,11 @@ impl Runtime {
                         return false;
                     }
                 }
+                Op::SiluMulOai { .. } => {
+                    if self.pipes.silu_mul_oai.is_none() {
+                        return false;
+                    }
+                }
                 Op::ScaleSigmoid { .. } => {
                     if self.pipes.scale_sigmoid.is_none() {
                         return false;
@@ -7327,7 +7369,7 @@ impl Runtime {
                 | Op::TailNorm { .. } | Op::ResNorm { .. } => {
                     cls[i] = NORM;
                 }
-                Op::Act { .. } | Op::SiluMul { .. } | Op::GateMul { .. } => {
+                Op::Act { .. } | Op::SiluMul { .. } | Op::SiluMulOai { .. } | Op::GateMul { .. } => {
                     cls[i] = ACT;
                 }
                 _ => {
@@ -7431,6 +7473,7 @@ impl Runtime {
             Op::DeltaStepB { .. } => "DeltaStepB".to_string(),
             Op::GateMul { .. } => "GateMul".to_string(),
             Op::SiluMul { .. } => "SiluMul".to_string(),
+            Op::SiluMulOai { .. } => "SiluMulOai".to_string(),
             Op::ScaleSigmoid { .. } => "ScaleSigmoid".to_string(),
             Op::Fma { .. } => "Fma".to_string(),
             Op::Zero { .. } => "Zero".to_string(),
@@ -11606,8 +11649,8 @@ kernel void moe_route1(
             Op::Rope { v, fr, heads, hd } => {
                 self.enc_rope(enc, *v, *fr, *heads, *hd, pos);
             }
-            Op::Attn { q, k, v, layer, out, heads, hd, kvh, win, scale, prep } => {
-                self.enc_attn(enc, *q, *k, *v, kv, *layer, *out, *heads, *hd, *kvh, *win, *scale, prep, pos);
+            Op::Attn { q, k, v, layer, out, heads, hd, kvh, win, scale, prep, sinks } => {
+                self.enc_attn(enc, *q, *k, *v, kv, *layer, *out, *heads, *hd, *kvh, *win, *scale, prep, sinks, pos);
             }
             Op::Chain { ba, bx, bh, wpa, wff, n, eps } => {
                 self.enc_chain(enc, *ba, *bx, *bh, *wpa, *wff, *n, *eps);
@@ -11699,6 +11742,7 @@ kernel void moe_route1(
             }
             Op::GateMul { x, gate, n } => self.enc_small2(enc, 1, *x, *gate, 0, *n, 0.0),
             Op::SiluMul { g, u, o, n } => self.enc_small2(enc, 0, *g, *u, *o, *n, 0.0),
+            Op::SiluMulOai { g, u, o, n } => self.enc_small2(enc, 5, *g, *u, *o, *n, 0.0),
             Op::ScaleSigmoid { x, logit, n } => self.enc_small2(enc, 2, *x, *logit, 0, *n, 0.0),
             Op::Fma { x, f, n, s } => self.enc_small2(enc, 3, *x, *f, 0, *n, *s),
             Op::Zero { x, n } => self.enc_small2(enc, 4, *x, 0, 0, *n, 0.0),
@@ -12266,7 +12310,7 @@ kernel void moe_route1(
     }
 
     /// Elementwise small ops: kind 0 SiluMul, 1 GateMul,
-    /// 2 ScaleSigmoid, 3 Fma, 4 Zero.
+    /// 2 ScaleSigmoid, 3 Fma, 4 Zero, 5 SiluMulOai.
     #[allow(clippy::too_many_arguments)]
     fn enc_small2(
         &self,
@@ -12289,6 +12333,18 @@ kernel void moe_route1(
                 }
                 let prm = P { n: n as u32 };
                 enc.set_compute_pipeline_state(self.pipes.silu_mul.as_ref().unwrap());
+                enc.set_buffer(0, Some(act), x);
+                enc.set_buffer(1, Some(act), f);
+                enc.set_buffer(2, Some(act), o);
+                enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+            }
+            5 => {
+                #[repr(C)]
+                struct P {
+                    n: u32,
+                }
+                let prm = P { n: n as u32 };
+                enc.set_compute_pipeline_state(self.pipes.silu_mul_oai.as_ref().unwrap());
                 enc.set_buffer(0, Some(act), x);
                 enc.set_buffer(1, Some(act), f);
                 enc.set_buffer(2, Some(act), o);
@@ -12709,6 +12765,7 @@ kernel void moe_route1(
         win: usize,
         scale: f32,
         prep: &Option<AttnPrep>,
+        sinks: &Option<TensorRef>,
         pos: usize,
     ) {
         if let Some(p) = prep {
@@ -12785,7 +12842,7 @@ kernel void moe_route1(
         let kvbuf = kv.buf.as_ref().expect("kv buffer");
         let npos = pos + 1;
         let active_len = if win != 0 && npos > win { win } else { npos };
-        let use_splitk = (kv.is_q8() || (self.splitk_on && active_len >= {
+        let use_splitk = (kv.is_q8() || sinks.is_some() || (self.splitk_on && active_len >= {
             // ROUND7 (copy-only): UNDERKEEL_SPLITK_MIN overrides the floor.
             // PHASE14: default floor 128 -> 32 (short-prompt split-K with
             // count 4 won its A/B at prompt 32, 4/5 pairs; count 1 at short
@@ -12851,6 +12908,7 @@ kernel void moe_route1(
                 scale: f32,
                 n_splits: u32,
                 nsg: u32,
+                has_sink: u32,
             }
             let sprm = SplitKP {
                 hd: hd as u32,
@@ -12862,6 +12920,7 @@ kernel void moe_route1(
                 scale,
                 n_splits,
                 nsg: (tw >> 5) as u32,
+                has_sink: sinks.is_some() as u32,
             };
             let p1 = match kv.kv_fmt {
                 KvFmt::F32 => self.pipes.attn_splitk_p1.as_ref().unwrap(),
@@ -12881,6 +12940,10 @@ kernel void moe_route1(
             enc.set_buffer(3, Some(&self.splitk_buf), 0);
             enc.set_buffer(4, Some(&self.splitk_buf), 8192);
             enc.set_bytes(5, std::mem::size_of::<SplitKP>() as u64, &sprm as *const _ as *const _);
+            // Attention sinks live in the weight arena (buffer 6); bound
+            // unconditionally (offset 0, has_sink=0) so stock split-K
+            // dispatches are unchanged in behavior.
+            enc.set_buffer(6, Some(self.arena.as_ref().expect("weight arena")), sinks.map(|s| s.off).unwrap_or(0));
             enc.dispatch_thread_groups(
                 MTLSize { width: heads as u64, height: n_splits as u64, depth: 1 },
                 MTLSize { width: tw, height: 1, depth: 1 },
@@ -13248,7 +13311,7 @@ mod kv_tests {
                 let kv = make_kv(&rt, fmt);
                 let ops = vec![
                     Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_dim: hd, rope_neox, eps: 1e-6 },
-                    Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None },
+                    Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None, sinks: None },
                 ];
                 for p in 0..10 {
                     rt.write_act(bq, &q_in);
@@ -13276,7 +13339,7 @@ mod kv_tests {
                 ];
                 let ops_both = vec![
                     Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_dim: hd, rope_neox, eps: 1e-6 },
-                    Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None },
+                    Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None, sinks: None },
                 ];
                 // Populate 0..10 into kv_shift, then shift (n_keep=2, n_discard=3 -> len 7).
                 for p in 0..10 {

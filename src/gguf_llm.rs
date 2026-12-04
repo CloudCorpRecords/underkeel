@@ -557,7 +557,9 @@ fn detect_moe(hdr: &TypedHeader, cfg: &mut LlmConfig) -> Option<MoeMeta> {
     // key is optional; llama.cpp hardcodes the flag for this architecture.
     let norm_topk = match meta("expert_weights_norm").and_then(|v| v.as_bool()) {
         Some(v) => v,
-        None => arch == "qwen3moe",
+        // gpt-oss carries no GGUF key either; llama.cpp hardcodes
+        // softmax-over-selected (== renormalized) routing for it.
+        None => arch == "qwen3moe" || arch == "gpt-oss",
     };
     let weight_scale = meta("expert_weights_scale").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
     Some(MoeMeta { n_expert, n_used, norm_topk, weight_scale })
@@ -567,7 +569,7 @@ fn is_neox_arch(arch: &str) -> bool {
     matches!(
         arch,
         "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "gemma" | "gemma2" | "gemma3" | "gemma4"
-            | "phi3" | "starcoder2" | "stablelm" | "gptneox"
+            | "phi3" | "starcoder2" | "stablelm" | "gptneox" | "gpt-oss"
     )
 }
 
@@ -663,6 +665,13 @@ struct MoeLayer {
     router_w: Option<TensorRef>,
     /// F32/F16/BF16 router, scored on the CPU. Row-major `[n_expert, hidden]`.
     router_cpu: Option<Vec<f32>>,
+    /// gpt-oss per-expert bias stacks, staged whole ([ff, n_expert] /
+    /// [hidden, n_expert] F32); expert e's vector sits at e * n floats.
+    gate_bias: Option<TensorRef>,
+    up_bias: Option<TensorRef>,
+    down_bias: Option<TensorRef>,
+    /// gpt-oss router bias [n_expert], added to the logits BEFORE top-k.
+    router_bias: Option<Vec<f32>>,
     next_norm: TensorRef,
 }
 
@@ -674,6 +683,8 @@ struct MoePlan {
     ff: usize,
     norm_topk: bool,
     weight_scale: f32,
+    /// gpt-oss experts activate with clamped SwigluOAI, not plain SwiGLU.
+    swiglu_oai: bool,
     bx: Act,
     bh: Act,
     bo: Act,
@@ -832,18 +843,37 @@ impl GgufLlm {
                 "attn_k_norm.weight",
                 "post_attention_norm.weight",
                 "post_ffw_norm.weight",
+                // gpt-oss: attention output bias + per-head attention sinks.
+                "attn_output.bias",
+                "attn_sinks.weight",
             ] {
                 let nm = format!("blk.{l}.{sfx}");
                 if hdr.tensor(&nm).is_some() {
                     add_t(&mut weight_bytes, &nm);
                 }
             }
-            add_t(&mut weight_bytes, &format!("blk.{l}.ffn_norm.weight"));
+            // gpt-oss has no ffn_norm (post_attention_norm, counted
+            // above, plays that role); every other arch requires it.
+            if hdr.tensor(&format!("blk.{l}.ffn_norm.weight")).is_some() {
+                add_t(&mut weight_bytes, &format!("blk.{l}.ffn_norm.weight"));
+            }
             if hdr.tensor(&format!("blk.{l}.ffn_gate_exps.weight")).is_some() {
                 add_t(&mut weight_bytes, &format!("blk.{l}.ffn_gate_exps.weight"));
                 add_t(&mut weight_bytes, &format!("blk.{l}.ffn_up_exps.weight"));
                 add_t(&mut weight_bytes, &format!("blk.{l}.ffn_down_exps.weight"));
                 add_t(&mut weight_bytes, &format!("blk.{l}.ffn_gate_inp.weight"));
+                for sfx in [
+                    // gpt-oss: router bias + per-expert gate/up/down biases.
+                    "ffn_gate_inp.bias",
+                    "ffn_gate_exps.bias",
+                    "ffn_up_exps.bias",
+                    "ffn_down_exps.bias",
+                ] {
+                    let nm = format!("blk.{l}.{sfx}");
+                    if hdr.tensor(&nm).is_some() {
+                        add_t(&mut weight_bytes, &nm);
+                    }
+                }
             } else {
                 if hdr.tensor(&format!("blk.{l}.ffn_gate.weight")).is_some() {
                     add_t(&mut weight_bytes, &format!("blk.{l}.ffn_gate.weight"));
@@ -1001,7 +1031,49 @@ impl GgufLlm {
             }
             v
         };
-        let fr_vec = build_rope_table(cfg.rope_base, cfg.rope_scale_global, rope_factors.as_deref());
+        // YaRN (gpt-oss): blend the inverse frequencies per ggml's
+        // rope_yarn: freq_j * (ramp_j + (1 - ramp_j) / factor), with the
+        // ramp from the correction dims of beta_fast/beta_slow. The
+        // accompanying mscale (1 + 0.1 * ln(factor)) is folded into
+        // attn_scale below (rotation is orthogonal, so the net effect
+        // on q.k is mscale^2 * scale; llama.cpp's context compensation
+        // cancels back to exactly this mscale).
+        let yarn: Option<(f64, f64, f64, f64)> = if hdr
+            .get(&format!("{}.rope.scaling.type", cfg.arch))
+            .and_then(|v| v.as_str())
+            == Some("yarn")
+        {
+            let g = |suffix: &str, dflt: f64| -> f64 {
+                hdr.get(&format!("{}.{}", cfg.arch, suffix))
+                    .and_then(|v| v.as_f64().or_else(|| v.as_u64().map(|x| x as f64)))
+                    .unwrap_or(dflt)
+            };
+            Some((
+                g("rope.scaling.factor", 1.0),
+                g("rope.scaling.original_context_length", 0.0),
+                g("rope.scaling.yarn_beta_fast", 32.0),
+                g("rope.scaling.yarn_beta_slow", 1.0),
+            ))
+        } else {
+            None
+        };
+        let fr_vec = if let Some((factor, orig_ctx, beta_fast, beta_slow)) = yarn {
+            let d = cfg.rope_dim as f64;
+            let corr_dim = |n_rot: f64| -> f64 {
+                d * (orig_ctx / (n_rot * 2.0 * std::f64::consts::PI)).ln() / (2.0 * cfg.rope_base.ln())
+            };
+            let start = corr_dim(beta_fast).floor();
+            let end = corr_dim(beta_slow).ceil();
+            let mut v = vec![0f32; hf];
+            for i in 0..rope_hf {
+                let freq = cfg.rope_base.powf(-2.0 * (i as f64) / d);
+                let ramp = 1.0 - ((i as f64 - start) / (end - start)).clamp(0.0, 1.0);
+                v[i] = (freq * (ramp + (1.0 - ramp) / factor)) as f32;
+            }
+            v
+        } else {
+            build_rope_table(cfg.rope_base, cfg.rope_scale_global, rope_factors.as_deref())
+        };
         let fr_ref = rt.stage(f32_as_bytes(&fr_vec), Fmt::F32, 1, hf as u64);
         let fr_local_ref = if cfg.arch == "gemma3" {
             let v_loc = build_rope_table(cfg.rope_base_local, 1.0, None);
@@ -1079,7 +1151,13 @@ impl GgufLlm {
             eps: cfg.eps,
         });
 
-        let attn_scale = cfg.attn_scale;
+        let attn_scale = if let Some((factor, _, _, _)) = yarn {
+            // YaRN mscale folded in squared (see the fr table note).
+            let m = 1.0 + 0.1 * factor.ln();
+            cfg.attn_scale * (m * m) as f32
+        } else {
+            cfg.attn_scale
+        };
         for l in 0..cfg.layers {
             let nm_qkv = format!("blk.{l}.attn_qkv.weight");
             let (bq_l, bk_l, bv_l) = if hdr.tensor(&nm_qkv).is_some() {
@@ -1164,17 +1242,34 @@ impl GgufLlm {
             let nk = hdr
                 .tensor(&format!("blk.{l}.attn_k_norm.weight"))
                 .map(|_| stage_vec(&mut rt, &format!("blk.{l}.attn_k_norm.weight")));
-            let w_post_attn = hdr
-                .tensor(&format!("blk.{l}.post_attention_norm.weight"))
-                .map(|_| stage_vec(&mut rt, &format!("blk.{l}.post_attention_norm.weight")));
+            // gpt-oss: post_attention_norm IS the pre-FFN norm (there is
+            // no ffn_norm tensor and no Chain-style post-attention norm).
+            // Stage it AS w_ffn_norm and never as w_post_attn, so the
+            // ResNorm below applies it exactly once.
+            let is_gptoss = cfg.arch == "gpt-oss";
+            let w_post_attn = if is_gptoss {
+                None
+            } else {
+                hdr.tensor(&format!("blk.{l}.post_attention_norm.weight"))
+                    .map(|_| stage_vec(&mut rt, &format!("blk.{l}.post_attention_norm.weight")))
+            };
             let w_post_ffn = hdr
                 .tensor(&format!("blk.{l}.post_ffw_norm.weight"))
                 .map(|_| stage_vec(&mut rt, &format!("blk.{l}.post_ffw_norm.weight")));
-            let w_ffn_norm = stage_vec(&mut rt, &format!("blk.{l}.ffn_norm.weight"));
+            let w_ffn_norm = if is_gptoss {
+                stage_vec(&mut rt, &format!("blk.{l}.post_attention_norm.weight"))
+            } else {
+                stage_vec(&mut rt, &format!("blk.{l}.ffn_norm.weight"))
+            };
+            let w_sinks = hdr
+                .tensor(&format!("blk.{l}.attn_sinks.weight"))
+                .map(|_| stage_vec(&mut rt, &format!("blk.{l}.attn_sinks.weight")));
 
             let is_local_layer = match cfg.arch.as_str() {
                 "gemma3" => (l + 1) % 6 != 0,
                 "gemma2" => l % 2 == 0,
+                // gpt-oss alternates: even layers windowed, odd full.
+                "gpt-oss" => l % 2 == 0,
                 _ => cfg.sliding_window > 0,
             };
             let layer_win = if is_local_layer && cfg.sliding_window > 0 && cfg.sliding_window < max_ctx {
@@ -1215,8 +1310,14 @@ impl GgufLlm {
                 win: layer_win,
                 scale: attn_scale,
                 prep: None,
+                sinks: w_sinks,
             });
             ops.push(Op::Matvec { w: wo, x: ba, y: bo, inn: q_dim, out: cfg.hidden, pro: Prologue::None, cap: 0.0 });
+            if hdr.tensor(&format!("blk.{l}.attn_output.bias")).is_some() {
+                // gpt-oss attention output bias (no other arch carries one).
+                let b_o = stage_vec(&mut rt, &format!("blk.{l}.attn_output.bias"));
+                ops.push(Op::AddBias { v: bo, b: b_o, n: cfg.hidden });
+            }
             if let Some(wpa) = w_post_attn {
                 // Gemma-2 / Gemma-3 post-attention RMSNorm + residual + FFN RMSNorm
                 ops.push(Op::Chain { ba: bo, bx, bh, wpa, wff: w_ffn_norm, n: cfg.hidden, eps: cfg.eps });
@@ -1231,6 +1332,18 @@ impl GgufLlm {
                 let gate = stage_expert(&mut rt, &format!("blk.{l}.ffn_gate_exps.weight"));
                 let up = stage_expert(&mut rt, &format!("blk.{l}.ffn_up_exps.weight"));
                 let down = stage_expert_down(&mut rt, &format!("blk.{l}.ffn_down_exps.weight"));
+                let gate_bias = hdr
+                    .tensor(&format!("blk.{l}.ffn_gate_exps.bias"))
+                    .map(|_| stage_vec(&mut rt, &format!("blk.{l}.ffn_gate_exps.bias")));
+                let up_bias = hdr
+                    .tensor(&format!("blk.{l}.ffn_up_exps.bias"))
+                    .map(|_| stage_vec(&mut rt, &format!("blk.{l}.ffn_up_exps.bias")));
+                let down_bias = hdr
+                    .tensor(&format!("blk.{l}.ffn_down_exps.bias"))
+                    .map(|_| stage_vec(&mut rt, &format!("blk.{l}.ffn_down_exps.bias")));
+                let router_bias = hdr
+                    .tensor(&format!("blk.{l}.ffn_gate_inp.bias"))
+                    .map(|t| read_tensor_f32(bytes, hdr.data_start, t));
                 let gin_name = format!("blk.{l}.ffn_gate_inp.weight");
                 let gin = hdr.tensor(&gin_name).unwrap_or_else(|| panic!("missing tensor {gin_name}"));
                 assert_eq!(gin.dims[0], cfg.hidden as u64, "{gin_name} input dim");
@@ -1258,6 +1371,10 @@ impl GgufLlm {
                     down,
                     router_w: Some(router_w),
                     router_cpu,
+                    gate_bias,
+                    up_bias,
+                    down_bias,
+                    router_bias,
                     next_norm,
                 });
                 layer_lo = ops.len();
@@ -1357,6 +1474,7 @@ impl GgufLlm {
                 ff: cfg.ff,
                 norm_topk: meta.norm_topk,
                 weight_scale: meta.weight_scale,
+                swiglu_oai: cfg.arch == "gpt-oss",
                 bx,
                 bh,
                 bo,
@@ -1832,7 +1950,13 @@ impl GgufLlm {
                 plan.n_used,
                 plan.norm_topk,
                 plan.weight_scale,
-                plan.layers[li].router_w.is_some(),
+                // The GPU branch reads brouter, which only the graph's
+                // router Matvec writes — and that op is only built when
+                // there is no CPU router. Prefer the CPU branch whenever
+                // a CPU router exists (F32/F16/BF16 gate_inp: Qwen3-MoE
+                // quantized routers keep the GPU branch; gpt-oss's F32
+                // router takes the CPU branch it always needed).
+                plan.layers[li].router_w.is_some() && plan.layers[li].router_cpu.is_none(),
             )
         };
         if gpu {
@@ -1858,8 +1982,16 @@ impl GgufLlm {
                 scores.resize(n_expert, 0.0);
             }
             {
-                let w = self.moe.as_ref().unwrap().layers[li].router_cpu.as_ref().unwrap();
+                let layer = &self.moe.as_ref().unwrap().layers[li];
+                let w = layer.router_cpu.as_ref().unwrap();
                 router_logits(w, &h, n_expert, hidden, &mut scores);
+                // gpt-oss: the router bias joins the logits BEFORE the
+                // top-k selection (llama.cpp gpt-oss graph).
+                if let Some(bias) = &layer.router_bias {
+                    for (s, &b) in scores.iter_mut().zip(bias.iter()) {
+                        *s += b;
+                    }
+                }
             }
             let selected = route_topk(&scores, k, norm, scale);
             let plan = self.moe.as_mut().unwrap();
@@ -1874,7 +2006,18 @@ impl GgufLlm {
         let layer = &plan.layers[li];
         let hidden = self.cfg.hidden;
         let ff = plan.ff;
-        let mut ops = Vec::with_capacity(selected.len() * 5 + 3);
+        // Per-expert slice of a staged bias stack ([n, n_expert] F32):
+        // expert e's vector begins e * n floats into the stack.
+        fn bias_slice(base: TensorRef, e: usize, n: usize) -> TensorRef {
+            TensorRef {
+                off: base.off + (e * n * 4) as u64,
+                len: (n * 4) as u64,
+                fmt: Fmt::F32,
+                rows: 1,
+                cols: n as u64,
+            }
+        }
+        let mut ops = Vec::with_capacity(selected.len() * 8 + 3);
         ops.push(Op::Zero { x: plan.bacc, n: hidden });
         for &(id, weight) in selected {
             let gate = expert_slice(layer.gate, id, ff as u64, hidden as u64);
@@ -1883,13 +2026,26 @@ impl GgufLlm {
             ops.push(Op::Matvec {
                 w: gate, x: plan.bh, y: plan.bgu, inn: hidden, out: ff, pro: Prologue::None, cap: 0.0,
             });
+            if let Some(gb) = layer.gate_bias {
+                ops.push(Op::AddBias { v: plan.bgu, b: bias_slice(gb, id, ff), n: ff });
+            }
             ops.push(Op::Matvec {
                 w: up, x: plan.bh, y: plan.bu, inn: hidden, out: ff, pro: Prologue::None, cap: 0.0,
             });
-            ops.push(Op::SiluMul { g: plan.bgu, u: plan.bu, o: plan.bm, n: ff });
+            if let Some(ub) = layer.up_bias {
+                ops.push(Op::AddBias { v: plan.bu, b: bias_slice(ub, id, ff), n: ff });
+            }
+            if plan.swiglu_oai {
+                ops.push(Op::SiluMulOai { g: plan.bgu, u: plan.bu, o: plan.bm, n: ff });
+            } else {
+                ops.push(Op::SiluMul { g: plan.bgu, u: plan.bu, o: plan.bm, n: ff });
+            }
             ops.push(Op::Matvec {
                 w: down, x: plan.bm, y: plan.bo, inn: ff, out: hidden, pro: Prologue::None, cap: 0.0,
             });
+            if let Some(db) = layer.down_bias {
+                ops.push(Op::AddBias { v: plan.bo, b: bias_slice(db, id, hidden), n: hidden });
+            }
             ops.push(Op::Fma { x: plan.bacc, f: plan.bo, n: hidden, s: weight });
         }
         ops.push(Op::ResNorm {

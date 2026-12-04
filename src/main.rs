@@ -290,6 +290,30 @@ fn main() {
             }
             eng.spec_verify_run(&prompts, k, &mode, passes, gen);
         }
+        "logitdump" => {
+            // GPT-OSS Milestone A gate harness: env-gated end to end.
+            if std::env::var("UNDERKEEL_LOGITDUMP").map(|v| v != "1").unwrap_or(true) {
+                eprintln!("logitdump requires UNDERKEEL_LOGITDUMP=1");
+                std::process::exit(1);
+            }
+            if args.len() < 5 {
+                eprintln!("Usage: underkeel logitdump <model> <tokens.txt> <out.bin>");
+                std::process::exit(1);
+            }
+            let path = resolve_local(&args[2]).unwrap_or_else(|| {
+                eprintln!("Model '{}' not found locally.", args[2]);
+                std::process::exit(1);
+            });
+            let text = std::fs::read_to_string(&args[3]).expect("read tokens file");
+            let tokens: Vec<u32> = text
+                .split_whitespace()
+                .map(|s| s.parse().expect("token id"))
+                .collect();
+            let max_ctx = (tokens.len() + 128).max(512);
+            let mut eng = UnderkeelEngine::load(&path, &args[2], max_ctx).expect("load model");
+            println!("Loaded {} (arch={})", eng.model_name, eng.arch);
+            eng.logit_dump(&tokens, &args[4]);
+        }
 
         "eval" => {
             if args.len() < 4 {
