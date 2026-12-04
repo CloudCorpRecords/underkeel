@@ -5972,8 +5972,14 @@ fn indexed_expert_msl_gsw(src: String, stride: u64, rows: u64, x_stride: u64, sl
 
 /// PHASE26: geometry for the grouped MXFP4 MoE kernels (simdgroups per
 /// threadgroup, rows per simdgroup). UNDERKEEL_MXFP4_GEO="nsg,nr"
-/// overrides the (4, 4) default for the lever-2 screen. Per-row math is
-/// independent of (nsg, nr) — see mxfp4_grp_src.
+/// overrides the default for screening. Per-row math is independent
+/// of (nsg, nr) — see mxfp4_grp_src.
+/// PHASE27: default flipped (4, 4) -> (2, 2). On the chained async
+/// path, three paired rotations (11/11 pairs positive for every
+/// sub-16-rows/TG variant) priced fewer rows per threadgroup at
+/// ~+1.5%: (2,2) paired deltas +0.84/+1.04 (median +0.94) over the
+/// (4,4) control. Phase 26's sync-path screen could not separate
+/// these cells from drift; the async path's rotations could.
 pub(crate) fn mxfp4_grp_geo() -> (usize, usize) {
     static G: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
     *G.get_or_init(|| {
@@ -5981,7 +5987,7 @@ pub(crate) fn mxfp4_grp_geo() -> (usize, usize) {
         let mut it = raw.split(',').filter_map(|s| s.trim().parse::<usize>().ok());
         match (it.next(), it.next()) {
             (Some(a), Some(b)) if (1..=8).contains(&a) && (1..=16).contains(&b) => (a, b),
-            _ => (4, 4),
+            _ => (2, 2),
         }
     })
 }
@@ -5994,6 +6000,12 @@ pub(crate) fn mxfp4_grp_geo() -> (usize, usize) {
 fn mxfp4_grp_src(rows: usize, cols: usize, nsg: usize, nr: usize, kind: u8) -> String {
     let nb = cols / 32;
     let row_bytes = nb * 17;
+    // PHASE27 (screened, REJECTED): an integer decode of this table
+    // (v = m0 for e=0, (2+m0)<<(e-1) for e>=1) is bit-exact but
+    // measured ~19% SLOWER than the select chain (49.4-50.8 vs
+    // 61.7-63.6 paired) — the uint->float conversions cost more
+    // than the selects they replaced. Do not re-attempt without a
+    // conversion-free form.
     let tab = r#"inline float keel_mxfp4_tab(uint nib) {
     uint m = nib & 7u;
     float v = m <= 4u ? float(m) : (m == 5u ? 6.0f : (m == 6u ? 8.0f : 12.0f));
