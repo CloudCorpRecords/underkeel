@@ -2108,6 +2108,40 @@ impl GgufLlm {
         }
         let t_n = toks.len();
         self.ensure_capacity(t_n);
+        // SPEC-VERIFY M2 gates (each defaults off; M1 behavior when all
+        // unset): SV_GROUP = consolidated grouped expert stage;
+        // SV_SEL = sel routing (dot2/dot2b + in-dual selection);
+        // SV_BATCH = Step 2 batch matvec for shared matrices.
+        let sv_group = std::env::var("UNDERKEEL_SV_GROUP").map(|v| v == "1").unwrap_or(false);
+        let sv_batch = std::env::var("UNDERKEEL_SV_BATCH").map(|v| v == "1").unwrap_or(false);
+        let sv_sel_req = std::env::var("UNDERKEEL_SV_SEL").map(|v| v == "1").unwrap_or(false);
+        // Sel conditions mirror decode's ROUTE_SEL gate, plus the
+        // per-row form's dot2 availability (UNDERKEEL_ROUTE2).
+        let route2_ok = std::env::var("UNDERKEEL_ROUTE2").map(|v| v != "0").unwrap_or(true);
+        let sv_sel = sv_sel_req && {
+            let plan0 = self.moe.as_ref().expect("fused MoE");
+            plan0.n_used <= 8
+                && plan0.n_expert <= 128
+                && plan0.ff % 16 == 0
+                && self.cfg.hidden % 256 == 0
+                && (sv_group || route2_ok)
+        };
+        if sv_group {
+            // Identity grouping: slots stay in (row, slot) order, so
+            // the gather/combine index maps are static for (t_n, topk)
+            // — uploaded once per call, no GPU readback, no sync.
+            let plan0 = self.moe.as_ref().expect("fused MoE");
+            let topk0 = plan0.n_used;
+            let slots0 = t_n * topk0;
+            let mut idx_f: Vec<f32> = Vec::with_capacity(slots0);
+            let mut slot_f: Vec<f32> = Vec::with_capacity(slots0);
+            for s in 0..slots0 {
+                idx_f.push(f32::from_bits((s / topk0) as u32));
+                slot_f.push(f32::from_bits(s as u32));
+            }
+            self.rt.write_act(plan0.pidx, &idx_f);
+            self.rt.write_act(plan0.pslotrow, &slot_f);
+        }
         let start_pos = self.pos;
         let hidden = self.cfg.hidden;
         let eps = self.cfg.eps;
@@ -2223,23 +2257,131 @@ impl GgufLlm {
                         }
                     }
                     let router = layer.router_w.expect("F32 router");
-                    assert!(
-                        runtime.encode_moe_route_b(
-                            enc,
-                            router.off,
-                            plan.bh,
-                            plan.prouter,
-                            plan.pbids,
-                            plan.pbscales,
-                            n_expert,
-                            hidden,
-                            topk,
-                            norm,
-                            scale,
-                            t_n,
-                        ),
-                        "spec-verify route_b failed"
-                    );
+                    let slots = t_n * topk;
+                    if sv_group && sv_sel {
+                        // Grouped sel: logits only; the grouped dual
+                        // derives ids/scales in-kernel per token.
+                        assert!(
+                            runtime.encode_moe_route_dot2b(
+                                enc,
+                                router.off,
+                                plan.bh,
+                                plan.prouter,
+                                n_expert,
+                                hidden,
+                                topk,
+                                norm,
+                                scale,
+                                t_n,
+                            ),
+                            "spec-verify dot2b failed"
+                        );
+                    } else if !sv_sel {
+                        assert!(
+                            runtime.encode_moe_route_b(
+                                enc,
+                                router.off,
+                                plan.bh,
+                                plan.prouter,
+                                plan.pbids,
+                                plan.pbscales,
+                                n_expert,
+                                hidden,
+                                topk,
+                                norm,
+                                scale,
+                                t_n,
+                            ),
+                            "spec-verify route_b failed"
+                        );
+                    }
+                    if sv_group {
+                        // SPEC-VERIFY M2 Step 1a: consolidated expert
+                        // stage — gather the rows once, then ONE dual,
+                        // ONE down, ONE combine, ONE resnorm for all
+                        // t_n * topk slots (identity grouping; the
+                        // static pidx/pslotrow were uploaded pre-submit).
+                        runtime.encode_gather_rows(enc, plan.bh, plan.pidx, plan.pgx, slots, hidden);
+                        if sv_sel {
+                            runtime.encode_q4k_dual_sel_v(
+                                enc, layer.gate.off, layer.up.off, plan.pbids, plan.pbscales,
+                                plan.prouter, plan.pgx, plan.bm, ff, hidden, slots, hidden as u64,
+                                n_expert, topk, norm, scale,
+                            );
+                        } else {
+                            runtime.encode_q4k_dual_v(
+                                enc, layer.gate.off, layer.up.off, plan.pbids, plan.pgx, plan.bm,
+                                ff, hidden, slots, hidden as u64,
+                            );
+                        }
+                        match layer.down.fmt {
+                            Fmt::Q4_K => runtime.encode_q4k_indexed(
+                                enc, layer.down.off, plan.pbids, plan.bm, plan.pgo, hidden, ff, slots, ff as u64,
+                            ),
+                            Fmt::Q6_K => runtime.encode_q6k_indexed(
+                                enc, layer.down.off, plan.pbids, plan.bm, plan.pgo, hidden, ff, slots, ff as u64,
+                                crate::keel::q6k_repack_enabled(),
+                            ),
+                            _ => unreachable!("spec-verify down fmt escaped moe_fused_ok"),
+                        }
+                        runtime.encode_bcombine(enc, plan.pgo, plan.pslotrow, plan.pbscales, plan.bo, hidden, topk, t_n);
+                        assert!(
+                            runtime.encode_resnorm_b(enc, plan.bo, plan.bx, plan.bh, layer.next_norm, hidden, eps, t_n),
+                            "spec-verify group resnorm failed"
+                        );
+                    } else if sv_sel {
+                        // SPEC-VERIFY M2 Step 1b (per-row form): dot2
+                        // per row first (logits into prouter rows),
+                        // then the sel dual per row derives that row's
+                        // selection and writes pbids/pbscales itself.
+                        for t in 0..t_n {
+                            let bh_t = plan.bh + (t * hidden * 4) as u64;
+                            let logits_t = plan.prouter + (t * n_expert * 4) as u64;
+                            assert!(
+                                runtime.encode_moe_route_dot2(
+                                    enc, router.off, bh_t, logits_t, n_expert, hidden, topk, norm, scale,
+                                ),
+                                "spec-verify dot2 failed"
+                            );
+                        }
+                        for t in 0..t_n {
+                            let bids_t = plan.pbids + (t * topk * 4) as u64;
+                            let scales_t = plan.pbscales + (t * topk * 4) as u64;
+                            let bh_t = plan.bh + (t * hidden * 4) as u64;
+                            let bm_t = plan.bm + (t * topk * ff * 4) as u64;
+                            let bo_t = plan.bo + (t * hidden * 4) as u64;
+                            let pgo_t = plan.pgo + (t * topk * hidden * 4) as u64;
+                            let logits_t = plan.prouter + (t * n_expert * 4) as u64;
+                            runtime.encode_q4k_dual_sel_indexed(
+                                enc, layer.gate.off, layer.up.off, bids_t, scales_t, logits_t,
+                                bh_t, bm_t, ff, hidden, topk, n_expert, norm, scale,
+                            );
+                            match layer.down.fmt {
+                                Fmt::Q4_K => runtime.encode_q4k_indexed(
+                                    enc, layer.down.off, bids_t, bm_t, pgo_t, hidden, ff, topk, ff as u64,
+                                ),
+                                Fmt::Q6_K => runtime.encode_q6k_indexed(
+                                    enc, layer.down.off, bids_t, bm_t, pgo_t, hidden, ff, topk, ff as u64,
+                                    crate::keel::q6k_repack_enabled(),
+                                ),
+                                _ => unreachable!("spec-verify down fmt escaped moe_fused_ok"),
+                            }
+                            runtime.encode_moe_fma0(enc, bo_t, pgo_t, scales_t, hidden, topk);
+                            runtime.encode_op(
+                                enc,
+                                &Op::ResNorm {
+                                    bf: bo_t,
+                                    bx: plan.bx + (t * hidden * 4) as u64,
+                                    bh: bh_t,
+                                    wnext: layer.next_norm,
+                                    n: hidden,
+                                    eps,
+                                },
+                                kv,
+                                start_pos + t,
+                            );
+                        }
+                    } else {
                     // Experts per row, decode-style indexed kernels, no
                     // gather/grouping: slot reads are (row, topk) pairs.
                     for t in 0..t_n {
@@ -2277,6 +2419,7 @@ impl GgufLlm {
                             start_pos + t,
                         );
                     }
+                    } // else (M1 per-row expert stage)
                 }
                 // lm_head for every position (batched indexed matvec into
                 // graph.logits rows; pz = all-zero expert ids).
