@@ -1,5 +1,5 @@
 @echo off
-rem underkeel-server.cmd — control handle for the managed Underkeel server
+rem underkeel-server.cmd -- control handle for the managed Underkeel server
 rem on Windows. The server itself is the __TASK__ scheduled task (interactive
 rem logon session; the task owns the port). This script only talks to the
 rem task scheduler; it never runs the server directly.

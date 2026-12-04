@@ -1,7 +1,7 @@
-# install.ps1 — install (or update) the managed Underkeel server on Windows.
+# install.ps1 -- install (or update) the managed Underkeel server on Windows.
 #
 # Registers one named Task Scheduler task (default TreeUnderkeelServer) in
-# the interactive logon session — the session must own the server because a
+# the interactive logon session -- the session must own the server because a
 # process started over SSH is reaped when the session ends. The task runs
 # run-server.cmd (which redirects the server's output to
 # %USERPROFILE%\.underkeel\logs\) at logon, with restart-on-failure
@@ -37,7 +37,7 @@ if (-not $BinaryPath) {
   elseif (Get-Command underkeel.exe -ErrorAction SilentlyContinue) {
     $BinaryPath = (Get-Command underkeel.exe).Source
   } else {
-    Write-Error "no underkeel binary found — build it (cargo build --release) or pass -BinaryPath"
+    Write-Error "no underkeel binary found -- build it (cargo build --release) or pass -BinaryPath"
     exit 1
   }
 }
@@ -82,7 +82,7 @@ if ($existing) {
 }
 
 if ($existing -and $actionMatches -and -not $changed) {
-  Write-Host "task $TaskName`: unchanged — already installed; the running service was left untouched."
+  Write-Host "task $TaskName`: unchanged -- already installed; the running service was left untouched."
   exit 0
 }
 
@@ -96,4 +96,4 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
 Write-Host "task $TaskName registered (bin: $BinaryPath, model: $Model, port: $Port)"
 
 Start-ScheduledTask -TaskName $TaskName
-Write-Host "task started — check: `"$CtlCmd`" status"
+Write-Host "task started -- check: `"$CtlCmd`" status"

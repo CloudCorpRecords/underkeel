@@ -1,4 +1,4 @@
-# uninstall.ps1 — remove the managed Underkeel server (Windows).
+# uninstall.ps1 -- remove the managed Underkeel server (Windows).
 # Unregisters the scheduled task and removes the generated control files.
 # Logs under %USERPROFILE%\.underkeel\logs\ are left in place.
 #
