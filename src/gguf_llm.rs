@@ -59,6 +59,19 @@ pub fn expert_gemm_override() -> i32 {
     EXPERT_GEMM_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// PHASE38: in-process override for the FA2-MMA prefill attention
+/// gate harness (-1 = env decides, 0 = forced off, 1 = forced on).
+static ATTN_FA2_OVERRIDE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_attn_fa2_override(v: i32) {
+    ATTN_FA2_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn attn_fa2_override() -> i32 {
+    ATTN_FA2_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Read-only mmap wrapper (zero extra dependencies; Unix mmap + Windows MapViewOfFile).
 struct MmapFile {
     ptr: *const u8,
@@ -2776,6 +2789,16 @@ impl GgufLlm {
         // skip the Attn dispatch / the StdPrep dispatch in submitA.
         let p38_skip_attn = std::env::var("UNDERKEEL_P38_SKIP_ATTN").is_ok();
         let p38_skip_prep = std::env::var("UNDERKEEL_P38_SKIP_PREP").is_ok();
+        // PHASE38: batched flash attention (FA2 MMA pipes) for the
+        // prefill attention core in place of scalar attn_flash_b;
+        // opt-in until gated + formal-proven. KL-class by
+        // construction (half-fragment staging). UNDERKEEL_P38_ATTN=1
+        // enables; the fagate override wins over the env.
+        let p38_attn = match attn_fa2_override() {
+            0 => false,
+            1 => true,
+            _ => std::env::var("UNDERKEEL_P38_ATTN").map(|v| v == "1").unwrap_or(false),
+        };
         let (mut t_a, mut t_g, mut t_b) = (0.0f64, 0.0f64, 0.0f64);
         // PHASE37 pricing harness (env-gated, read-only): per-layer
         // expert bucket counts for this chunk, printed once below.
@@ -2945,12 +2968,19 @@ impl GgufLlm {
                                 // for all T rows (only when the op carries
                                 // no fused prep of its own); fallback =
                                 // per-token loop.
-                                let batched = !p38_skip_attn && r10_attn_b && prep.is_none() && runtime.encode_attn_flash_b(
+                                let fa2 = !p38_skip_attn && p38_attn && prep.is_none() && t_n >= 32
+                                    && (*hd == 64 || *hd == 128) && runtime.encode_attn_fa2_mma(
                                     enc, map_off(*q, 0), kv, *layer, map_off(*out, 0),
                                     *heads, *hd, *kvh, *win, *scale, start_pos, t_n,
                                     ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
                                     ((map_off(*out, 1) - map_off(*out, 0)) / 4) as usize,
                                 );
+                                let batched = fa2 || (!p38_skip_attn && r10_attn_b && prep.is_none() && runtime.encode_attn_flash_b(
+                                    enc, map_off(*q, 0), kv, *layer, map_off(*out, 0),
+                                    *heads, *hd, *kvh, *win, *scale, start_pos, t_n,
+                                    ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
+                                    ((map_off(*out, 1) - map_off(*out, 0)) / 4) as usize,
+                                ));
                                 if p38_skip_attn {
                                     // PHASE38 pricing skip (timing bound only).
                                 } else if !batched {

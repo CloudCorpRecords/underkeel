@@ -11606,6 +11606,79 @@ kernel void moe_route_topk3_b(
         true
     }
 
+    /// PHASE38: batched flash attention (FA2 MMA pipes) for a
+    /// prefill chunk - the monolith batch executor attn_fa2_mma
+    /// kernels driven from the MoE chunk layout under the same
+    /// AttnFlashBP contract as encode_attn_flash_b. BQ=32 query
+    /// rows per threadgroup, BK=32 KV tiles, simdgroup half->float
+    /// MMA for QK^T and PV with online softmax; reads the KV cache
+    /// exactly as std_prep writes it. KL-class numerics by
+    /// construction (half-fragment staging). Returns false when no
+    /// pipe exists for this (KV format, head dim) so the caller
+    /// falls back to attn_flash_b.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_attn_fa2_mma(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        q: Act,
+        kv: &KvState,
+        layer: usize,
+        out: Act,
+        heads: usize,
+        hd: usize,
+        kvh: usize,
+        win: usize,
+        scale: f32,
+        start_pos: usize,
+        t_n: usize,
+        q_stride: usize,
+        out_stride: usize,
+    ) -> bool {
+        let pipe = match (kv.kv_fmt, hd) {
+            (KvFmt::F32, 128) => self.pipes.attn_fa2_mma_f32_128.as_ref(),
+            (KvFmt::F16, 128) => self.pipes.attn_fa2_mma_f16_128.as_ref(),
+            (KvFmt::Q8_0, 128) => self.pipes.attn_fa2_mma_q8_128.as_ref(),
+            (KvFmt::F32, 64) => self.pipes.attn_fa2_mma_f32_64.as_ref(),
+            (KvFmt::F16, 64) => self.pipes.attn_fa2_mma_f16_64.as_ref(),
+            (KvFmt::Q8_0, 64) => self.pipes.attn_fa2_mma_q8_64.as_ref(),
+            _ => None,
+        };
+        let Some(pipe) = pipe else { return false };
+        let act = self.act.as_ref().expect("act arena");
+        let kvbuf = kv.buf.as_ref().expect("kv buffer");
+        #[repr(C)]
+        struct AttnFlashBP {
+            hd: u32, qkv_dim: u32, group: u32, start_pos: u32,
+            win: u32, scale: f32, q_stride: u32, out_stride: u32,
+            k_batch: u32, tree_mask_lo: u32, tree_mask_hi: u32, _pad: u32,
+        }
+        let prm = AttnFlashBP {
+            hd: hd as u32,
+            qkv_dim: (kvh * hd) as u32,
+            group: (heads / kvh) as u32,
+            start_pos: start_pos as u32,
+            win: win as u32,
+            scale,
+            q_stride: q_stride as u32,
+            out_stride: out_stride as u32,
+            k_batch: t_n as u32,
+            tree_mask_lo: 0,
+            tree_mask_hi: 0,
+            _pad: 0,
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(act), q);
+        enc.set_buffer(1, Some(kvbuf), kv.k_off[layer]);
+        enc.set_buffer(2, Some(kvbuf), kv.v_off[layer]);
+        enc.set_buffer(3, Some(act), out);
+        enc.set_bytes(4, std::mem::size_of::<AttnFlashBP>() as u64, &prm as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: heads as u64, height: t_n.div_ceil(32) as u64, depth: 1 },
+            MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        true
+    }
+
     fn moe_silu_pipeline(&self) -> ComputePipelineState {
         if let Some(p) = self.moe_silu_pipe.borrow().clone() {
             return p;
