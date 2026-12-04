@@ -2862,18 +2862,24 @@ impl GgufLlm {
             1 => true,
             _ => std::env::var("UNDERKEEL_EXPERT_GEMM").map(|v| v != "0").unwrap_or(true),
         };
-        // PHASE39: hybrid expert split — buckets below the
-        // threshold run the indexed stage instead of the grouped
-        // GEMM (their 64-wide token tiles are mostly pad: measured
-        // fill 0.52-0.57 steady, 0.29 on the cold chunk; the
-        // indexed stage's per-row cost crosses the grouped
-        // padded-row cost at bucket ~18). Off by default until
-        // gated + formal-proven; the fagate override wins over
-        // the env. Threshold: UNDERKEEL_P39_HYBRID_T.
+        // PHASE39: hybrid expert split is the scoped MoE prefill
+        // default — buckets below the threshold run the indexed
+        // stage instead of the grouped GEMM (their 64-wide token
+        // tiles are mostly pad: measured fill 0.52-0.57 steady,
+        // 0.29 on the cold chunk; the indexed stage's per-row cost
+        // crosses the grouped padded-row cost at bucket ~18).
+        // Gate: fagate P39 PASS (argmax 2688/2688, mean KL
+        // 1.868e-6, fresh chains identical incl. the 1024/2048
+        // arms); formals n=5 702.0/710.2/692.6 vs Phase 38's
+        // 601.4/649.5/659.2. KL-class (small buckets take the
+        // indexed reduction order); UNDERKEEL_P39_HYBRID=0
+        // restores the Phase 38 config exactly; the fagate
+        // override wins over the env. Threshold:
+        // UNDERKEEL_P39_HYBRID_T (default 24).
         let p39_hybrid = match p39_hybrid_override() {
             0 => false,
             1 => true,
-            _ => std::env::var("UNDERKEEL_P39_HYBRID").map(|v| v != "0").unwrap_or(false),
+            _ => std::env::var("UNDERKEEL_P39_HYBRID").map(|v| v != "0").unwrap_or(true),
         };
         let p39_t: usize = std::env::var("UNDERKEEL_P39_HYBRID_T")
             .ok()
