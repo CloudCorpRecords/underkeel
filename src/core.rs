@@ -9942,6 +9942,119 @@ impl Runtime {
         cmd
     }
 
+    /// PHASE29 (harness-only): micro-price of the command-buffer
+    /// handoff components on this runtime, decomposed. Variants
+    /// (k buffers each, reps+1 runs, first discarded as warmup;
+    /// medians reported in µs per unit):
+    ///   E  — chained empty buffers (event wait + signal, no
+    ///        encoder): the chain's fixed per-buffer floor.
+    ///   EE — chained buffers with ONE empty compute encoder:
+    ///        E + encoder lifecycle inside a chained buffer.
+    ///   U  — unchained empty buffers committed back to back:
+    ///        E − U isolates the event wait/signal share.
+    ///   S  — k empty encoders inside ONE buffer: per-encoder
+    ///        cost with no buffer boundary at all.
+    /// GPU-timestamp handoff gaps (start[i+1] − end[i]) are
+    /// reported for E/EE/U. No model work is encoded; these are
+    /// floors the real path's per-handoff price is read against.
+    pub fn chain_probe(&mut self, k: usize, reps: usize) {
+        use metal::foreign_types::ForeignTypeRef as _;
+        fn med(v: &mut Vec<f64>) -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            if v.is_empty() { -1.0 } else { v[v.len() / 2] }
+        }
+        let wall_us = |t0: std::time::Instant| t0.elapsed().as_secs_f64() / k as f64 * 1e6;
+        // E: chained, no encoder.
+        let (mut es, mut egaps) = (Vec::new(), Vec::new());
+        for r in 0..=reps {
+            let t0 = std::time::Instant::now();
+            let mut bufs: Vec<CommandBuffer> = Vec::with_capacity(k);
+            for _ in 0..k {
+                let cmd = self.chain_cmd_begin();
+                bufs.push(self.chain_cmd_commit(cmd));
+            }
+            bufs.last().unwrap().wait_until_completed();
+            if r == 0 { continue; }
+            es.push(wall_us(t0));
+            let times: Vec<(f64, f64)> = bufs.iter().map(|b| Self::cmd_gpu_times(b)).collect();
+            let mut gaps: Vec<f64> = times
+                .windows(2)
+                .filter(|w| w[0].1 > 0.0 && w[1].0 > 0.0)
+                .map(|w| (w[1].0 - w[0].1) * 1e6)
+                .collect();
+            egaps.push(med(&mut gaps));
+        }
+        // EE: chained, one empty encoder per buffer.
+        let (mut ees, mut eegaps) = (Vec::new(), Vec::new());
+        for r in 0..=reps {
+            let t0 = std::time::Instant::now();
+            let mut bufs: Vec<CommandBuffer> = Vec::with_capacity(k);
+            for _ in 0..k {
+                let cmd = self.chain_cmd_begin();
+                {
+                    let enc = cmd.new_compute_command_encoder();
+                    enc.end_encoding();
+                }
+                bufs.push(self.chain_cmd_commit(cmd));
+            }
+            bufs.last().unwrap().wait_until_completed();
+            if r == 0 { continue; }
+            ees.push(wall_us(t0));
+            let times: Vec<(f64, f64)> = bufs.iter().map(|b| Self::cmd_gpu_times(b)).collect();
+            let mut gaps: Vec<f64> = times
+                .windows(2)
+                .filter(|w| w[0].1 > 0.0 && w[1].0 > 0.0)
+                .map(|w| (w[1].0 - w[0].1) * 1e6)
+                .collect();
+            eegaps.push(med(&mut gaps));
+        }
+        // U: unchained, no encoder.
+        let (mut us, mut ugaps) = (Vec::new(), Vec::new());
+        for r in 0..=reps {
+            let t0 = std::time::Instant::now();
+            let mut bufs: Vec<CommandBuffer> = Vec::with_capacity(k);
+            for _ in 0..k {
+                let cmd = self.queue.new_command_buffer().to_owned();
+                cmd.commit();
+                bufs.push(cmd);
+            }
+            bufs.last().unwrap().wait_until_completed();
+            if r == 0 { continue; }
+            us.push(wall_us(t0));
+            let times: Vec<(f64, f64)> = bufs.iter().map(|b| Self::cmd_gpu_times(b)).collect();
+            let mut gaps: Vec<f64> = times
+                .windows(2)
+                .filter(|w| w[0].1 > 0.0 && w[1].0 > 0.0)
+                .map(|w| (w[1].0 - w[0].1) * 1e6)
+                .collect();
+            ugaps.push(med(&mut gaps));
+        }
+        // S: one buffer, k empty encoders.
+        let mut ss = Vec::new();
+        for r in 0..=reps {
+            let t0 = std::time::Instant::now();
+            let cmd = self.queue.new_command_buffer().to_owned();
+            for _ in 0..k {
+                let enc = cmd.new_compute_command_encoder();
+                enc.end_encoding();
+            }
+            cmd.commit();
+            cmd.wait_until_completed();
+            if r == 0 { continue; }
+            ss.push(wall_us(t0));
+        }
+        println!(
+            "CHAINPROBE k={k} reps={reps} (median µs per unit): E chained-empty={:.2} (gpu-gap {:.2}) | EE chained+enc={:.2} (gpu-gap {:.2}) | U unchained-empty={:.2} (gpu-gap {:.2}) | S per-encoder-in-one-buffer={:.2}",
+            med(&mut es),
+            med(&mut egaps),
+            med(&mut ees),
+            med(&mut eegaps),
+            med(&mut us),
+            med(&mut ugaps),
+            med(&mut ss),
+        );
+    }
+
     /// PHASE27: encode_segment on the shared-event chain — commit
     /// without waiting, GPU-ordered against the previous chained
     /// buffer by the event. Returns None — encoding nothing and
