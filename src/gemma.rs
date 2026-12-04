@@ -3714,6 +3714,7 @@ fn core_stage_raw(
         crate::core::Fmt::Q5_K => 13,
         crate::core::Fmt::Q6_K => 14,
         crate::core::Fmt::Q8_0 => 8,
+        crate::core::Fmt::Mxfp4 => 39,
         crate::core::Fmt::F16 => 1,
         crate::core::Fmt::BF16 => 30,
         crate::core::Fmt::F32 => 0,
@@ -3890,7 +3891,8 @@ fn build_core_graph(m: &GemmaModel, rt: &mut crate::core::Runtime) -> Option<cra
                 kvh,
                 win: if swa { cfg.sliding_window } else { 0 },
                 scale: 1.0,
-                prep: Some(crate::core::AttnPrep { nq: n_q, nk: n_k, fr, v_from_k: !swa, eps }),
+                prep: Some(crate::core::AttnPrep { nq: n_q, nk: n_k, fr, v_from_k: !swa, eps, v_norm: true }),
+                sinks: None,
             });
         } else if use_prep {
             ops.push(Op::Prep {
@@ -3919,6 +3921,7 @@ fn build_core_graph(m: &GemmaModel, rt: &mut crate::core::Runtime) -> Option<cra
                 win: if swa { cfg.sliding_window } else { 0 },
                 scale: 1.0,
                 prep: None,
+                sinks: None,
             });
         } else {
         ops.push(Op::RmsNorm { x: lq, y: lq, w: Some(n_q), rows: cfg.heads, n: hd, eps });
@@ -3941,6 +3944,7 @@ fn build_core_graph(m: &GemmaModel, rt: &mut crate::core::Runtime) -> Option<cra
             win: if swa { cfg.sliding_window } else { 0 },
             scale: 1.0,
             prep: None,
+            sinks: None,
         });
         }
         ops.push(Op::Matvec { w: wo, x: battn, y: ba, inn: cfg.heads * hd, out: cfg.hidden, pro: Prologue::None, cap: 0.0 });

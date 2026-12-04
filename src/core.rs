@@ -50,6 +50,9 @@ pub enum Fmt {
     Q5_K,
     Q6_K,
     Q8_0,
+    /// GGUF MXFP4 (dtype 39): 17 bytes per 32 elements (E8M0 scale
+    /// byte + 16 packed FP4 nibble bytes). gpt-oss expert weights.
+    Mxfp4,
     F16,
     BF16,
     F32,
@@ -131,6 +134,10 @@ pub struct AttnPrep {
     /// reads the K slot as V).
     pub v_from_k: bool,
     pub eps: f32,
+    /// ROUND6 (copy-only): false for archs whose V is used raw
+    /// (qwen3/qwen3moe): the prep kernel copies V instead of applying
+    /// gemma's weightless RMSNorm. True preserves gemma behaviour.
+    pub v_norm: bool,
 }
 
 /// One scheduled operation. All tensor references, shapes and scales
@@ -177,6 +184,11 @@ pub enum Op {
         win: usize,
         scale: f32,
         prep: Option<AttnPrep>,
+        /// Attention sinks (gpt-oss): per-head logit added to the
+        /// softmax denominator with zero value contribution. When set,
+        /// enc_attn forces the split-K path (split 0 seeds its online
+        /// softmax state with the sink); stock ops carry None.
+        sinks: Option<TensorRef>,
     },
     /// Post-attention RMSNorm (in place) + residual add + FFN RMSNorm,
     /// one dispatch (phase-5 fusion, re-homed as a generic op).
@@ -429,6 +441,16 @@ pub enum Op {
     },
     /// o[i] = silu(g[i]) * u[i] (SwiGLU activation).
     SiluMul {
+        g: Act,
+        u: Act,
+        o: Act,
+        n: usize,
+    },
+    /// o[i] = silu_oai(g[i]) * (u[i] + 1) with clamped SwigluOAI
+    /// (gpt-oss): x = min(g, 7) (upper clamp only), y = clamp(u, -7, 7),
+    /// o = (x / (1 + exp(-1.702 * x))) * (y + 1). Arch-gated: only
+    /// gpt-oss graphs carry this op.
+    SiluMulOai {
         g: Act,
         u: Act,
         o: Act,
@@ -933,7 +955,7 @@ const MSL_ATTN_PREP: &str = r#"
 using namespace metal;
 struct AttnPrepP {
     uint pos; uint npos; uint hd; uint group; uint kvh; uint qkv_dim;
-    uint win; float scale; uint v_from_k; float eps;
+    uint win; float scale; uint v_from_k; float eps; uint v_norm;
 };
 // one simd+threadgroup reduction of a per-thread partial into
 // bc[0], using red[] scratch; all 256 threads participate.
@@ -998,6 +1020,10 @@ kernel void attn_prep_g(
     // when the layer aliases V=K (pre-norm, pre-RoPE values).
     if (prm.v_from_k != 0) {
         prep_row(k + kv * prm.hd, nullptr, false, vp, nullptr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
+    } else if (prm.v_norm == 0) {
+        // ROUND6 (copy-only): raw V, no norm (qwen3/qwen3moe).
+        for (uint d = tid; d < prm.hd; d += nt) vp[d] = v[kv * prm.hd + d];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
         prep_row(v + kv * prm.hd, nullptr, false, vp, nullptr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
     }
@@ -1131,7 +1157,7 @@ kernel void attn_g_f16(
 }
 struct AttnPrepF16P {
     uint pos; uint npos; uint hd; uint group; uint kvh; uint qkv_dim;
-    uint win; float scale; uint v_from_k; float eps;
+    uint win; float scale; uint v_from_k; float eps; uint v_norm;
 };
 inline void tg_reduce_sum16(threadgroup float* red, threadgroup float* bc, float v, uint tid) {
     float g = simd_sum(v);
@@ -1190,6 +1216,10 @@ kernel void attn_prep_g_f16(
     prep_row16(k + kv * prm.hd, nk, true, kp, fr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
     if (prm.v_from_k != 0) {
         prep_row16(k + kv * prm.hd, nullptr, false, vp, nullptr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
+    } else if (prm.v_norm == 0) {
+        // ROUND6 (copy-only): raw V, no norm (qwen3/qwen3moe).
+        for (uint d = tid; d < prm.hd; d += nt) vp[d] = v[kv * prm.hd + d];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
         prep_row16(v + kv * prm.hd, nullptr, false, vp, nullptr, prm.eps, prm.hd, prm.pos, tid, nt, red, bc);
     }
@@ -2138,6 +2168,19 @@ kernel void silu_mul_g(
 {
     if (tid < prm.n) { float x = g[tid]; o[tid] = (x / (1.0f + exp(-x))) * u[tid]; }
 }
+kernel void silu_mul_oai_g(
+    device const float* g [[buffer(0)]],
+    device const float* u [[buffer(1)]],
+    device float* o [[buffer(2)]],
+    constant N1P& prm [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < prm.n) {
+        float x = min(g[tid], 7.0f);
+        float y = clamp(u[tid], -7.0f, 7.0f);
+        o[tid] = (x / (1.0f + exp(-1.702f * x))) * (y + 1.0f);
+    }
+}
 kernel void gate_mul_g(
     device float* x [[buffer(0)]],
     device const float* gate [[buffer(1)]],
@@ -2208,6 +2251,7 @@ struct Pipes {
     delta_gnorm: Option<ComputePipelineState>,
     head_prep: Option<ComputePipelineState>,
     silu_mul: Option<ComputePipelineState>,
+    silu_mul_oai: Option<ComputePipelineState>,
     gate_mul: Option<ComputePipelineState>,
     scale_sigmoid: Option<ComputePipelineState>,
     fma: Option<ComputePipelineState>,
@@ -2258,6 +2302,12 @@ struct Pipes {
     attn_splitk_p1: Option<ComputePipelineState>,
     attn_splitk_p1_f16: Option<ComputePipelineState>,
     attn_splitk_p1_q8: Option<ComputePipelineState>,
+    attn_fa_p1: Option<ComputePipelineState>,
+    attn_fa_p1_f16: Option<ComputePipelineState>,
+    attn_fa3_p1: Option<ComputePipelineState>,
+    attn_fa3_p1_f16: Option<ComputePipelineState>,
+    attn_fa3_direct: Option<ComputePipelineState>,
+    attn_fa3_direct_f16: Option<ComputePipelineState>,
     attn_splitk_p2: Option<ComputePipelineState>,
     attn_flash_b: Option<ComputePipelineState>,
     attn_flash_b_f16: Option<ComputePipelineState>,
@@ -3077,6 +3127,8 @@ struct SplitKP {
     uint win;
     float scale;
     uint n_splits;
+    uint nsg;
+    uint has_sink;
 };
 
 struct AttnFlashBP {
@@ -3101,6 +3153,7 @@ kernel void attn_splitk_p1(
     device float2* ml_out [[buffer(3)]],
     device float* o_out [[buffer(4)]],
     constant SplitKP& prm [[buffer(5)]],
+    device const float* sinks [[buffer(6)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tid2 [[thread_position_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -3114,7 +3167,7 @@ kernel void attn_splitk_p1(
     uint p_end = min(p_beg + chunk, prm.npos);
     uint slot = head * prm.n_splits + sp;
     if (p_beg >= p_end) {
-        if (tid == 0u) ml_out[slot] = float2(-1e30f, 0.0f);
+        if (tid == 0u) ml_out[slot] = (prm.has_sink != 0u && sp == 0u) ? float2(sinks[head], 1.0f) : float2(-1e30f, 0.0f);
         if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = 0.0f;
         if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = 0.0f;
         return;
@@ -3132,11 +3185,12 @@ kernel void attn_splitk_p1(
     const uint kvh_off = kvh_i * prm.hd;
     const ulong qstride = ulong(prm.qkv_dim);
     float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.has_sink != 0u && sp == 0u) { cur_m = sinks[head]; cur_l = 1.0f; }
     float acc0 = 0.0f, acc1 = 0.0f;
 
     for (uint base = p_beg; base < p_end; base += 64u) {
         uint tlen = min(64u, p_end - base);
-        for (uint t = sg; t < tlen; t += 8u) {
+        for (uint t = sg; t < tlen; t += prm.nsg) {
             device const float4* ks4 = (device const float4*)(kc + ulong(base + t) * qstride + kvh_off);
             threadgroup const float4* qs4 = (threadgroup const float4*)qsh;
             float s = 0.0f;
@@ -3157,6 +3211,10 @@ kernel void attn_splitk_p1(
         float wv = (tid < tlen) ? exp(scores[tid] - new_m) : 0.0f;
         if (tid < tlen) scores[tid] = wv;
         float sl = simd_sum(wv);
+        // ROUND12 fix: all threads must finish reading red[] for
+        // tile_m before lane 0 overwrites it with the tile_l partials
+        // (missing barrier = the batched-flash nondeterminism).
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0u && sg < 2u) red[sg] = sl;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tile_l = red[0] + red[1];
@@ -3197,6 +3255,7 @@ kernel void attn_splitk_p1_f16(
     device float2* ml_out [[buffer(3)]],
     device float* o_out [[buffer(4)]],
     constant SplitKP& prm [[buffer(5)]],
+    device const float* sinks [[buffer(6)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tid2 [[thread_position_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -3210,7 +3269,7 @@ kernel void attn_splitk_p1_f16(
     uint p_end = min(p_beg + chunk, prm.npos);
     uint slot = head * prm.n_splits + sp;
     if (p_beg >= p_end) {
-        if (tid == 0u) ml_out[slot] = float2(-1e30f, 0.0f);
+        if (tid == 0u) ml_out[slot] = (prm.has_sink != 0u && sp == 0u) ? float2(sinks[head], 1.0f) : float2(-1e30f, 0.0f);
         if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = 0.0f;
         if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = 0.0f;
         return;
@@ -3228,6 +3287,7 @@ kernel void attn_splitk_p1_f16(
     const uint kvh_off = kvh_i * prm.hd;
     const ulong qstride = ulong(prm.qkv_dim);
     float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.has_sink != 0u && sp == 0u) { cur_m = sinks[head]; cur_l = 1.0f; }
     float acc0 = 0.0f, acc1 = 0.0f;
 
     for (uint base = p_beg; base < p_end; base += 64u) {
@@ -3253,6 +3313,10 @@ kernel void attn_splitk_p1_f16(
         float wv = (tid < tlen) ? exp(scores[tid] - new_m) : 0.0f;
         if (tid < tlen) scores[tid] = wv;
         float sl = simd_sum(wv);
+        // ROUND12 fix: all threads must finish reading red[] for
+        // tile_m before lane 0 overwrites it with the tile_l partials
+        // (missing barrier = the batched-flash nondeterminism).
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0u && sg < 2u) red[sg] = sl;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tile_l = red[0] + red[1];
@@ -3391,6 +3455,10 @@ kernel void attn_flash_b(
         float wv = (tid < tlen && scores[tid] > -1e29f) ? exp(scores[tid] - new_m) : 0.0f;
         if (tid < tlen) scores[tid] = wv;
         float sl = simd_sum(wv);
+        // ROUND12 fix: all threads must finish reading red[] for
+        // tile_m before lane 0 overwrites it with the tile_l partials
+        // (missing barrier = the batched-flash nondeterminism).
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0u && sg < 2u) red[sg] = sl;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tile_l = red[0] + red[1];
@@ -3492,6 +3560,10 @@ kernel void attn_flash_b_f16(
         float wv = (tid < tlen && scores[tid] > -1e29f) ? exp(scores[tid] - new_m) : 0.0f;
         if (tid < tlen) scores[tid] = wv;
         float sl = simd_sum(wv);
+        // ROUND12 fix: all threads must finish reading red[] for
+        // tile_m before lane 0 overwrites it with the tile_l partials
+        // (missing barrier = the batched-flash nondeterminism).
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0u && sg < 2u) red[sg] = sl;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tile_l = red[0] + red[1];
@@ -3526,10 +3598,165 @@ kernel void attn_flash_b_f16(
     if (tid + 256u < prm.hd) os[tid + 256u] = acc1 * inv_l;
 }
 
-kernel void attn_splitk_p1_q8(
+
+// PHASE21: fused flash-style decode attention (KL-class config,
+// UNDERKEEL_FA_DECODE). One simdgroup per (head, split); each lane
+// owns hd/32 contiguous dims; K/V rows stream coalesced, one
+// position at a time, under an online (streaming) softmax — no
+// tile barriers, no score materialization, no per-position
+// threadgroup traffic. Writes the SAME partial contract as
+// attn_splitk_p1 (ml = (m, l); o = unnormalized acc per
+// (head, split) slot) so attn_splitk_p2 merges it unchanged.
+// Accumulation order differs from split-K by design: this path is
+// KL-class, never bit-exact, and exists only behind the Phase 21
+// gate (fagate). hd must be divisible by 32 (encoder-gated).
+kernel void attn_fa_p1(
     device const float* q [[buffer(0)]],
-    device const uchar* kc [[buffer(1)]],
-    device const uchar* vc [[buffer(2)]],
+    device const float* kc [[buffer(1)]],
+    device const float* vc [[buffer(2)]],
+    device float2* ml_out [[buffer(3)]],
+    device float* o_out [[buffer(4)]],
+    constant SplitKP& prm [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, sp = tg.y;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint total_len = prm.npos - win_start;
+    uint chunk = (total_len + prm.n_splits - 1u) / prm.n_splits;
+    uint p_beg = win_start + sp * chunk;
+    uint p_end = min(p_beg + chunk, prm.npos);
+    uint slot = head * prm.n_splits + sp;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        // Fast path (the campaign models): 4 dims/lane, float4 rows.
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = p_beg; p < p_end; p++) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = *(device const float4*)(kc + ro);
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = *(device const float4*)(vc + ro);
+            acc = acc * alpha + w * v4;
+        }
+        if (lane == 0u) ml_out[slot] = float2(cur_m, cur_l);
+        *(device float4*)(o_out + ulong(slot) * prm.hd + lane * 4u) = acc;
+        return;
+    }
+    const uint D = prm.hd >> 5u;
+    const uint d0 = lane * D;
+    float qv[16];
+    float acc[16];
+    device const float* qs = q + ulong(head) * prm.hd + d0;
+    for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+    for (uint p = p_beg; p < p_end; p++) {
+        ulong ro = ulong(p) * qstride + kvh_off + d0;
+        device const float* kp = kc + ro;
+        float s = 0.0f;
+        for (uint j = 0u; j < D; j++) s += qv[j] * kp[j];
+        s = simd_sum(s) * prm.scale;
+        float nm = max(cur_m, s);
+        float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+        float w = exp(s - nm);
+        cur_l = cur_l * alpha + w;
+        cur_m = nm;
+        device const float* vp = vc + ro;
+        for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * vp[j];
+    }
+    if (lane == 0u) ml_out[slot] = float2(cur_m, cur_l);
+    device float* os = o_out + ulong(slot) * prm.hd + d0;
+    for (uint j = 0u; j < D; j++) os[j] = acc[j];
+}
+
+kernel void attn_fa_p1_f16(
+    device const float* q [[buffer(0)]],
+    device const half* kc [[buffer(1)]],
+    device const half* vc [[buffer(2)]],
+    device float2* ml_out [[buffer(3)]],
+    device float* o_out [[buffer(4)]],
+    constant SplitKP& prm [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, sp = tg.y;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint total_len = prm.npos - win_start;
+    uint chunk = (total_len + prm.n_splits - 1u) / prm.n_splits;
+    uint p_beg = win_start + sp * chunk;
+    uint p_end = min(p_beg + chunk, prm.npos);
+    uint slot = head * prm.n_splits + sp;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = p_beg; p < p_end; p++) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = float4(*(device const half4*)(kc + ro));
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = float4(*(device const half4*)(vc + ro));
+            acc = acc * alpha + w * v4;
+        }
+        if (lane == 0u) ml_out[slot] = float2(cur_m, cur_l);
+        *(device float4*)(o_out + ulong(slot) * prm.hd + lane * 4u) = acc;
+        return;
+    }
+    const uint D = prm.hd >> 5u;
+    const uint d0 = lane * D;
+    float qv[16];
+    float acc[16];
+    device const float* qs = q + ulong(head) * prm.hd + d0;
+    for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+    for (uint p = p_beg; p < p_end; p++) {
+        ulong ro = ulong(p) * qstride + kvh_off + d0;
+        device const half* kp = kc + ro;
+        float s = 0.0f;
+        for (uint j = 0u; j < D; j++) s += qv[j] * float(kp[j]);
+        s = simd_sum(s) * prm.scale;
+        float nm = max(cur_m, s);
+        float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+        float w = exp(s - nm);
+        cur_l = cur_l * alpha + w;
+        cur_m = nm;
+        device const half* vp = vc + ro;
+        for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * float(vp[j]);
+    }
+    if (lane == 0u) ml_out[slot] = float2(cur_m, cur_l);
+    device float* os = o_out + ulong(slot) * prm.hd + d0;
+    for (uint j = 0u; j < D; j++) os[j] = acc[j];
+}
+
+// PHASE22: FA decode v3 — stock split-K p1's parallel shape
+// (nsg simdgroups per (head, split) threadgroup) carrying
+// per-simdgroup ONLINE softmax state, no score materialization.
+// Simdgroup sg streams positions p_beg+sg, +nsg, ... of the
+// split chunk through the v1 online loop (chain = chunk/nsg;
+// nsg x v1's simdgroups in flight); at chunk end the nsg
+// per-simdgroup (m, l, acc) triples merge in threadgroup memory
+// with the same log-sum-exp reweighting attn_splitk_p2 performs
+// across splits, and the merged triple lands in the SAME
+// (head, split) partial slot, so p2 merges it unchanged.
+// KL-class (accumulation order), fagate-gated. Encoder-gated to
+// hd%32==0 && hd<=256; Q8 KV keeps split-K.
+kernel void attn_fa3_p1(
+    device const float* q [[buffer(0)]],
+    device const float* kc [[buffer(1)]],
+    device const float* vc [[buffer(2)]],
     device float2* ml_out [[buffer(3)]],
     device float* o_out [[buffer(4)]],
     constant SplitKP& prm [[buffer(5)]],
@@ -3545,8 +3772,364 @@ kernel void attn_splitk_p1_q8(
     uint p_beg = win_start + sp * chunk;
     uint p_end = min(p_beg + chunk, prm.npos);
     uint slot = head * prm.n_splits + sp;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    const uint nsg = prm.nsg;
+    threadgroup float4 tg_acc[512]; // [sg][hd] partial O (hd <= 256)
+    threadgroup float2 tg_ml[8];
+    threadgroup float* ta = (threadgroup float*)tg_acc;
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = p_beg + sg; p < p_end; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = *(device const float4*)(kc + ro);
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = *(device const float4*)(vc + ro);
+            acc = acc * alpha + w * v4;
+        }
+        tg_acc[sg * 32u + lane] = acc;
+    } else {
+        const uint D = prm.hd >> 5u;
+        const uint d0 = lane * D;
+        float qv[8];
+        float acc[8];
+        device const float* qs = q + ulong(head) * prm.hd + d0;
+        for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+        for (uint p = p_beg + sg; p < p_end; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + d0;
+            device const float* kp = kc + ro;
+            float s = 0.0f;
+            for (uint j = 0u; j < D; j++) s += qv[j] * kp[j];
+            s = simd_sum(s) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            device const float* vp = vc + ro;
+            for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * vp[j];
+        }
+        for (uint j = 0u; j < D; j++) ta[sg * prm.hd + d0 + j] = acc[j];
+    }
+    if (lane == 0u) tg_ml[sg] = float2(cur_m, cur_l);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mg = -1e30f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        if (ml.y > 0.0f) mg = max(mg, ml.x);
+    }
+    float wgt[8];
+    float lg = 0.0f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        wgt[s2] = (ml.y > 0.0f) ? exp(ml.x - mg) : 0.0f;
+        lg += ml.y * wgt[s2];
+    }
+    const uint tdim = nsg << 5u;
+    for (uint d = tid; d < prm.hd; d += tdim) {
+        float a = 0.0f;
+        for (uint s2 = 0u; s2 < nsg; s2++) a += ta[s2 * prm.hd + d] * wgt[s2];
+        o_out[ulong(slot) * prm.hd + d] = a;
+    }
+    if (tid == 0u) ml_out[slot] = float2(mg, lg);
+}
+
+kernel void attn_fa3_p1_f16(
+    device const float* q [[buffer(0)]],
+    device const half* kc [[buffer(1)]],
+    device const half* vc [[buffer(2)]],
+    device float2* ml_out [[buffer(3)]],
+    device float* o_out [[buffer(4)]],
+    constant SplitKP& prm [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, sp = tg.y, tid = tid2.x;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint total_len = prm.npos - win_start;
+    uint chunk = (total_len + prm.n_splits - 1u) / prm.n_splits;
+    uint p_beg = win_start + sp * chunk;
+    uint p_end = min(p_beg + chunk, prm.npos);
+    uint slot = head * prm.n_splits + sp;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    const uint nsg = prm.nsg;
+    threadgroup float4 tg_acc[512]; // [sg][hd] partial O (hd <= 256)
+    threadgroup float2 tg_ml[8];
+    threadgroup float* ta = (threadgroup float*)tg_acc;
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = p_beg + sg; p < p_end; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = float4(*(device const half4*)(kc + ro));
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = float4(*(device const half4*)(vc + ro));
+            acc = acc * alpha + w * v4;
+        }
+        tg_acc[sg * 32u + lane] = acc;
+    } else {
+        const uint D = prm.hd >> 5u;
+        const uint d0 = lane * D;
+        float qv[8];
+        float acc[8];
+        device const float* qs = q + ulong(head) * prm.hd + d0;
+        for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+        for (uint p = p_beg + sg; p < p_end; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + d0;
+            device const half* kp = kc + ro;
+            float s = 0.0f;
+            for (uint j = 0u; j < D; j++) s += qv[j] * float(kp[j]);
+            s = simd_sum(s) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            device const half* vp = vc + ro;
+            for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * float(vp[j]);
+        }
+        for (uint j = 0u; j < D; j++) ta[sg * prm.hd + d0 + j] = acc[j];
+    }
+    if (lane == 0u) tg_ml[sg] = float2(cur_m, cur_l);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mg = -1e30f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        if (ml.y > 0.0f) mg = max(mg, ml.x);
+    }
+    float wgt[8];
+    float lg = 0.0f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        wgt[s2] = (ml.y > 0.0f) ? exp(ml.x - mg) : 0.0f;
+        lg += ml.y * wgt[s2];
+    }
+    const uint tdim = nsg << 5u;
+    for (uint d = tid; d < prm.hd; d += tdim) {
+        float a = 0.0f;
+        for (uint s2 = 0u; s2 < nsg; s2++) a += ta[s2 * prm.hd + d] * wgt[s2];
+        o_out[ulong(slot) * prm.hd + d] = a;
+    }
+    if (tid == 0u) ml_out[slot] = float2(mg, lg);
+}
+
+// PHASE23: FA decode v3 DIRECT-OUTPUT for short lengths
+// (UNDERKEEL_FA_DECODE=4, active_len <= cutoff). One threadgroup
+// per head runs the v3 shape over the FULL active range — no
+// split dimension, no partial buffer, no attn_splitk_p2 dispatch:
+// the threadgroup merge writes the NORMALIZED output directly
+// (p2's final operation internalized: out = merged_acc / l).
+// Removes the p2 dispatch and the splitk_buf round-trip at short
+// lengths, where Phase 22 priced p2 at ~0.14-0.16 ms/tok.
+// Accumulation order differs from the split path by design (one
+// merge level fewer): KL-class, fagate-gated under mode 4.
+// Encoder-gated to hd%32==0 && hd<=256, F32/F16 KV only.
+kernel void attn_fa3_direct(
+    device const float* q [[buffer(0)]],
+    device const float* kc [[buffer(1)]],
+    device const float* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant SplitKP& prm [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, tid = tid2.x;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    const uint nsg = prm.nsg;
+    threadgroup float4 tg_acc[512]; // [sg][hd] partial O (hd <= 256)
+    threadgroup float2 tg_ml[8];
+    threadgroup float* ta = (threadgroup float*)tg_acc;
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = win_start + sg; p < prm.npos; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = *(device const float4*)(kc + ro);
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = *(device const float4*)(vc + ro);
+            acc = acc * alpha + w * v4;
+        }
+        tg_acc[sg * 32u + lane] = acc;
+    } else {
+        const uint D = prm.hd >> 5u;
+        const uint d0 = lane * D;
+        float qv[8];
+        float acc[8];
+        device const float* qs = q + ulong(head) * prm.hd + d0;
+        for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+        for (uint p = win_start + sg; p < prm.npos; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + d0;
+            device const float* kp = kc + ro;
+            float s = 0.0f;
+            for (uint j = 0u; j < D; j++) s += qv[j] * kp[j];
+            s = simd_sum(s) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            device const float* vp = vc + ro;
+            for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * vp[j];
+        }
+        for (uint j = 0u; j < D; j++) ta[sg * prm.hd + d0 + j] = acc[j];
+    }
+    if (lane == 0u) tg_ml[sg] = float2(cur_m, cur_l);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mg = -1e30f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        if (ml.y > 0.0f) mg = max(mg, ml.x);
+    }
+    float wgt[8];
+    float lg = 0.0f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        wgt[s2] = (ml.y > 0.0f) ? exp(ml.x - mg) : 0.0f;
+        lg += ml.y * wgt[s2];
+    }
+    float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+    const uint tdim = nsg << 5u;
+    for (uint d = tid; d < prm.hd; d += tdim) {
+        float a = 0.0f;
+        for (uint s2 = 0u; s2 < nsg; s2++) a += ta[s2 * prm.hd + d] * wgt[s2];
+        out[ulong(head) * prm.hd + d] = a * inv_l;
+    }
+}
+
+kernel void attn_fa3_direct_f16(
+    device const float* q [[buffer(0)]],
+    device const half* kc [[buffer(1)]],
+    device const half* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant SplitKP& prm [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, tid = tid2.x;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    const uint nsg = prm.nsg;
+    threadgroup float4 tg_acc[512]; // [sg][hd] partial O (hd <= 256)
+    threadgroup float2 tg_ml[8];
+    threadgroup float* ta = (threadgroup float*)tg_acc;
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = win_start + sg; p < prm.npos; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = float4(*(device const half4*)(kc + ro));
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = float4(*(device const half4*)(vc + ro));
+            acc = acc * alpha + w * v4;
+        }
+        tg_acc[sg * 32u + lane] = acc;
+    } else {
+        const uint D = prm.hd >> 5u;
+        const uint d0 = lane * D;
+        float qv[8];
+        float acc[8];
+        device const float* qs = q + ulong(head) * prm.hd + d0;
+        for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+        for (uint p = win_start + sg; p < prm.npos; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + d0;
+            device const half* kp = kc + ro;
+            float s = 0.0f;
+            for (uint j = 0u; j < D; j++) s += qv[j] * float(kp[j]);
+            s = simd_sum(s) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            device const half* vp = vc + ro;
+            for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * float(vp[j]);
+        }
+        for (uint j = 0u; j < D; j++) ta[sg * prm.hd + d0 + j] = acc[j];
+    }
+    if (lane == 0u) tg_ml[sg] = float2(cur_m, cur_l);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mg = -1e30f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        if (ml.y > 0.0f) mg = max(mg, ml.x);
+    }
+    float wgt[8];
+    float lg = 0.0f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        wgt[s2] = (ml.y > 0.0f) ? exp(ml.x - mg) : 0.0f;
+        lg += ml.y * wgt[s2];
+    }
+    float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+    const uint tdim = nsg << 5u;
+    for (uint d = tid; d < prm.hd; d += tdim) {
+        float a = 0.0f;
+        for (uint s2 = 0u; s2 < nsg; s2++) a += ta[s2 * prm.hd + d] * wgt[s2];
+        out[ulong(head) * prm.hd + d] = a * inv_l;
+    }
+}
+
+kernel void attn_splitk_p1_q8(
+    device const float* q [[buffer(0)]],
+    device const uchar* kc [[buffer(1)]],
+    device const uchar* vc [[buffer(2)]],
+    device float2* ml_out [[buffer(3)]],
+    device float* o_out [[buffer(4)]],
+    constant SplitKP& prm [[buffer(5)]],
+    device const float* sinks [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, sp = tg.y, tid = tid2.x;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint total_len = prm.npos - win_start;
+    uint chunk = (total_len + prm.n_splits - 1u) / prm.n_splits;
+    uint p_beg = win_start + sp * chunk;
+    uint p_end = min(p_beg + chunk, prm.npos);
+    uint slot = head * prm.n_splits + sp;
     if (p_beg >= p_end) {
-        if (tid == 0u) ml_out[slot] = float2(-1e30f, 0.0f);
+        if (tid == 0u) ml_out[slot] = (prm.has_sink != 0u && sp == 0u) ? float2(sinks[head], 1.0f) : float2(-1e30f, 0.0f);
         if (tid < prm.hd) o_out[ulong(slot) * prm.hd + tid] = 0.0f;
         if (tid + 256u < prm.hd) o_out[ulong(slot) * prm.hd + tid + 256u] = 0.0f;
         return;
@@ -3564,6 +4147,7 @@ kernel void attn_splitk_p1_q8(
     const ulong row_bytes = ulong(prm.qkv_dim >> 5u) * 36ul;
     const ulong head_off = ulong(kvh_i) * ulong(nblk) * 36ul;
     float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.has_sink != 0u && sp == 0u) { cur_m = sinks[head]; cur_l = 1.0f; }
     float acc0 = 0.0f, acc1 = 0.0f;
 
     for (uint base = p_beg; base < p_end; base += 64u) {
@@ -3593,6 +4177,10 @@ kernel void attn_splitk_p1_q8(
         float wv = (tid < tlen) ? exp(scores[tid] - new_m) : 0.0f;
         if (tid < tlen) scores[tid] = wv;
         float sl = simd_sum(wv);
+        // ROUND12 fix: all threads must finish reading red[] for
+        // tile_m before lane 0 overwrites it with the tile_l partials
+        // (missing barrier = the batched-flash nondeterminism).
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0u && sg < 2u) red[sg] = sl;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tile_l = red[0] + red[1];
@@ -3700,6 +4288,10 @@ kernel void attn_flash_b_q8(
         float wv = (tid < tlen && scores[tid] > -1e29f) ? exp(scores[tid] - new_m) : 0.0f;
         if (tid < tlen) scores[tid] = wv;
         float sl = simd_sum(wv);
+        // ROUND12 fix: all threads must finish reading red[] for
+        // tile_m before lane 0 overwrites it with the tile_l partials
+        // (missing barrier = the batched-flash nondeterminism).
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0u && sg < 2u) red[sg] = sl;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tile_l = red[0] + red[1];
@@ -4931,10 +5523,53 @@ pub struct Runtime {
     keel_q4_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_q6k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u32, usize, bool, bool), ComputePipelineState>>,
     keel_q4k_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q4k_geo_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), ComputePipelineState>>, // ROUND15: per-(out,inn,nsg,nr) Q4_K geometry-variant pipelines
+    keel_qkv_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), ComputePipelineState>>, // ROUND12: lazy per-(qk_rows,v_rows,inn) fused QKV pipelines
+    keel_q4k_id_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
+    keel_q6k_id_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
+    keel_q5k_id_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
+    keel_q4k_dual_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
+    keel_q8_0_id_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
+    keel_q6k_vec_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u32), ComputePipelineState>>, // ROUND8 vec variant
+    keel_q6k_id_vec_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>, // ROUND8 vec variant
+    keel_q6k_id_rpt_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>, // ROUND8 rpt4 variant
+    keel_q6k_id_fma_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>, // ROUND11 fma variant
+    keel_q6k_id_tpk_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>, // ROUND14 transposed-layout (repack) variant
+    keel_q6k_id_gsw_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, usize), ComputePipelineState>>, // ROUND13 gsw variant
+    keel_q6k_id_gpf_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>, // ROUND13 gpf variant
+    keel_q4k_dual_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q4k_dual_sel_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q4k_dual_sel_wide_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q4k_idx3_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
+    keel_q4k_dual_v_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
+    keel_q4k_dual_sel_v_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, usize), ComputePipelineState>>,
+    keel_q4k_grp_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_grp_b_pipes: std::cell::RefCell<std::collections::HashMap<(u8, usize, usize, u32), ComputePipelineState>>, // PHASE37: grouped-expert DIRECT_B MMA pipes, per (fmt tag, out, inn, cap bits)
+    keel_q4k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q6k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
+    moe_route_pipe: std::cell::RefCell<Option<(ComputePipelineState, ComputePipelineState)>>,
+    moe_fma_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_silu_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_gather_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_bcombine_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_combine_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_route1_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_fma0_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_topk2_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_dot2_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_dot2w_pipes: std::cell::RefCell<std::collections::HashMap<u32, ComputePipelineState>>, // ROUND12: dot2 per-TG-width variants
+    q6k_v5_idx_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    pub(crate) moe_argmax_fresh: std::cell::Cell<bool>,
+    moe_topk3_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_dot2f_pipe: std::cell::RefCell<Option<ComputePipelineState>>, // ROUND12: fused dot2+topk (last-TG selection)
+    moe_dot2b_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    moe_topk3b_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
     keel_q4k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_q5k_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q5k_geo_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), ComputePipelineState>>, // ROUND12: per-(out,inn,nsg,nr) Q5_K geometry-variant pipelines
     keel_q5k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_q8_0_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_mxfp4_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_q8_0_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_f16_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_f16_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
@@ -4950,6 +5585,8 @@ pub struct Runtime {
     x_ht_buf: Option<Buffer>, // lazy private scratch for DIRECT_B transposed-half activations x_ht[cols][k_pad]
     splitk_buf: Buffer, // 2 MiB scratch for Split-K FlashDecoding (ml + partial O)
     splitk_on: bool,    // LLM_SPLITK: Split-K FlashDecoding at npos >= 256 (default ON)
+    fa_mode: std::sync::atomic::AtomicU32, // PHASE21/22/23: UNDERKEEL_FA_DECODE mode (0=off, 1=v1 serial chain, 3=v3 parallel shape, 4=v3 + direct-output short lengths; KL-class config, default off)
+    fa_sel: u32, // PHASE22: env-selected FA version that set_fa_decode(true) restores
     untracked_on: bool,
     concurrent_on: bool,
     arena: Option<Buffer>,
@@ -4977,6 +5614,121 @@ pub struct Runtime {
 }
 
 #[cfg(target_os = "macos")]
+/// Point a Keel matvec at every selected expert in one launch. Grid depth
+/// is the expert count: threadgroup z selects `eid[z]`, and that expert's
+/// rows land at `y[z * rows + row]`. One small expert cannot fill the GPU,
+/// so the eight selected experts share the dispatch.
+fn indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64, groups: u64) -> String {
+    let src = src.replacen(
+        "device const uchar* w [[buffer(0)]],",
+        "device const uchar* w_base [[buffer(0)]],",
+        1,
+    );
+    let src = src.replacen(
+        "device const float* x [[buffer(1)]],",
+        "device const float* x_base [[buffer(1)]],",
+        1,
+    );
+    let src = src.replacen(
+        "device float* y [[buffer(2)]],",
+        "device float* y_base [[buffer(2)]],\n    device const uint* eid [[buffer(3)]],",
+        1,
+    );
+    let needle = "uint tg [[threadgroup_position_in_grid]],\n    uint sg [[simdgroup_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]])\n{";
+    let insert = format!(
+        "uint tg_lin [[threadgroup_position_in_grid]],\n    uint sg [[simdgroup_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]])\n{{\n    uint slot = tg_lin / {groups}u;\n    uint tg = tg_lin - slot * {groups}u;\n    device const uchar* w = w_base + ulong(eid[slot]) * {stride}ul;\n    device const float* x = x_base + ulong(slot) * {x_stride}ul;\n    device float* y = y_base + ulong(slot) * {rows}ul;"
+    );
+    assert!(
+        src.contains(needle),
+        "Keel matvec source did not match the indexed-expert header"
+    );
+    src.replacen(needle, &insert, 1)
+}
+
+/// PHASE37: grouped-expert variant of a keel DIRECT_B batch (FP16-MMA)
+/// kernel. The stock batch kernel multiplies ONE weight matrix by a
+/// [k][inn] activation batch whose transpose lives in x_ht. The grouped
+/// form multiplies, in ONE dispatch, every active expert's matrix by
+/// that expert's contiguous slice of the grouped activation rows:
+/// threadgroup z selects the group, buffer(4) carries the same
+/// (eid, first row, count) descriptors the CPU grouping already
+/// writes, k_len becomes the group's own count, the weight base gains
+/// eid * stride, and every x_ht / y token index gains the group's
+/// first row. Unlike the ROUND10 grouped-tile kernel — scalar FP32
+/// math, gate/up only, weight dequantized per 4-row sub-batch — this
+/// is the tensor-core DIRECT_B body verbatim, applied to all three
+/// expert projections; the only new arithmetic is index arithmetic.
+/// Reduction order per output is the DIRECT_B order (KL-class, the
+/// Phase 36 class), not the indexed kernel's.
+fn grouped_expert_mma_msl(src: String, stride: u64) -> String {
+    let needle = "    constant uint2& kp [[buffer(3)]],";
+    assert!(src.contains(needle), "grouped MMA: kp buffer needle");
+    let src = src.replacen(
+        needle,
+        "    constant uint2& kp [[buffer(3)]],\n    device const uint* groups [[buffer(4)]],",
+        1,
+    );
+    let needle = "    uint2 tg [[threadgroup_position_in_grid]],";
+    assert!(src.contains(needle), "grouped MMA: tg needle");
+    let src = src.replacen(needle, "    uint3 tg [[threadgroup_position_in_grid]],", 1);
+    let needle = "    uint2 tid2 [[thread_position_in_threadgroup]])";
+    assert!(src.contains(needle), "grouped MMA: tid2 needle");
+    let src = src.replacen(needle, "    uint3 tid2 [[thread_position_in_threadgroup]])", 1);
+    let needle = "    const uint k_len = kp.x;";
+    assert!(src.contains(needle), "grouped MMA: k_len needle");
+    let src = src.replacen(
+        needle,
+        "    const uint grp = tg.z;\n    const uint eid = groups[grp * 3u];\n    const uint tok_base = groups[grp * 3u + 1u];\n    const uint k_len = groups[grp * 3u + 2u];",
+        1,
+    );
+    let needle = "    device const uchar* row_p = w + ulong(min(tg_row + r_loc,";
+    assert!(src.contains(needle), "grouped MMA: row_p needle");
+    let src = src.replacen(
+        needle,
+        &format!("    device const uchar* row_p = w + ulong(eid) * {stride}ul + ulong(min(tg_row + r_loc,"),
+        1,
+    );
+    assert!(src.contains("* k_pad + n_base"), "grouped MMA: x_ht needle");
+    let src = src.replace("* k_pad + n_base", "* k_pad + tok_base + n_base");
+    assert!(src.contains("y[ulong(n_base + pl)"), "grouped MMA: y needle");
+    src.replace("y[ulong(n_base + pl)", "y[ulong(tok_base + n_base + pl)")
+}
+
+/// ROUND13 (copy-only): slot-interleaved variant of indexed_expert_msl.
+/// Stock mapping is slot-major (slot = tg_lin / groups): one expert's
+/// whole row range streams before the next expert's TGs issue. This
+/// variant interleaves: slot = tg_lin % slots, tg = tg_lin / slots, so
+/// concurrently-issued TGs span all selected experts at once. Only the
+/// (slot, tg) assignment to linear TG ids changes; every (slot, row)
+/// output element is computed by identical arithmetic and written to
+/// the identical y slot, so results are bit-identical by construction.
+fn indexed_expert_msl_gsw(src: String, stride: u64, rows: u64, x_stride: u64, slots: u64) -> String {
+    let src = src.replacen(
+        "device const uchar* w [[buffer(0)]],",
+        "device const uchar* w_base [[buffer(0)]],",
+        1,
+    );
+    let src = src.replacen(
+        "device const float* x [[buffer(1)]],",
+        "device const float* x_base [[buffer(1)]],",
+        1,
+    );
+    let src = src.replacen(
+        "device float* y [[buffer(2)]],",
+        "device float* y_base [[buffer(2)]],\n    device const uint* eid [[buffer(3)]],",
+        1,
+    );
+    let needle = "uint tg [[threadgroup_position_in_grid]],\n    uint sg [[simdgroup_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]])\n{";
+    let insert = format!(
+        "uint tg_lin [[threadgroup_position_in_grid]],\n    uint sg [[simdgroup_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]])\n{{\n    uint slot = tg_lin % {slots}u;\n    uint tg = tg_lin / {slots}u;\n    device const uchar* w = w_base + ulong(eid[slot]) * {stride}ul;\n    device const float* x = x_base + ulong(slot) * {x_stride}ul;\n    device float* y = y_base + ulong(slot) * {rows}ul;"
+    );
+    assert!(
+        src.contains(needle),
+        "Keel matvec source did not match the indexed-expert header (gsw)"
+    );
+    src.replacen(needle, &insert, 1)
+}
+
 fn pipe(device: &Device, lib_src: &str, func: &str) -> Result<ComputePipelineState, String> {
     let lib = device
         .new_library_with_source(lib_src, &CompileOptions::new())
@@ -4996,6 +5748,533 @@ fn pipe_opt(device: &Device, lib_src: &str, func: &str) -> Option<ComputePipelin
             None
         }
     }
+}
+
+
+/// ROUND6 (copy-only): build the fused gate+up+SiLU indexed-expert kernel
+/// from the stock Keel Q4_K matvec source (8 SG x 4 rows geometry).
+/// The merged kernel loads the shared activation transforms (ya/yb/sa/sb)
+/// once per superblock and runs the per-row dot body twice — once against
+/// the gate weights (blk) and once against the up weights (blk_u) — then
+/// writes silu(gate) * up straight to the output. Needles are asserted so
+/// a generator-format drift panics at pipeline build, never silently.
+/// ROUND6 (copy-only): build the down-projection + weighted-combine
+/// kernel from an indexed-expert Keel source (Q4_K rpt or Q6_K). The
+/// threadgroup grid covers the output rows ONCE; an inner loop over the
+/// k selected experts re-derives w/x per slot and accumulates
+/// scales[slot] * dot into registers, so the per-slot output buffer and
+/// the separate FMA pass disappear. Needles asserted.
+#[cfg(target_os = "macos")]
+fn combine_indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64, groups: u64, q6k: bool) -> String {
+    let src = indexed_expert_msl(src, stride, rows, x_stride, groups);
+    let needle = "    device const uint* eid [[buffer(3)]],";
+    assert!(src.contains(needle), "comb: eid needle");
+    let src = src.replacen(needle, "    device const uint* eid [[buffer(3)]],\n    device const float* scales [[buffer(4)]],\n    constant uint& p_k [[buffer(5)]],", 1);
+    let deriv = format!(
+        "    uint slot = tg_lin / {groups}u;\n    uint tg = tg_lin - slot * {groups}u;\n    device const uchar* w = w_base + ulong(eid[slot]) * {stride}ul;\n    device const float* x = x_base + ulong(slot) * {x_stride}ul;\n    device float* y = y_base + ulong(slot) * {rows}ul;"
+    );
+    assert!(src.contains(&deriv), "comb: deriv needle");
+    let (acc_decl, write_old, write_new) = if q6k {
+        (
+            "    float accf0 = 0.0f, accf1 = 0.0f;".to_string(),
+            format!("    if (lane == 0u) {{\n        if (first_row < {rows}u) y[first_row] = t0;\n        if (first_row + 1u < {rows}u) y[first_row + 1u] = t1;\n    }}"),
+            format!("    accf0 += scales[slot] * t0;\n    accf1 += scales[slot] * t1;\n    }} // slot loop\n    if (lane == 0u) {{\n        if (first_row < {rows}u) y[first_row] = accf0;\n        if (first_row + 1u < {rows}u) y[first_row + 1u] = accf1;\n    }}"),
+        )
+    } else {
+        (
+            "    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;".to_string(),
+            "    if (lane == 0u) {\n        y[first_row + 0u] = t0;\n        y[first_row + 1u] = t1;\n        y[first_row + 2u] = t2;\n        y[first_row + 3u] = t3;\n    }".to_string(),
+            "    acc0 += scales[slot] * t0;\n    acc1 += scales[slot] * t1;\n    acc2 += scales[slot] * t2;\n    acc3 += scales[slot] * t3;\n    } // slot loop\n    if (lane == 0u) {\n        y[first_row + 0u] = acc0;\n        y[first_row + 1u] = acc1;\n        y[first_row + 2u] = acc2;\n        y[first_row + 3u] = acc3;\n    }".to_string(),
+        )
+    };
+    let new_deriv = format!(
+        "    uint tg = tg_lin;\n    device const uchar* w = w_base;\n    device const float* x = x_base;\n    device float* y = y_base;\n{acc_decl}"
+    );
+    let src = src.replacen(&deriv, &new_deriv, 1);
+    // Open the slot loop right after first_row is declared (it must stay
+    // in scope for the post-loop write). rows_p/rows and the accumulators
+    // are declared after it, so they reset per slot as required.
+    let fr_line = if q6k {
+        let nsg = if rows % 8 == 0 { 4 } else { 2 };
+        format!("    const uint first_row = (tg * {nsg}u + sg) * 2u;")
+    } else {
+        "    const uint first_row = (tg * 8u + sg) * 4u;".to_string()
+    };
+    assert!(src.contains(&fr_line), "comb: first_row needle");
+    let loop_open = format!(
+        "{fr_line}\n    for (uint slot = 0u; slot < p_k; ++slot) {{\n    w = w_base + ulong(eid[slot]) * {stride}ul;\n    x = x_base + ulong(slot) * {x_stride}ul;"
+    );
+    let src = src.replacen(&fr_line, &loop_open, 1);
+    assert!(src.contains(&write_old), "comb: write needle");
+    src.replacen(&write_old, &write_new, 1)
+}
+
+
+/// ROUND10 (copy-only): grouped-tile Q4_K expert kernel for MoE prefill.
+/// A threadgroup covers 32 output rows of ONE expert group; the group's
+/// rows (same expert, contiguous in grouped order) run in sub-batches of
+/// 4. Per superblock, the weight block data (dm, scale unpack, qs words)
+/// is loaded and unpacked ONCE and reused across the sub-batch rows —
+/// the stock indexed kernel re-loads and re-unpacks it for every row.
+/// The per-row dot body is the stock msl_q4k_rpt body verbatim (same
+/// lane->superblock mapping, same per-lane accumulation order, same
+/// simd_sum reduction), so each output is bit-identical to
+/// encode_q4k_indexed's. `groups` is a [ngroups][3] u32 buffer of
+/// (expert id, first grouped row, row count).
+fn q4k_grouped_msl(rows: usize, cols: usize) -> String {
+    assert!(cols % 256 == 0, "q4k grouped cols must be a multiple of 256");
+    assert!(rows % 32 == 0, "q4k grouped rows must be a multiple of 32");
+    let nb = cols / 256;
+    let row_bytes = nb * 144;
+    let stride = rows * row_bytes;
+    let mut load = String::new();
+    for j in 0..4 {
+        load.push_str(&format!(
+            "            device const uchar* rb{j} = rows_p + {jrow}ul + ulong(b) * 144ul;\n            half2 dm{j} = *(device const half2*)rb{j};\n            uint sj{j}a = *(device const uint*)(rb{j} + 4u);\n            uint sj{j}b = *(device const uint*)(rb{j} + 8u);\n            uint sj{j}c = *(device const uint*)(rb{j} + 12u);\n            uint pj{j}0 = sj{j}a >> sh, pj{j}1 = sj{j}b >> sh, pj{j}2 = sj{j}c >> sh;\n            float fs{j}lo = float(is_lo ? (pj{j}0 & 0x3Fu) : ((pj{j}2 & 0x0Fu) | ((pj{j}0 >> 2u) & 0x30u)));\n            float fs{j}hi = float(is_lo ? ((pj{j}0 >> 8u) & 0x3Fu) : (((pj{j}2 >> 8u) & 0x0Fu) | ((pj{j}0 >> 10u) & 0x30u)));\n            float fm{j}lo = float(is_lo ? (pj{j}1 & 0x3Fu) : (((pj{j}2 >> 4u) & 0x0Fu) | ((pj{j}1 >> 2u) & 0x30u)));\n            float fm{j}hi = float(is_lo ? ((pj{j}1 >> 8u) & 0x3Fu) : (((pj{j}2 >> 12u) & 0x0Fu) | ((pj{j}1 >> 10u) & 0x30u)));\n            float fd{j} = float(dm{j}.x);\n            float fdm{j} = float(dm{j}.y);\n            device const ushort4* qp{j} = (device const ushort4*)(rb{j} + q_off);\n            ushort4 qa{j} = qp{j}[0];\n            ushort4 qb{j} = qp{j}[1];\n",
+            j = j,
+            jrow = j * row_bytes,
+        ));
+    }
+    let mut body = String::new();
+    for s in 0..4 {
+        let mut dots = String::new();
+        for j in 0..4 {
+            dots.push_str(&format!(
+                "                float dlo{j} = (ya0 * float(qa{j}.x & 0x000Fu) + ya1 * float(qa{j}.x & 0x0F00u))\n                      + (ya2 * float(qa{j}.y & 0x000Fu) + ya3 * float(qa{j}.y & 0x0F00u))\n                      + (ya4 * float(qa{j}.z & 0x000Fu) + ya5 * float(qa{j}.z & 0x0F00u))\n                      + (ya6 * float(qa{j}.w & 0x000Fu) + ya7 * float(qa{j}.w & 0x0F00u))\n                      + (ya8 * float(qb{j}.x & 0x000Fu) + ya9 * float(qb{j}.x & 0x0F00u))\n                      + (ya10 * float(qb{j}.y & 0x000Fu) + ya11 * float(qb{j}.y & 0x0F00u))\n                      + (ya12 * float(qb{j}.z & 0x000Fu) + ya13 * float(qb{j}.z & 0x0F00u))\n                      + (ya14 * float(qb{j}.w & 0x000Fu) + ya15 * float(qb{j}.w & 0x0F00u));\n                float dhi{j} = (yb0 * float(qa{j}.x & 0x00F0u) + yb1 * float(qa{j}.x & 0xF000u))\n                      + (yb2 * float(qa{j}.y & 0x00F0u) + yb3 * float(qa{j}.y & 0xF000u))\n                      + (yb4 * float(qa{j}.z & 0x00F0u) + yb5 * float(qa{j}.z & 0xF000u))\n                      + (yb6 * float(qa{j}.w & 0x00F0u) + yb7 * float(qa{j}.w & 0xF000u))\n                      + (yb8 * float(qb{j}.x & 0x00F0u) + yb9 * float(qb{j}.x & 0xF000u))\n                      + (yb10 * float(qb{j}.y & 0x00F0u) + yb11 * float(qb{j}.y & 0xF000u))\n                      + (yb12 * float(qb{j}.z & 0x00F0u) + yb13 * float(qb{j}.z & 0xF000u))\n                      + (yb14 * float(qb{j}.w & 0x00F0u) + yb15 * float(qb{j}.w & 0xF000u));\n                acc{s}_{j} += fd{j} * (dlo{j} * fs{j}lo + dhi{j} * fs{j}hi) - fdm{j} * (sa * fm{j}lo + sb * fm{j}hi);\n",
+                s = s,
+                j = j,
+            ));
+        }
+        body.push_str(&format!(
+            "            if ({s}u < scnt) {{\n                device const float* xb = x + ulong(r0 + sb0 + {s}u) * {cols}ul + ulong(b) * 256ul + x_off;\n                float4 xa0 = *(device const float4*)(xb);\n                float4 xa1 = *(device const float4*)(xb + 4u);\n                float4 xa2 = *(device const float4*)(xb + 8u);\n                float4 xa3 = *(device const float4*)(xb + 12u);\n                float4 xb0 = *(device const float4*)(xb + 32u);\n                float4 xb1 = *(device const float4*)(xb + 36u);\n                float4 xb2 = *(device const float4*)(xb + 40u);\n                float4 xb3 = *(device const float4*)(xb + 44u);\n                float sa = (xa0.x+xa0.y+xa0.z+xa0.w)+(xa1.x+xa1.y+xa1.z+xa1.w)+(xa2.x+xa2.y+xa2.z+xa2.w)+(xa3.x+xa3.y+xa3.z+xa3.w);\n                float sb = (xb0.x+xb0.y+xb0.z+xb0.w)+(xb1.x+xb1.y+xb1.z+xb1.w)+(xb2.x+xb2.y+xb2.z+xb2.w)+(xb3.x+xb3.y+xb3.z+xb3.w);\n                float ya0=xa0.x, ya1=xa0.y*0.00390625f, ya2=xa0.z, ya3=xa0.w*0.00390625f;\n                float ya4=xa1.x, ya5=xa1.y*0.00390625f, ya6=xa1.z, ya7=xa1.w*0.00390625f;\n                float ya8=xa2.x, ya9=xa2.y*0.00390625f, ya10=xa2.z, ya11=xa2.w*0.00390625f;\n                float ya12=xa3.x, ya13=xa3.y*0.00390625f, ya14=xa3.z, ya15=xa3.w*0.00390625f;\n                float yb0=xb0.x*0.0625f, yb1=xb0.y*0.000244140625f, yb2=xb0.z*0.0625f, yb3=xb0.w*0.000244140625f;\n                float yb4=xb1.x*0.0625f, yb5=xb1.y*0.000244140625f, yb6=xb1.z*0.0625f, yb7=xb1.w*0.000244140625f;\n                float yb8=xb2.x*0.0625f, yb9=xb2.y*0.000244140625f, yb10=xb2.z*0.0625f, yb11=xb2.w*0.000244140625f;\n                float yb12=xb3.x*0.0625f, yb13=xb3.y*0.000244140625f, yb14=xb3.z*0.0625f, yb15=xb3.w*0.000244140625f;\n{dots}            }}\n",
+            s = s,
+            cols = cols,
+            dots = dots,
+        ));
+    }
+    let mut writes = String::new();
+    for s in 0..4 {
+        writes.push_str(&format!(
+            "        if ({s}u < scnt) {{\n            float t{s}0 = simd_sum(acc{s}_0);\n            float t{s}1 = simd_sum(acc{s}_1);\n            float t{s}2 = simd_sum(acc{s}_2);\n            float t{s}3 = simd_sum(acc{s}_3);\n            if (lane == 0u) {{\n                device float* yr = y + ulong(r0 + sb0 + {s}u) * {rows}ul + first_row;\n                yr[0] = t{s}0;\n                yr[1] = t{s}1;\n                yr[2] = t{s}2;\n                yr[3] = t{s}3;\n            }}\n        }}\n",
+            s = s,
+            rows = rows,
+        ));
+    }
+    format!(
+        r#"#include <metal_stdlib>
+using namespace metal;
+// ROUND10 grouped-tile Q4_K: 8 simdgroups x 4 rows per TG over one
+// expert group; weight blocks dequantized once per sub-batch of 4 rows.
+kernel void keel_q4k_grouped(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    device const uint* groups [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint gob = {gob}u;
+    const uint g = tg / gob;
+    const uint blk = tg - g * gob;
+    const uint eid = groups[g * 3u];
+    const uint r0 = groups[g * 3u + 1u];
+    const uint cnt = groups[g * 3u + 2u];
+    device const uchar* we = w + ulong(eid) * {stride}ul;
+    const uint first_row = (blk * 8u + sg) * 4u;
+    const uint ix = lane >> 3u;
+    const uint lt = lane & 7u;
+    const uint ic = lt >> 1u;
+    const uint il = lt & 1u;
+    const uint q_off = 16u + (ic << 5u) + (il << 4u);
+    const uint x_off = (ic << 6u) + (il << 4u);
+    const uint sh = (ic & 1u) << 4u;
+    const bool is_lo = ic < 2u;
+    device const uchar* rows_p = we + ulong(first_row) * {row_bytes}ul;
+    for (uint sb0 = 0u; sb0 < cnt; sb0 += 4u) {{
+        const uint scnt = min(4u, cnt - sb0);
+        float acc0_0 = 0.0f, acc0_1 = 0.0f, acc0_2 = 0.0f, acc0_3 = 0.0f;
+        float acc1_0 = 0.0f, acc1_1 = 0.0f, acc1_2 = 0.0f, acc1_3 = 0.0f;
+        float acc2_0 = 0.0f, acc2_1 = 0.0f, acc2_2 = 0.0f, acc2_3 = 0.0f;
+        float acc3_0 = 0.0f, acc3_1 = 0.0f, acc3_2 = 0.0f, acc3_3 = 0.0f;
+        for (uint b = ix; b < {nb}u; b += 4u) {{
+{load}{body}        }}
+{writes}    }}
+}}
+"#,
+        gob = rows / 32,
+        stride = stride,
+        row_bytes = row_bytes,
+        nb = nb,
+        load = load,
+        body = body,
+        writes = writes,
+    )
+}
+
+fn dual_indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64) -> String {
+    dual_indexed_expert_msl_n(src, stride, rows, x_stride, crate::keel::idx_nsg(), 4)
+}
+
+fn dual_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64, nsg: usize, nr: usize) -> String {
+    let groups = (rows as usize).div_ceil(nsg * nr) as u64;
+    let src = indexed_expert_msl(src, stride, rows, x_stride, groups);
+    // Second weight base (the up projection) on buffer(4).
+    let needle = "    device const uint* eid [[buffer(3)]],";
+    assert!(src.contains(needle), "dual: eid buffer needle");
+    let src = src.replacen(needle, "    device const uint* eid [[buffer(3)]],\n    device const uchar* w2_base [[buffer(4)]],", 1);
+    let needle = format!("    device const float* x = x_base + ulong(slot) * {x_stride}ul;");
+    assert!(src.contains(&needle), "dual: x needle");
+    let src = src.replacen(&needle, &format!("    device const uchar* w2 = w2_base + ulong(eid[slot]) * {stride}ul;\n{needle}"), 1);
+    // Up rows pointer next to the gate rows pointer.
+    let needle = "    device const uchar* rows_p = w + ulong(first_row)";
+    assert!(src.contains(needle), "dual: rows_p needle");
+    let line_end = src[needle_start(&src, needle)..].find('\n').unwrap() + needle_start(&src, needle);
+    let rows_line = src[needle_start(&src, needle)..=line_end].to_string();
+    let rows_u = rows_line.replace("rows_p = w +", "rows_p_u = w2 +");
+    let src = format!("{}{}\n{}", &src[..=line_end], rows_u, &src[line_end + 1..]);
+    // Second accumulator set.
+    let needle = "float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;";
+    assert!(src.contains(needle), "dual: sum needle");
+    let src = src.replacen(needle, "float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;\n    float sumu0 = 0.0f, sumu1 = 0.0f, sumu2 = 0.0f, sumu3 = 0.0f;", 1);
+    // Up blk pointer inside the superblock loop.
+    let needle = "device const uchar* blk = rows_p + ulong(b) * 144ul;";
+    assert!(src.contains(needle), "dual: blk needle");
+    let src = src.replacen(needle, "device const uchar* blk = rows_p + ulong(b) * 144ul;\n        device const uchar* blk_u = rows_p_u + ulong(b) * 144ul;", 1);
+    // Extract the four per-row gate blocks and append a renamed up twin
+    // after each. A block starts at the marker and ends at its closing
+    // brace line.
+    let marker = "\n        {\n            device const uchar* rb = blk + ";
+    let mut starts = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = src[from..].find(marker) {
+        starts.push(from + rel);
+        from += rel + marker.len();
+    }
+    assert_eq!(starts.len(), nr, "dual: expected nr row blocks");
+    let mut out = src.clone();
+    for (bi, &st) in starts.iter().enumerate().rev() {
+        let end_rel = out[st..].find("\n        }\n").expect("dual: block end");
+        let end = st + end_rel + "\n        }\n".len();
+        let block = out[st..end].to_string();
+        let mut up = block.clone();
+        up = up.replace("device const uchar* rb = blk +", "device const uchar* rbu = blk_u +");
+        up = up.replace("(rb +", "(rbu +");
+        up = up.replace("*)rb;", "*)rbu;");
+        up = up.replace("half2 dm =", "half2 dmu =");
+        up = up.replace("float(dm.x)", "float(dmu.x)");
+        up = up.replace("float(dm.y)", "float(dmu.y)");
+        up = up.replace("uint s0 =", "uint su0 =");
+        up = up.replace("uint s1 =", "uint su1 =");
+        up = up.replace("uint s2 =", "uint su2 =");
+        up = up.replace("s0 >> sh", "su0 >> sh");
+        up = up.replace("s1 >> sh", "su1 >> sh");
+        up = up.replace("s2 >> sh", "su2 >> sh");
+        up = up.replace("p0", "pu0").replace("p1", "pu1").replace("p2", "pu2");
+        up = up.replace("sc_lo", "sc_lou").replace("sc_hi", "sc_hiu");
+        up = up.replace("m_lo", "m_lou").replace("m_hi", "m_hiu");
+        up = up.replace("qa", "qau").replace("qb", "qbu");
+        up = up.replace("qp", "qpu");
+        up = up.replace("dlo", "dlou").replace("dhi", "dhiu");
+        up = up.replace(&format!("sum{bi} +="), &format!("sumu{bi} +="));
+        assert!(up.contains("sumu"), "dual: up block rename");
+        out.insert_str(end, &up);
+    }
+    // Reductions + fused write: y = silu(gate) * up.
+    let needle = "    float t3 = simd_sum(sum3);";
+    assert!(out.contains(needle), "dual: t3 needle");
+    let out = out.replacen(needle, "    float t3 = simd_sum(sum3);\n    float tu0 = simd_sum(sumu0);\n    float tu1 = simd_sum(sumu1);\n    float tu2 = simd_sum(sumu2);\n    float tu3 = simd_sum(sumu3);", 1);
+    let mut out = out;
+    for r in 0..nr {
+        let w = format!("y[first_row + {r}u] = t{r};");
+        assert!(out.contains(&w), "dual: write needle {r}");
+        out = out.replacen(&w, &format!("y[first_row + {r}u] = (t{r} / (1.0f + exp(-t{r}))) * tu{r};"), 1);
+    }
+    out
+}
+
+
+/// ROUND13 (copy-only): Phase 9 router-topk elimination variant of the
+/// dual gate+up kernel. The standalone topk3 dispatch (~0.83 ms/token
+/// of launch + serialization latency, Phase 8 attribution) leaves the
+/// critical path: dot2 stays its own hazard-ordered dispatch, and this
+/// kernel computes topk3's selection REDUNDANTLY in simdgroup 0 of
+/// every threadgroup, directly from the logits buffer (complete by
+/// dispatch ordering — no atomics, no cross-TG communication). TG0
+/// additionally writes ids/scales to the stock buffers as a side
+/// effect, so the downstream readers (indexed down, fma0) are
+/// unchanged. The selection code is the moe_route_topk3 body verbatim
+/// (same lane layout, same simd reductions, same lowest-index
+/// tie-break), so the derived ids are bit-identical to topk3's.
+fn dual_sel_indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64) -> String {
+    dual_sel_indexed_expert_msl_n(src, stride, rows, x_stride, crate::keel::idx_nsg(), 4)
+}
+
+/// PHASE33: 2-slot-wide variant of the dual-sel source. The
+/// selection prologue (identical for every TG) runs once, then
+/// the post-barrier body executes twice, once per owned slot,
+/// with per-slot accumulators re-initialised inside the loop.
+/// Every row keeps its exact stock arithmetic (independent
+/// accumulators, same block order, same reduction), so the
+/// variant is bit-exact by construction. Requires x_stride==0
+/// (the decode sel pipe always bakes 0).
+fn dual_sel_wide_msl(src: String, groups: u64, rows: u64) -> String {
+    let decl_old = format!(
+        "uint slot = tg_lin / {groups}u;\n    uint tg = tg_lin - slot * {groups}u;"
+    );
+    assert!(src.contains(&decl_old), "wide: slot decl needle");
+    let src = src.replacen(
+        &decl_old,
+        &format!(
+            "uint slotp = tg_lin / {groups}u;\n    uint tg = tg_lin - slotp * {groups}u;\n    uint slot = slotp * 2u;"
+        ),
+        1,
+    );
+    let barrier = "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    assert!(src.contains(barrier), "wide: barrier needle");
+    let src = src.replacen(
+        barrier,
+        &format!(
+            "{barrier}    for (uint sw = 0u; sw < 2u; sw++) {{\n    uint slot_w = slot + sw;"
+        ),
+        1,
+    );
+    assert!(src.contains("tg_sel_id[slot]"), "wide: eid needle");
+    let src = src.replace("tg_sel_id[slot]", "tg_sel_id[slot_w]");
+    let y_old = format!("ulong(slot) * {rows}ul");
+    assert!(src.contains(&y_old), "wide: y needle");
+    let src = src.replace(&y_old, &format!("ulong(slot_w) * {rows}ul"));
+    assert!(src.contains("ulong(slot) * 0ul"), "wide: x needle (x_stride must be 0)");
+    let src = src.replace("ulong(slot) * 0ul", "ulong(slot_w) * 0ul");
+    let trimmed = src.trim_end();
+    assert!(trimmed.ends_with('}'), "wide: kernel must end with a brace");
+    format!("{}\n    }}\n}}\n", &trimmed[..trimmed.len() - 1])
+}
+
+fn dual_sel_indexed_expert_msl_n(src: String, stride: u64, rows: u64, x_stride: u64, nsg: usize, nr: usize) -> String {
+    let groups = (rows as usize).div_ceil(nsg * nr) as u64;
+    let src = dual_indexed_expert_msl_n(src, stride, rows, x_stride, nsg, nr);
+    // RouteP13 struct at file scope, before the kernel.
+    let needle = "kernel void keel_q4k_matvec_q4k(";
+    assert!(src.contains(needle), "dual-sel: kernel needle");
+    let src = src.replacen(
+        needle,
+        "struct RouteP13 { uint n_expert; uint hidden; uint k; uint norm; float scale; };\n\nkernel void keel_q4k_matvec_q4k(",
+        1,
+    );
+    // Extra bindings after w2_base (buffer 4): logits, ids out,
+    // scales out, route constants.
+    let needle = "    device const uchar* w2_base [[buffer(4)]],";
+    assert!(src.contains(needle), "dual-sel: w2_base needle");
+    let src = src.replacen(
+        needle,
+        "    device const uchar* w2_base [[buffer(4)]],\n    device const float* lg13 [[buffer(5)]],\n    device uint* ids_out13 [[buffer(6)]],\n    device float* scales_out13 [[buffer(7)]],\n    constant RouteP13& rp13 [[buffer(8)]],",
+        1,
+    );
+    // Selection prologue right after the tg derivation, before the
+    // gate weight pointer is derived from the selected expert.
+    let w_old = format!(
+        "    device const uchar* w = w_base + ulong(eid[slot]) * {stride}ul;"
+    );
+    assert!(src.contains(&w_old), "dual-sel: w deriv needle");
+    let prologue = r#"    threadgroup uint tg_sel_id[8];
+    if (sg == 0u) {
+        float pr[4];
+        uint id[4];
+        float mx = -1.0e30f;
+        for (uint j = 0u; j < 4u; j++) {
+            uint e = lane + j * 32u;
+            id[j] = e;
+            pr[j] = e < rp13.n_expert ? lg13[e] : -1.0e30f;
+            mx = max(mx, pr[j]);
+        }
+        mx = simd_max(mx);
+        float sm = 0.0f;
+        for (uint j = 0u; j < 4u; j++) {
+            pr[j] = (id[j] < rp13.n_expert) ? exp(pr[j] - mx) : 0.0f;
+            sm += pr[j];
+        }
+        sm = simd_sum(sm);
+        float inv = sm > 0.0f ? 1.0f / sm : 0.0f;
+        for (uint j = 0u; j < 4u; j++) pr[j] *= inv;
+        uint sel_id[8];
+        float sel_sc[8];
+        for (uint s = 0u; s < rp13.k; s++) {
+            float cand = pr[0];
+            uint cid = id[0];
+            for (uint j = 1u; j < 4u; j++) {
+                if (pr[j] > cand) { cand = pr[j]; cid = id[j]; }
+            }
+            float mv = simd_max(cand);
+            uint mi = simd_min(cand == mv ? cid : 255u);
+            sel_id[s] = mi;
+            sel_sc[s] = mv;
+            for (uint j = 0u; j < 4u; j++) {
+                if (id[j] == mi) pr[j] = -1.0f;
+            }
+        }
+        if (lane == 0u) {
+            if (rp13.norm != 0u) {
+                float ssum = 0.0f;
+                for (uint s = 0u; s < rp13.k; s++) ssum += sel_sc[s];
+                float invs = ssum > 0.0f ? 1.0f / ssum : 0.0f;
+                for (uint s = 0u; s < rp13.k; s++) sel_sc[s] *= invs;
+            }
+            for (uint s = 0u; s < rp13.k; s++) {
+                tg_sel_id[s] = sel_id[s];
+                if (tg_lin == 0u) {
+                    ids_out13[s] = sel_id[s];
+                    scales_out13[s] = sel_sc[s] * rp13.scale;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"#;
+    let src = src.replacen(
+        &w_old,
+        &format!(
+            "{prologue}    device const uchar* w = w_base + ulong(tg_sel_id[slot]) * {stride}ul;"
+        ),
+        1,
+    );
+    // Up projection derives from the same redundant selection.
+    let w2_old = format!(
+        "    device const uchar* w2 = w2_base + ulong(eid[slot]) * {stride}ul;"
+    );
+    assert!(src.contains(&w2_old), "dual-sel: w2 deriv needle");
+    let src = src.replacen(
+        &w2_old,
+        &format!(
+            "    device const uchar* w2 = w2_base + ulong(tg_sel_id[slot]) * {stride}ul;"
+        ),
+        1,
+    );
+    let _ = groups; // grid geometry is baked by indexed_expert_msl already
+    src
+}
+
+/// SPEC-VERIFY M2: grouped variant of the sel-dual transform for the
+/// batched verify path. Slots are GLOBAL (slot = token * topk + j) over
+/// gathered rows: each threadgroup derives its token row
+/// (vrow = slot / topk) and within-token slot (lslot = slot % topk),
+/// recomputes that token's topk3 selection from the batched logits
+/// buffer (prouter rows) with the verbatim topk3 body used by
+/// dual_sel_indexed_expert_msl_n (same lane layout, same simd
+/// reductions, same lowest-index tie-break, so the derived ids/scales
+/// are bit-identical to topk3b's), and the first TG of each token
+/// writes ids/scales into the batched pbids/pbscales layout for the
+/// downstream readers (indexed down, bcombine).
+fn dual_sel_grouped_msl_n(src: String, stride: u64, rows: u64, x_stride: u64, nsg: usize, nr: usize, topk: usize) -> String {
+    let groups = (rows as usize).div_ceil(nsg * nr) as u64;
+    let span = (topk as u64) * groups;
+    let src = dual_indexed_expert_msl_n(src, stride, rows, x_stride, nsg, nr);
+    // RouteP13 struct at file scope, before the kernel.
+    let needle = "kernel void keel_q4k_matvec_q4k(";
+    assert!(src.contains(needle), "dual-sel-g: kernel needle");
+    let src = src.replacen(
+        needle,
+        "struct RouteP13 { uint n_expert; uint hidden; uint k; uint norm; float scale; };\n\nkernel void keel_q4k_matvec_q4k(",
+        1,
+    );
+    // Extra bindings after w2_base (buffer 4): logits, ids out,
+    // scales out, route constants.
+    let needle = "    device const uchar* w2_base [[buffer(4)]],";
+    assert!(src.contains(needle), "dual-sel-g: w2_base needle");
+    let src = src.replacen(
+        needle,
+        "    device const uchar* w2_base [[buffer(4)]],\n    device const float* lg13 [[buffer(5)]],\n    device uint* ids_out13 [[buffer(6)]],\n    device float* scales_out13 [[buffer(7)]],\n    constant RouteP13& rp13 [[buffer(8)]],",
+        1,
+    );
+    // Grouped selection prologue right after the tg derivation, before
+    // the gate weight pointer is derived from the selected expert.
+    let w_old = format!(
+        "    device const uchar* w = w_base + ulong(eid[slot]) * {stride}ul;"
+    );
+    assert!(src.contains(&w_old), "dual-sel-g: w deriv needle");
+    let prologue = r#"    uint vrow = slot / TOPKU;
+    uint lslot = slot - vrow * TOPKU;
+    threadgroup uint tg_sel_id[8];
+    if (sg == 0u) {
+        float pr[4];
+        uint id[4];
+        float mx = -1.0e30f;
+        for (uint j = 0u; j < 4u; j++) {
+            uint e = lane + j * 32u;
+            id[j] = e;
+            pr[j] = e < rp13.n_expert ? lg13[ulong(vrow) * ulong(rp13.n_expert) + e] : -1.0e30f;
+            mx = max(mx, pr[j]);
+        }
+        mx = simd_max(mx);
+        float sm = 0.0f;
+        for (uint j = 0u; j < 4u; j++) {
+            pr[j] = (id[j] < rp13.n_expert) ? exp(pr[j] - mx) : 0.0f;
+            sm += pr[j];
+        }
+        sm = simd_sum(sm);
+        float inv = sm > 0.0f ? 1.0f / sm : 0.0f;
+        for (uint j = 0u; j < 4u; j++) pr[j] *= inv;
+        uint sel_id[8];
+        float sel_sc[8];
+        for (uint s = 0u; s < rp13.k; s++) {
+            float cand = pr[0];
+            uint cid = id[0];
+            for (uint j = 1u; j < 4u; j++) {
+                if (pr[j] > cand) { cand = pr[j]; cid = id[j]; }
+            }
+            float mv = simd_max(cand);
+            uint mi = simd_min(cand == mv ? cid : 255u);
+            sel_id[s] = mi;
+            sel_sc[s] = mv;
+            for (uint j = 0u; j < 4u; j++) {
+                if (id[j] == mi) pr[j] = -1.0f;
+            }
+        }
+        if (lane == 0u) {
+            if (rp13.norm != 0u) {
+                float ssum = 0.0f;
+                for (uint s = 0u; s < rp13.k; s++) ssum += sel_sc[s];
+                float invs = ssum > 0.0f ? 1.0f / ssum : 0.0f;
+                for (uint s = 0u; s < rp13.k; s++) sel_sc[s] *= invs;
+            }
+            for (uint s = 0u; s < rp13.k; s++) {
+                tg_sel_id[s] = sel_id[s];
+                if (tg_lin == vrow * SPANU) {
+                    ids_out13[vrow * TOPKU + s] = sel_id[s];
+                    scales_out13[vrow * TOPKU + s] = sel_sc[s] * rp13.scale;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"#;
+    let prologue = prologue
+        .replace("TOPKU", &format!("{topk}u"))
+        .replace("SPANU", &format!("{span}u"));
+    let src = src.replacen(
+        &w_old,
+        &format!(
+            "{prologue}    device const uchar* w = w_base + ulong(tg_sel_id[lslot]) * {stride}ul;"
+        ),
+        1,
+    );
+    // Up projection derives from the same redundant selection.
+    let w2_old = format!(
+        "    device const uchar* w2 = w2_base + ulong(eid[slot]) * {stride}ul;"
+    );
+    assert!(src.contains(&w2_old), "dual-sel-g: w2 deriv needle");
+    let src = src.replacen(
+        &w2_old,
+        &format!(
+            "    device const uchar* w2 = w2_base + ulong(tg_sel_id[lslot]) * {stride}ul;"
+        ),
+        1,
+    );
+    src
+}
+
+fn needle_start(src: &str, needle: &str) -> usize {
+    src.find(needle).expect("needle")
 }
 
 /// One resource interval touched by an op (dependency leveling for
@@ -5106,7 +6385,7 @@ fn op_access(op: &Op, pos: usize, v: &mut Vec<Acc>) -> bool {
             acc_act(v, *slot, (*n * 4) as u64, true);
             false
         }
-        Op::Act { g, u, o, n } | Op::SiluMul { g, u, o, n } => {
+        Op::Act { g, u, o, n } | Op::SiluMul { g, u, o, n } | Op::SiluMulOai { g, u, o, n } => {
             let bytes = (*n * 4) as u64;
             acc_act(v, *g, bytes, false);
             acc_act(v, *u, bytes, false);
@@ -5301,6 +6580,7 @@ impl Runtime {
                 delta_gnorm: pipe_opt(device, MSL_DELTA, "delta_gnorm_g"),
                 head_prep: pipe_opt(device, MSL_HEADPREP, "head_prep_g"),
                 silu_mul: pipe_opt(device, MSL_SMALL2, "silu_mul_g"),
+                silu_mul_oai: pipe_opt(device, MSL_SMALL2, "silu_mul_oai_g"),
                 gate_mul: pipe_opt(device, MSL_SMALL2, "gate_mul_g"),
                 scale_sigmoid: pipe_opt(device, MSL_SMALL2, "scale_sigmoid_g"),
                 fma: pipe_opt(device, MSL_SMALL2, "fma_g"),
@@ -5351,6 +6631,12 @@ impl Runtime {
                 attn_splitk_p1: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p1"),
                 attn_splitk_p1_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p1_f16"),
                 attn_splitk_p1_q8: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p1_q8"),
+                attn_fa_p1: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa_p1"),
+                attn_fa_p1_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa_p1_f16"),
+                attn_fa3_p1: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa3_p1"),
+                attn_fa3_p1_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa3_p1_f16"),
+                attn_fa3_direct: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa3_direct"),
+                attn_fa3_direct_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa3_direct_f16"),
                 attn_splitk_p2: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p2"),
                 attn_flash_b: pipe_opt(device, MSL_FLASH_ATTN, "attn_flash_b"),
                 attn_flash_b_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_flash_b_f16"),
@@ -5488,6 +6774,16 @@ impl Runtime {
             Ok(v) => v != "off" && v != "0",
             Err(_) => true,
         };
+        let fa_env = std::env::var("UNDERKEEL_FA_DECODE").ok();
+        let fa_sel: u32 = match fa_env.as_deref() {
+            Some("4") => 4,
+            Some("3") => 3,
+            _ => 1,
+        };
+        let fa_mode = std::sync::atomic::AtomicU32::new(match fa_env.as_deref() {
+            Some(v) if v != "0" => fa_sel,
+            _ => 0,
+        });
         let prefill_fp16_mma = match std::env::var("UNDERKEEL_PREFILL_FP32") {
             Ok(v) => v == "0" || v == "off" || v == "false",
             Err(_) => true,
@@ -5521,10 +6817,53 @@ impl Runtime {
             keel_q4_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q6k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_geo_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_qkv_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_id_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_id_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q5k_id_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_dual_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q8_0_id_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_vec_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_id_vec_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_id_rpt_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_id_fma_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_id_tpk_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_id_gsw_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_id_gpf_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_dual_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_dual_sel_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_dual_sel_wide_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_idx3_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_dual_v_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_dual_sel_v_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_grp_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_grp_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_comb_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_comb_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            moe_route_pipe: std::cell::RefCell::new(None),
+            moe_fma_pipe: std::cell::RefCell::new(None),
+            moe_silu_pipe: std::cell::RefCell::new(None),
+            moe_gather_pipe: std::cell::RefCell::new(None),
+            moe_bcombine_pipe: std::cell::RefCell::new(None),
+            moe_combine_pipe: std::cell::RefCell::new(None),
+            moe_route1_pipe: std::cell::RefCell::new(None),
+            moe_fma0_pipe: std::cell::RefCell::new(None),
+            moe_topk2_pipe: std::cell::RefCell::new(None),
+            moe_dot2_pipe: std::cell::RefCell::new(None),
+            moe_dot2w_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            q6k_v5_idx_pipe: std::cell::RefCell::new(None),
+            moe_argmax_fresh: std::cell::Cell::new(false),
+            moe_topk3_pipe: std::cell::RefCell::new(None),
+            moe_dot2f_pipe: std::cell::RefCell::new(None),
+            moe_dot2b_pipe: std::cell::RefCell::new(None),
+            moe_topk3b_pipe: std::cell::RefCell::new(None),
             keel_q4k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q5k_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q5k_geo_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q5k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q8_0_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_mxfp4_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q8_0_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_f16_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_f16_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -5540,6 +6879,8 @@ impl Runtime {
             x_ht_buf: None,
             splitk_buf,
             splitk_on,
+            fa_mode,
+            fa_sel,
             untracked_on,
             concurrent_on,
             arena: None,
@@ -5674,6 +7015,15 @@ impl Runtime {
         }
     }
 
+    /// Host-view an activation slot. Valid until the next call that rewrites it.
+    pub fn act_slice(&self, off: Act, n: usize) -> &[f32] {
+        let act = self.act.as_ref().expect("act_slice before begin_model");
+        unsafe {
+            let ptr = (act.contents() as *const u8).add(off as usize) as *const f32;
+            std::slice::from_raw_parts(ptr, n)
+        }
+    }
+
     /// Host-read an activation slot (router logits, gate checks).
     pub fn read_act(&self, off: Act, dst: &mut [f32]) {
         let act = self.act.as_ref().expect("read_act before begin_model");
@@ -5794,6 +7144,17 @@ impl Runtime {
 
     fn keel_q6k_pipe(&self, rows: usize, cols: usize, cap: f32) -> ComputePipelineState {
         let key = (rows, cols, cap.to_bits());
+        // ROUND8 (copy-only): UNDERKEEL_Q6K_VEC routes through the
+        // vectorized-load generator, cached in its own map.
+        if crate::keel::q6k_vec_enabled() {
+            if let Some(p) = self.keel_q6k_vec_pipes.borrow().get(&key) {
+                return p.clone();
+            }
+            let src = crate::keel::q6k_matvec_program().msl_q6k_vec(rows, cols, cap);
+            let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k").expect("keel q6k vec pipeline");
+            self.keel_q6k_vec_pipes.borrow_mut().insert(key, p.clone());
+            return p;
+        }
         if let Some(p) = self.keel_q6k_pipes.borrow().get(&key) {
             return p.clone();
         }
@@ -5840,6 +7201,23 @@ impl Runtime {
         p
     }
 
+    /// ROUND15: Q4_K pipe honoring `q4k_geo_for`, paired with
+    /// `q4k_geo_grid`; falls back to the stock pipe when no geo
+    /// geometry applies. Indexed/batched Q4_K paths keep stock pipes.
+    fn keel_q4k_pipe_geo(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        let Some((nsg, nr)) = crate::keel::q4k_geo_for(rows) else {
+            return self.keel_q4k_pipe(rows, cols);
+        };
+        let key = (rows, cols, nsg, nr);
+        if let Some(p) = self.keel_q4k_geo_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, nsg, nr);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("keel q4k geo pipeline");
+        self.keel_q4k_geo_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
     fn keel_q4k_b_pipe(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> ComputePipelineState {
         let k_key = if k >= 9 && fp16_mma { 64 } else { k };
         let key = (rows, cols, k_key, fp16_mma);
@@ -5862,6 +7240,16 @@ impl Runtime {
         p
     }
 
+    fn keel_mxfp4_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_mxfp4_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::mxfp4_matvec_program().msl_mxfp4(rows, cols);
+        let p = pipe(&self.device, &src, "keel_mxfp4_matvec_mxfp4").expect("keel mxfp4 pipeline");
+        self.keel_mxfp4_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
     fn keel_q8_0_b_pipe(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> ComputePipelineState {
         let k_key = if k >= 9 && fp16_mma { 64 } else { k };
         let key = (rows, cols, k_key, fp16_mma);
@@ -5881,6 +7269,25 @@ impl Runtime {
         let src = crate::keel::q5k_matvec_program().msl_q5k(rows, cols);
         let p = pipe(&self.device, &src, "keel_q5k_matvec_q5k").expect("keel q5k pipeline");
         self.keel_q5k_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    /// ROUND12 (copy-only): Q5_K pipe honoring the UNDERKEEL_Q5K_GEO
+    /// geometry override for this row count (falls back to the stock
+    /// pipe when no geometry applies). Used ONLY by the plain
+    /// `enc_matvec` path, paired with `q5k_geo_grid`; the indexed and
+    /// batched Q5_K paths keep the stock pipe/grid.
+    fn keel_q5k_pipe_geo(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        let Some((nsg, nr)) = crate::keel::q5k_geo_for(rows) else {
+            return self.keel_q5k_pipe(rows, cols);
+        };
+        let key = (rows, cols, nsg, nr);
+        if let Some(p) = self.keel_q5k_geo_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q5k_matvec_program().msl_q5k_rpt(rows, cols, nsg, nr);
+        let p = pipe(&self.device, &src, "keel_q5k_matvec_q5k").expect("keel q5k geo pipeline");
+        self.keel_q5k_geo_pipes.borrow_mut().insert(key, p.clone());
         p
     }
 
@@ -5947,9 +7354,10 @@ impl Runtime {
                 match w.fmt {
                     Fmt::Q4_0 if self.keel_q4_active(*out) => { let _ = self.keel_q4_pipe(*out, *inn); }
                     Fmt::Q6_K if self.keel_q6k_active(*out) => { let _ = self.keel_q6k_pipe(*out, *inn, *cap); }
-                    Fmt::Q4_K => { let _ = self.keel_q4k_pipe(*out, *inn); }
+                    Fmt::Q4_K => { let _ = self.keel_q4k_pipe_geo(*out, *inn); }
                     Fmt::Q5_K => { let _ = self.keel_q5k_pipe(*out, *inn); }
                     Fmt::Q8_0 => { let _ = self.keel_q8_0_pipe(*out, *inn); }
+                    Fmt::Mxfp4 => { let _ = self.keel_mxfp4_pipe(*out, *inn); }
                     Fmt::F16 => { let _ = self.keel_f16_pipe(*out, *inn); }
                     Fmt::BF16 => { let _ = self.keel_bf16_pipe(*out, *inn); }
                     _ => {}
@@ -6006,7 +7414,7 @@ impl Runtime {
                                     return false;
                                 }
                             }
-                            Fmt::Q4_K | Fmt::Q5_K | Fmt::Q8_0 | Fmt::F16 | Fmt::BF16 => return false,
+                            Fmt::Q4_K | Fmt::Q5_K | Fmt::Q8_0 | Fmt::Mxfp4 | Fmt::F16 | Fmt::BF16 => return false,
                             Fmt::MlxQ4 => return false,
                             Fmt::MlxQ2 => return false,
                             Fmt::F32 => return false,
@@ -6033,7 +7441,7 @@ impl Runtime {
                                 return false;
                             }
                         }
-                        Fmt::Q8_0 | Fmt::F16 | Fmt::BF16 => {
+                        Fmt::Q8_0 | Fmt::Mxfp4 | Fmt::F16 | Fmt::BF16 => {
                             if *inn % 32 != 0 {
                                 return false;
                             }
@@ -6152,6 +7560,11 @@ impl Runtime {
                 }
                 Op::SiluMul { .. } => {
                     if self.pipes.silu_mul.is_none() {
+                        return false;
+                    }
+                }
+                Op::SiluMulOai { .. } => {
+                    if self.pipes.silu_mul_oai.is_none() {
                         return false;
                     }
                 }
@@ -6394,6 +7807,312 @@ impl Runtime {
         Some(unsafe { std::slice::from_raw_parts(ptr, g.vocab) })
     }
 
+    /// Embed `tok` into `g.x` and run `ops` in one command buffer.
+    /// Used by the MoE driver, which splits a token into an attention
+    /// segment and a data-dependent expert segment.
+    pub fn encode_embed_ops(
+        &mut self,
+        g: &Graph,
+        kv: &KvState,
+        pos: usize,
+        tok: u32,
+        ops: &[Op],
+    ) -> bool {
+        self.arena_stage = None;
+        let (wemb, hidden, scale) = match self.embed_q6k {
+            Some(v) => v,
+            None => return false,
+        };
+        let (p_emb, emb_blocks, emb_nt) = match self.embed_1_spec(wemb, hidden) {
+            Some(v) => v,
+            None => return false,
+        };
+        if kv.buf.is_none() || pos >= kv.cap || !self.ops_supported(ops) {
+            return false;
+        }
+        let arena = match self.arena.as_ref() {
+            Some(a) => a,
+            None => return false,
+        };
+        let act = match self.act.as_ref() {
+            Some(a) => a,
+            None => return false,
+        };
+        unsafe {
+            let dst = (self.argmax_buf.contents() as *mut u8).add(2048) as *mut u32;
+            *dst = tok;
+        }
+        #[repr(C)]
+        struct EmbedP {
+            base_off: u64,
+            blocks: u32,
+            scale: f32,
+        }
+        let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&p_emb);
+            enc.set_buffer(0, Some(arena), 0);
+            enc.set_buffer(1, Some(&self.argmax_buf), 2048);
+            enc.set_buffer(2, Some(act), g.x);
+            enc.set_bytes(
+                3,
+                std::mem::size_of::<EmbedP>() as u64,
+                &emb_prm as *const EmbedP as *const std::ffi::c_void,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize { width: emb_blocks as u64, height: 1, depth: 1 },
+                MTLSize { width: emb_nt, height: 1, depth: 1 },
+            );
+            for op in ops {
+                self.encode_op(&enc, op, kv, pos);
+            }
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        cmd.commit();
+        cmd.wait_until_completed();
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += 1;
+        true
+    }
+
+
+    // PHASE17 (timing-only): dense ablation harness for the async greedy
+    // decode path. UNDERKEEL_DENSE_DUMP=1 prints a one-shot classified
+    // op-graph dump; UNDERKEEL_DENSE_ABLATE=<arm[,arm...]> skips encode_op
+    // for ops of the named classes in encode_tokens_greedy_async only.
+    // Skips exist to price slices; their outputs are garbage by design and
+    // no default behavior changes when the envs are unset.
+    fn dense_class_names() -> [&'static str; 16] {
+        ["NONE", "Q", "K", "V", "O", "GATE", "UP", "DOWN", "HEAD", "ATTN",
+         "PREP", "NORM", "ACT", "OTHER", "QKVF", "QK"]
+    }
+
+    fn dense_mv_out(op: &Op) -> Option<usize> {
+        match op {
+            Op::Matvec { out, .. } => Some(*out),
+            Op::MatvecMlx { out, .. } => Some(*out),
+            _ => None,
+        }
+    }
+
+    fn dense_classify(ops: &[Op], logits: Act) -> Vec<u8> {
+        // Shape-primary classification, derived from the graph itself:
+        // qdim/kvdim from the first Attn op, hidden H from the head's inn,
+        // FFN intermediate F from the down-projection's inn. Position is
+        // used only for the K/V and gate/up tie-breaks inside a segment.
+        // PHASE17 revision: the Qwen3 graph fuses Q+K (out=qdim+kvdim) on
+        // half its layers and Q+K+V (out=qdim+2*kvdim) on the other half,
+        // and fuses gate+up (out=2F) on all layers — the first positional
+        // classifier misread it; shapes are the ground truth (dump-verified).
+        const Q: u8 = 1; const K: u8 = 2; const V: u8 = 3; const O: u8 = 4;
+        const GATE: u8 = 5; const UP: u8 = 6; const DOWN: u8 = 7;
+        const HEAD: u8 = 8; const ATTN: u8 = 9; const PREP: u8 = 10;
+        const NORM: u8 = 11; const ACT: u8 = 12; const OTHER: u8 = 13;
+        const QKVF: u8 = 14; const QK: u8 = 15;
+        let mut cls = vec![0u8; ops.len()];
+        let (mut qdim, mut kvdim) = (0usize, 0usize);
+        let mut attn_out = u64::MAX;
+        for op in ops {
+            if let Op::Attn { heads, hd, kvh, out, .. } = op {
+                qdim = heads * hd;
+                kvdim = kvh * hd;
+                attn_out = *out;
+                break;
+            }
+        }
+        let mut hidden = 0usize;
+        for op in ops {
+            match op {
+                Op::Matvec { inn, y, .. } if *y == logits => hidden = *inn,
+                Op::MatvecMlx { inn, y, .. } if *y == logits => hidden = *inn,
+                _ => {}
+            }
+        }
+        // F: inn of a matvec with out == hidden whose inn is neither the
+        // attention width (O-proj) nor hidden itself.
+        let mut f_dim = 0usize;
+        for op in ops {
+            let (inn, out, y) = match op {
+                Op::Matvec { inn, out, y, .. } => (*inn, *out, *y),
+                Op::MatvecMlx { inn, out, y, .. } => (*inn, *out, *y),
+                _ => continue,
+            };
+            if y != logits && out == hidden && inn != qdim && inn != hidden {
+                f_dim = inn;
+            }
+        }
+        let mut seg_fused_qkv = false;
+        let mut kv_seen = 0usize;
+        let mut f_seen = 0usize;
+        for (i, op) in ops.iter().enumerate() {
+            match op {
+                Op::Matvec { inn, out, x, y, .. } | Op::MatvecMlx { inn, out, x, y, .. } => {
+                    let (inn, out) = (*inn, *out);
+                    cls[i] = if *y == logits {
+                        HEAD
+                    } else if *x == attn_out {
+                        O // consumes the Attn op's out slot — exact at any shape
+                    } else if qdim > 0 && out == qdim + 2 * kvdim {
+                        seg_fused_qkv = true;
+                        QKVF
+                    } else if qdim > 0 && out == qdim + kvdim {
+                        seg_fused_qkv = true;
+                        QK
+                    } else if f_dim > 0 && inn == f_dim {
+                        DOWN
+                    } else if out == qdim {
+                        Q
+                    } else if out == kvdim {
+                        if seg_fused_qkv {
+                            V
+                        } else {
+                            kv_seen += 1;
+                            if kv_seen == 1 { K } else { V }
+                        }
+                    } else if inn == qdim && out == hidden {
+                        O
+                    } else if f_dim > 0 && out == 2 * f_dim {
+                        GATE // fused gate+up (desc shows out=2F)
+                    } else if f_dim > 0 && out == f_dim {
+                        f_seen += 1;
+                        if f_seen == 1 { GATE } else { UP }
+                    } else {
+                        OTHER
+                    };
+                }
+                Op::KeelDual { .. } => {
+                    cls[i] = GATE;
+                }
+                Op::Attn { .. } | Op::AttnB { .. } => {
+                    seg_fused_qkv = false;
+                    kv_seen = 0;
+                    f_seen = 0;
+                    cls[i] = ATTN;
+                }
+                Op::Prep { .. } | Op::StdPrep { .. } | Op::Rope { .. } => {
+                    cls[i] = PREP;
+                }
+                Op::RmsNorm { .. } | Op::Chain { .. } | Op::Tail { .. }
+                | Op::TailNorm { .. } | Op::ResNorm { .. } => {
+                    cls[i] = NORM;
+                }
+                Op::Act { .. } | Op::SiluMul { .. } | Op::SiluMulOai { .. } | Op::GateMul { .. } => {
+                    cls[i] = ACT;
+                }
+                _ => {
+                    cls[i] = OTHER;
+                }
+            }
+        }
+        cls
+    }
+
+    fn dense_arm_mask(arm: &str) -> u32 {
+        const Q: u8 = 1; const K: u8 = 2; const V: u8 = 3; const O: u8 = 4;
+        const GATE: u8 = 5; const UP: u8 = 6; const DOWN: u8 = 7;
+        const HEAD: u8 = 8; const ATTN: u8 = 9; const PREP: u8 = 10;
+        const NORM: u8 = 11; const ACT: u8 = 12;
+        const QKVF: u8 = 14; const QK: u8 = 15;
+        let bit = |c: u8| 1u32 << c;
+        match arm {
+            "noq" => bit(Q),
+            "nok" => bit(K),
+            "nov" => bit(V),
+            "nokv" => bit(K) | bit(V),
+            "noqk" => bit(QK),
+            "noqkvf" => bit(QKVF),
+            "noqkv" => bit(QKVF) | bit(QK) | bit(V),
+            "noattnmatvec" => bit(Q) | bit(K) | bit(V) | bit(O) | bit(QKVF) | bit(QK),
+            "noo" => bit(O),
+            "nogate" => bit(GATE),
+            "noup" => bit(UP),
+            "nogu" => bit(GATE) | bit(UP),
+            "nodown" => bit(DOWN),
+            "noffn" => bit(GATE) | bit(UP) | bit(DOWN) | bit(ACT),
+            "noact" => bit(ACT),
+            "noattncore" => bit(ATTN),
+            "noprep" => bit(PREP),
+            "nonorm" => bit(NORM),
+            "nolmhead" => bit(HEAD),
+            "noattnseg" => bit(Q) | bit(K) | bit(V) | bit(O) | bit(ATTN) | bit(PREP) | bit(QKVF) | bit(QK),
+            "noall" => {
+                bit(Q) | bit(K) | bit(V) | bit(O) | bit(GATE) | bit(UP)
+                    | bit(DOWN) | bit(HEAD) | bit(ATTN) | bit(PREP) | bit(NORM)
+                    | bit(ACT) | bit(QKVF) | bit(QK) | (1u32 << 13)
+            }
+            _ => 0,
+        }
+    }
+
+    fn dense_op_desc(op: &Op) -> String {
+        match op {
+            Op::Matvec { w, x, y, inn, out, pro, cap } => {
+                let pro = match pro {
+                    Prologue::None => "None",
+                    Prologue::Rms { .. } => "Rms",
+                    Prologue::ActPair { .. } => "ActPair",
+                };
+                format!("Matvec fmt={:?} rows={} cols={} len={} inn={} out={} x={} y={} pro={} cap={}",
+                    w.fmt, w.rows, w.cols, w.len, inn, out, x, y, pro, cap)
+            }
+            Op::MatvecMlx { w, inn, out, x, y, .. } => {
+                format!("MatvecMlx fmt={:?} rows={} cols={} inn={} out={} x={} y={}",
+                    w.fmt, w.rows, w.cols, inn, out, x, y)
+            }
+            Op::RmsNorm { rows, n, w, .. } => {
+                format!("RmsNorm rows={} n={} w={}", rows, n, w.is_some())
+            }
+            Op::Attn { layer, heads, hd, kvh, win, prep, .. } => {
+                format!("Attn layer={} heads={} hd={} kvh={} win={} prep={}",
+                    layer, heads, hd, kvh, win, prep.is_some())
+            }
+            Op::Prep { layer, heads, kvh, hd, .. } => {
+                format!("Prep layer={} heads={} kvh={} hd={}", layer, heads, kvh, hd)
+            }
+            Op::StdPrep { .. } => "StdPrep".to_string(),
+            Op::ResNorm { .. } => "ResNorm".to_string(),
+            Op::Chain { n, .. } => format!("Chain n={}", n),
+            Op::Tail { n, .. } => format!("Tail n={}", n),
+            Op::TailNorm { n, .. } => format!("TailNorm n={}", n),
+            Op::Rope { heads, hd, .. } => format!("Rope heads={} hd={}", heads, hd),
+            Op::Act { n, .. } => format!("Act n={}", n),
+            Op::Add { n, .. } => format!("Add n={}", n),
+            Op::Adds { n, .. } => format!("Adds n={}", n),
+            Op::Copy { n, dst_per_pos, .. } => {
+                format!("Copy n={} dst_per_pos={}", n, dst_per_pos)
+            }
+            Op::Softcap { n, cap, .. } => format!("Softcap n={} cap={}", n, cap),
+            Op::KeelDual { inn, out, .. } => format!("KeelDual inn={} out={}", inn, out),
+            Op::KeelMlp { inn, out, .. } => format!("KeelMlp inn={} out={}", inn, out),
+            Op::MatvecMlxB { inn, out, k, .. } => {
+                format!("MatvecMlxB inn={} out={} k={}", inn, out, k)
+            }
+            Op::AttnB { layer, heads, hd, kvh, k, .. } => {
+                format!("AttnB layer={} heads={} hd={} kvh={} k={}", layer, heads, hd, kvh, k)
+            }
+            Op::HeadPrep { layer, heads, kvh, hd, .. } => {
+                format!("HeadPrep layer={} heads={} kvh={} hd={}", layer, heads, kvh, hd)
+            }
+            Op::HeadPrepB { layer, heads, kvh, hd, k, .. } => {
+                format!("HeadPrepB layer={} heads={} kvh={} hd={} k={}", layer, heads, kvh, hd, k)
+            }
+            Op::DeltaStep { .. } => "DeltaStep".to_string(),
+            Op::DeltaStepB { .. } => "DeltaStepB".to_string(),
+            Op::GateMul { .. } => "GateMul".to_string(),
+            Op::SiluMul { .. } => "SiluMul".to_string(),
+            Op::SiluMulOai { .. } => "SiluMulOai".to_string(),
+            Op::ScaleSigmoid { .. } => "ScaleSigmoid".to_string(),
+            Op::Fma { .. } => "Fma".to_string(),
+            Op::Zero { .. } => "Zero".to_string(),
+            Op::AddBias { .. } => "AddBias".to_string(),
+        }
+    }
+
     pub fn encode_tokens_greedy_async(
         &mut self,
         g: &Graph,
@@ -6438,6 +8157,41 @@ impl Runtime {
         let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
         let arg_prm = ArgP { n: g.vocab as u32 };
 
+        // PHASE17 (timing-only): dense ablation setup. Inert unless the
+        // DENSE envs are set: mask 0 keeps the stock op loop byte-identical.
+        let dense_env = std::env::var("UNDERKEEL_DENSE_ABLATE").unwrap_or_default();
+        let dense_dump = std::env::var("UNDERKEEL_DENSE_DUMP").is_ok();
+        let dense_cls: Vec<u8> = if !dense_env.is_empty() || dense_dump {
+            Self::dense_classify(&g.ops, g.logits)
+        } else {
+            Vec::new()
+        };
+        let mut dense_mask: u32 = 0;
+        for arm in dense_env.split(',') {
+            dense_mask |= Self::dense_arm_mask(arm.trim());
+        }
+        if dense_dump {
+            static DUMPED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            let _ = DUMPED.get_or_init(|| {
+                let names = Self::dense_class_names();
+                let mut counts = [0usize; 16];
+                for c in &dense_cls {
+                    counts[*c as usize] += 1;
+                }
+                eprintln!("[dense-dump] ops={} x={} logits={} vocab={}",
+                    g.ops.len(), g.x, g.logits, g.vocab);
+                for (name, n) in names.iter().zip(counts.iter()) {
+                    if *n > 0 {
+                        eprintln!("[dense-dump] class {} count {}", name, n);
+                    }
+                }
+                for (i, op) in g.ops.iter().enumerate() {
+                    eprintln!("[dense-dump] {:4} {:5} {}", i, names[dense_cls[i] as usize],
+                        Self::dense_op_desc(op));
+                }
+            });
+        }
+
         let t_wall0 = std::time::Instant::now();
         let mut last_cmd: Option<CommandBuffer> = None;
         let mut step = 0usize;
@@ -6460,7 +8214,11 @@ impl Runtime {
                         MTLSize { width: emb_nt, height: 1, depth: 1 },
                     );
                     // 2. Full transformer forward graph at `pos`
-                    for op in &g.ops {
+                    for (oi, op) in g.ops.iter().enumerate() {
+                        // PHASE17 (timing-only): dense ablation skip arms.
+                        if dense_mask != 0 && (dense_mask >> dense_cls[oi]) & 1 == 1 {
+                            continue;
+                        }
                         self.encode_op(&enc, op, kv, pos);
                     }
                     // 3. 2-stage GPU argmax -> updates cur_id and out_ids[s]
@@ -6978,12 +8736,12 @@ impl Runtime {
                             }
                             Fmt::Q4_K => {
                                 if single_last {
-                                    let kp = self.keel_q4k_pipe(*out, *inn);
+                                    let kp = self.keel_q4k_pipe_geo(*out, *inn);
                                     enc.set_compute_pipeline_state(&kp);
                                     enc.set_buffer(0, Some(arena), w.off);
                                     enc.set_buffer(1, Some(act), x_off);
                                     enc.set_buffer(2, Some(act), *y);
-                                    let (groups, threads) = crate::keel::q4k_grid(*out);
+                                    let (groups, threads) = crate::keel::q4k_geo_grid(*out);
                                     enc.dispatch_thread_groups(
                                         MTLSize { width: groups as u64, height: 1, depth: 1 },
                                         MTLSize { width: threads as u64, height: 1, depth: 1 },
@@ -7621,7 +9379,3199 @@ impl Runtime {
         true
     }
 
-    fn encode_op(&self, enc: &ComputeCommandEncoderRef, op: &Op, kv: &KvState, pos: usize) {
+
+    // ROUND7 (copy-only): two-stage GPU argmax over the act-arena logits,
+    // mirroring encode_token_argmax's dispatches; result lands in
+    // argmax_buf+2048. Returns false when the pipes are unavailable.
+    pub(crate) fn encode_argmax_logits(&self, enc: &ComputeCommandEncoderRef, logits: Act, vocab: usize) -> bool {
+        let (Some(p1), Some(p2)) = (self.pipes.argmax_p1.as_ref(), self.pipes.argmax_p2.as_ref()) else {
+            return false;
+        };
+        let act = match self.act.as_ref() {
+            Some(a) => a,
+            None => return false,
+        };
+        #[repr(C)]
+        struct P {
+            n: u32,
+        }
+        let prm = P { n: vocab as u32 };
+        enc.set_compute_pipeline_state(p1);
+        enc.set_buffer(0, Some(act), logits);
+        enc.set_buffer(1, Some(&self.argmax_buf), 0);
+        enc.set_buffer(2, Some(&self.argmax_buf), 1024);
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 256, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        enc.set_compute_pipeline_state(p2);
+        enc.set_buffer(0, Some(&self.argmax_buf), 0);
+        enc.set_buffer(1, Some(&self.argmax_buf), 1024);
+        enc.set_buffer(2, Some(&self.argmax_buf), 2048);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    pub(crate) fn argmax_result(&self) -> u32 {
+        let ptr = unsafe { (self.argmax_buf.contents() as *const u8).add(2048) as *const u32 };
+        unsafe { *ptr }
+    }
+
+    pub fn submit_encoder<F>(&mut self, f: F) -> bool
+    where
+        F: FnOnce(&Runtime, &ComputeCommandEncoderRef),
+    {
+        self.arena_stage = None;
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            f(self, &enc);
+            enc.end_encoding();
+        }
+        let enc_s = t_enc0.elapsed().as_secs_f64();
+        self.stat_enc += enc_s;
+        let t0 = std::time::Instant::now();
+        cmd.commit();
+        cmd.wait_until_completed();
+        if cmd.status() == MTLCommandBufferStatus::Error {
+            panic!("MoE command buffer failed");
+        }
+        let wall_s = t0.elapsed().as_secs_f64();
+        self.stat_wall += wall_s;
+        // ROUND16 (harness-only): BARE-floor probe -- per-submit
+        // (enc, wall, gpu_span) samples under UNDERKEEL_BARE_PROBE.
+        static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PROBE.get_or_init(|| std::env::var("UNDERKEEL_BARE_PROBE").is_ok()) {
+            let (gs, ge): (f64, f64) = unsafe {
+                #[allow(unused_imports)]
+                use metal::foreign_types::{ForeignType as _, ForeignTypeRef as _};
+                use metal::objc::{msg_send, sel, sel_impl};
+                let p = cmd.as_ptr() as *mut metal::objc::runtime::Object;
+                let ok: bool = msg_send![p, respondsToSelector: sel!(GPUStartTime)];
+                if ok {
+                    (msg_send![p, GPUStartTime], msg_send![p, GPUEndTime])
+                } else {
+                    (0.0, -1.0)
+                }
+            };
+            let span = if ge > gs { ge - gs } else { -1.0 };
+            crate::gguf_llm::probe_push(enc_s, wall_s, span);
+        }
+        self.stat_n += 1;
+        true
+    }
+
+
+    /// ROUND9 (copy-only): batched embedding lookup for a whole chunk:
+    /// ids staged once into batch_buf@65536 (the monolith's slot), one
+    /// dispatch writes x[t] = embed[ids[t]] for all t. Unlike
+    /// encode_embed (shared single-token CPU slot), safe to encode once
+    /// per submit for many tokens.
+    pub(crate) fn encode_embed_b(&self, enc: &ComputeCommandEncoderRef, ids: &[u32], x: Act) -> bool {
+        let (wemb, hidden, scale) = match self.embed_q6k {
+            Some(v) => v,
+            None => return false,
+        };
+        let (p_emb, emb_blocks, emb_nt) = match self.embed_b_spec(wemb, hidden) {
+            Some(v) => v,
+            None => return false,
+        };
+        if ids.is_empty() || ids.len() > 512 {
+            return false;
+        }
+        unsafe {
+            let dst = (self.batch_buf.contents() as *mut u8).add(65536) as *mut u32;
+            std::ptr::copy_nonoverlapping(ids.as_ptr(), dst, ids.len());
+        }
+        #[repr(C)]
+        struct EmbedP {
+            base_off: u64,
+            blocks: u32,
+            scale: f32,
+        }
+        let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&p_emb);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_buffer(1, Some(&self.batch_buf), 65536);
+        enc.set_buffer(2, Some(act), x);
+        enc.set_bytes(3, std::mem::size_of::<EmbedP>() as u64, &emb_prm as *const EmbedP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: emb_blocks as u64, height: ids.len() as u64, depth: 1 },
+            MTLSize { width: emb_nt, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    pub(crate) fn encode_embed(&self, enc: &ComputeCommandEncoderRef, x: Act, tok: u32) -> bool {
+        let (wemb, hidden, scale) = match self.embed_q6k {
+            Some(v) => v,
+            None => return false,
+        };
+        let (p_emb, emb_blocks, emb_nt) = match self.embed_1_spec(wemb, hidden) {
+            Some(v) => v,
+            None => return false,
+        };
+        let arena = match self.arena.as_ref() {
+            Some(a) => a,
+            None => return false,
+        };
+        let act = match self.act.as_ref() {
+            Some(a) => a,
+            None => return false,
+        };
+        unsafe {
+            let dst = (self.argmax_buf.contents() as *mut u8).add(2048) as *mut u32;
+            *dst = tok;
+        }
+        #[repr(C)]
+        struct EmbedP {
+            base_off: u64,
+            blocks: u32,
+            scale: f32,
+        }
+        let emb_prm = EmbedP { base_off: wemb.off, blocks: emb_blocks, scale };
+        enc.set_compute_pipeline_state(&p_emb);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_buffer(1, Some(&self.argmax_buf), 2048);
+        enc.set_buffer(2, Some(act), x);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<EmbedP>() as u64,
+            &emb_prm as *const EmbedP as *const std::ffi::c_void,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize { width: emb_blocks as u64, height: 1, depth: 1 },
+            MTLSize { width: emb_nt, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    fn q4k_indexed_pipe(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_id_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let stride = (rows as u64) * ((cols as u64) / 256) * 144;
+        let groups = crate::keel::q4k_indexed_grid(rows).0 as u64;
+        let src = indexed_expert_msl(
+            crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::idx_nsg(), 4),
+            stride,
+            rows as u64,
+            x_stride,
+            groups,
+        );
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").unwrap_or_else(|e| {
+            panic!("indexed Q4_K pipeline: {e}\n{src}")
+        });
+        self.keel_q4k_id_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    fn q6k_indexed_pipe(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        // ROUND11 (copy-only): UNDERKEEL_Q6K_FMA routes through the
+        // raw-mask dual-FMA generator (same transform contract).
+        if crate::keel::q6k_fma_enabled() {
+            if let Some(p) = self.keel_q6k_id_fma_pipes.borrow().get(&(rows, cols, x_stride)) {
+                return p.clone();
+            }
+            let stride = (rows as u64) * ((cols as u64) / 256) * 210;
+            let groups = crate::keel::q6k_grid(rows).0 as u64;
+            let src = indexed_expert_msl(
+                crate::keel::q6k_matvec_program().msl_q6k_fma(rows, cols, 0.0),
+                stride,
+                rows as u64,
+                x_stride,
+                groups,
+            );
+            let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k").unwrap_or_else(|e| {
+                panic!("indexed Q6_K fma pipeline: {e}\n{src}")
+            });
+            self.keel_q6k_id_fma_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+            return p;
+        }
+        // ROUND8 (copy-only): UNDERKEEL_Q6K_RPT4 routes through the
+        // 4-rows-per-simdgroup geometry (indexed path only).
+        if crate::keel::q6k_rpt4_enabled() && rows % 8 == 0 {
+            if let Some(p) = self.keel_q6k_id_rpt_pipes.borrow().get(&(rows, cols, x_stride)) {
+                return p.clone();
+            }
+            let stride = (rows as u64) * ((cols as u64) / 256) * 210;
+            let nsg: u64 = if rows % 16 == 0 { 4 } else { 2 };
+            let groups = (rows as u64) / (nsg * 4);
+            let src = indexed_expert_msl(
+                crate::keel::q6k_matvec_program().msl_q6k_rpt(rows, cols),
+                stride,
+                rows as u64,
+                x_stride,
+                groups,
+            );
+            let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k").unwrap_or_else(|e| {
+                panic!("indexed Q6_K rpt pipeline: {e}\n{src}")
+            });
+            self.keel_q6k_id_rpt_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+            return p;
+        }
+        // ROUND8 (copy-only): UNDERKEEL_Q6K_VEC routes through the
+        // vectorized-load generator (same transform contract).
+        if crate::keel::q6k_vec_enabled() {
+            if let Some(p) = self.keel_q6k_id_vec_pipes.borrow().get(&(rows, cols, x_stride)) {
+                return p.clone();
+            }
+            let stride = (rows as u64) * ((cols as u64) / 256) * 210;
+            let groups = crate::keel::q6k_grid(rows).0 as u64;
+            let src = indexed_expert_msl(
+                crate::keel::q6k_matvec_program().msl_q6k_vec(rows, cols, 0.0),
+                stride,
+                rows as u64,
+                x_stride,
+                groups,
+            );
+            let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k").unwrap_or_else(|e| {
+                panic!("indexed Q6_K vec pipeline: {e}\n{src}")
+            });
+            self.keel_q6k_id_vec_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+            return p;
+        }
+        if let Some(p) = self.keel_q6k_id_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let stride = (rows as u64) * ((cols as u64) / 256) * 210;
+        let groups = crate::keel::q6k_grid(rows).0 as u64;
+        let src = indexed_expert_msl(
+            crate::keel::q6k_matvec_program().msl_q6k(rows, cols, 0.0),
+            stride,
+            rows as u64,
+            x_stride,
+            groups,
+        );
+        let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k").unwrap_or_else(|e| {
+            panic!("indexed Q6_K pipeline: {e}\n{src}")
+        });
+        self.keel_q6k_id_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    // ROUND14 (copy-only): TPACK pipe for the load-time Q6_K repack.
+    // Deliberately a SEPARATE getter, reachable only from the two
+    // expert-down encode call sites via encode_q6k_indexed(.., tpk):
+    // the transposed layout is a property of the down-stack tensors,
+    // not of Q6_K in general — the generic indexed path (Submit A
+    // segment matvecs: K/V projections are Q6_K too) must never see it.
+    fn q6k_indexed_pipe_tpk(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q6k_id_tpk_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let stride = (rows as u64) * ((cols as u64) / 256) * 210;
+        let groups = crate::keel::q6k_grid(rows).0 as u64;
+        let src = indexed_expert_msl(
+            crate::keel::q6k_matvec_program().msl_q6k_tpk(rows, cols, 0.0),
+            stride,
+            rows as u64,
+            x_stride,
+            groups,
+        );
+        let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k").unwrap_or_else(|e| {
+            panic!("indexed Q6_K tpk pipeline: {e}\n{src}")
+        });
+        self.keel_q6k_id_tpk_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    // ROUND13 (copy-only): slot-interleaved gather pipe for the
+    // indexed Q6_K expert path (UNDERKEEL_Q6K_GSW).
+    fn q6k_indexed_pipe_gsw(&self, rows: usize, cols: usize, x_stride: u64, k: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q6k_id_gsw_pipes.borrow().get(&(rows, cols, x_stride, k)) {
+            return p.clone();
+        }
+        let stride = (rows as u64) * ((cols as u64) / 256) * 210;
+        let src = indexed_expert_msl_gsw(
+            crate::keel::q6k_matvec_program().msl_q6k(rows, cols, 0.0),
+            stride,
+            rows as u64,
+            x_stride,
+            k as u64,
+        );
+        let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k").unwrap_or_else(|e| {
+            panic!("indexed Q6_K gsw pipeline: {e}\n{src}")
+        });
+        self.keel_q6k_id_gsw_pipes.borrow_mut().insert((rows, cols, x_stride, k), p.clone());
+        p
+    }
+
+    // ROUND13 (copy-only): load-ahead gather pipe for the indexed
+    // Q6_K expert path (UNDERKEEL_Q6K_GPF).
+    fn q6k_indexed_pipe_gpf(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q6k_id_gpf_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let stride = (rows as u64) * ((cols as u64) / 256) * 210;
+        let groups = crate::keel::q6k_grid(rows).0 as u64;
+        let src = indexed_expert_msl(
+            crate::keel::q6k_matvec_program().msl_q6k_gpf(rows, cols, 0.0),
+            stride,
+            rows as u64,
+            x_stride,
+            groups,
+        );
+        let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k").unwrap_or_else(|e| {
+            panic!("indexed Q6_K gpf pipeline: {e}\n{src}")
+        });
+        self.keel_q6k_id_gpf_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    // ROUND6 (copy-only): down+combine pipes (Q4_K and Q6_K variants).
+    fn q4k_comb_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_comb_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let stride = (rows as u64) * ((cols as u64) / 256) * 144;
+        let groups = crate::keel::q4k_indexed_grid(rows).0 as u64;
+        let src = combine_indexed_expert_msl(
+            crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::idx_nsg(), 4),
+            stride, rows as u64, cols as u64, groups, false,
+        );
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k combine pipeline");
+        self.keel_q4k_comb_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    fn q6k_comb_pipe(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q6k_comb_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let stride = (rows as u64) * ((cols as u64) / 256) * 210;
+        let groups = crate::keel::q6k_grid(rows).0 as u64;
+        let src = combine_indexed_expert_msl(
+            crate::keel::q6k_matvec_program().msl_q6k(rows, cols, 0.0),
+            stride, rows as u64, x_stride, groups, true,
+        );
+        let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k").expect("q6k combine pipeline");
+        self.keel_q6k_comb_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    /// ROUND6 (copy-only): down-projection for all k experts with the
+    /// scale-weighted sum folded in: out[r] = sum_s scales[s] *
+    /// (down[expert_s] . x_s)[r]. Replaces the indexed down dispatch
+    /// plus the separate FMA pass.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_down_combine(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        down_off: u64,
+        q6k: bool,
+        ids: Act,
+        scales: Act,
+        x: Act,
+        out: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+    ) {
+        let (p, groups, threads) = if q6k {
+            let p = self.q6k_comb_pipe(rows, cols, cols as u64);
+            let (g, t) = crate::keel::q6k_grid(rows);
+            (p, g as u64, t as u64)
+        } else {
+            let p = self.q4k_comb_pipe(rows, cols);
+            let (g, t) = crate::keel::q4k_indexed_grid(rows);
+            (p, g as u64, t as u64)
+        };
+        enc.set_compute_pipeline_state(&p);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_buffer(0, Some(arena), down_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), out);
+        enc.set_buffer(3, Some(act), ids);
+        enc.set_buffer(4, Some(act), scales);
+        let kk = k as u32;
+        enc.set_bytes(5, 4, &kk as *const u32 as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: groups, height: 1, depth: 1 },
+            MTLSize { width: threads, height: 1, depth: 1 },
+        );
+    }
+
+    // ROUND6 (copy-only): fused gate+up+SiLU indexed-expert pipe.
+    fn q4k_dual_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_dual_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        let stride = (rows * (cols / 256) * 144) as u64;
+        let src = dual_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual indexed pipeline");
+        self.keel_q4k_dual_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    /// ROUND6 (copy-only): one dispatch computing silu(gate·x) * (up·x)
+    /// for all k selected experts: y[slot*rows + r]. rows%16==0 and
+    /// cols%256==0 are the caller's responsibility (fallback path exists).
+    #[allow(clippy::too_many_arguments)]
+    /// ROUND12 (copy-only): pipeline for the fused mixed-format QKV
+    /// kernel (`KernelProgram::msl_qkv_fused`).
+    fn keel_qkv_pipe(&self, qk_rows: usize, v_rows: usize, cols: usize) -> ComputePipelineState {
+        let key = (qk_rows, v_rows, cols);
+        if let Some(p) = self.keel_qkv_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_qkv_fused(qk_rows, v_rows, cols);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_qkvf").expect("keel qkv fused pipeline");
+        self.keel_qkv_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    /// ROUND12 (copy-only): ONE dispatch for the Q4_K Q|K projection
+    /// plus the Q6_K V projection from the same x (decode QKV fusion).
+    /// Outputs land in exactly the slots the two stock dispatches
+    /// write. Returns false (caller falls back to the stock ops) when
+    /// the shapes are outside the fused kernel's geometry.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enc_matvec_qkv_fused(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        wqk: &TensorRef,
+        wv: &TensorRef,
+        x: Act,
+        yqk: Act,
+        yv: Act,
+        inn: usize,
+        qk_rows: usize,
+        v_rows: usize,
+    ) -> bool {
+        if qk_rows == 0 || v_rows == 0 || v_rows % 8 != 0 || inn % 256 != 0 {
+            return false;
+        }
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let kpipe = self.keel_qkv_pipe(qk_rows, v_rows, inn);
+        enc.set_compute_pipeline_state(&kpipe);
+        enc.set_buffer(0, Some(arena), wqk.off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), yqk);
+        enc.set_buffer(3, Some(arena), wv.off);
+        enc.set_buffer(4, Some(act), yv);
+        let (groups, threads) = crate::keel::qkv_fused_grid(qk_rows, v_rows);
+        enc.dispatch_thread_groups(
+            MTLSize { width: groups as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    pub(crate) fn encode_q4k_dual_indexed(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate_off: u64,
+        up_off: u64,
+        ids: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+    ) {
+        let p = self.q4k_dual_pipe(rows, cols);
+        enc.set_compute_pipeline_state(&p);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_buffer(0, Some(arena), gate_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids);
+        enc.set_buffer(4, Some(arena), up_off);
+        let (groups, threads) = crate::keel::q4k_dual_grid(rows);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+    }
+
+    // ROUND13 (copy-only): sel-dual pipe (dual gate+up kernel with the
+    // redundant in-kernel topk selection; see dual_sel_indexed_expert_msl).
+    // PHASE33: wide (2-slot) dual-sel pipe, env UNDERKEEL_DUAL_WIDE=2.
+    fn q4k_dual_sel_wide_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_dual_sel_wide_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        let stride = (rows * (cols / 256) * 144) as u64;
+        let src = dual_sel_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        let groups = crate::keel::q4k_dual_grid(rows).0 as u64;
+        let src = dual_sel_wide_msl(src, groups, rows as u64);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual-sel wide pipeline");
+        self.keel_q4k_dual_sel_wide_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    fn q4k_dual_sel_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_dual_sel_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        let stride = (rows * (cols / 256) * 144) as u64;
+        let src = dual_sel_indexed_expert_msl_n(src, stride, rows as u64, 0, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        if std::env::var("UNDERKEEL_DUMP_MSL").is_ok() {
+            eprintln!("===DUALSEL MSL BEGIN===\n{src}\n===DUALSEL MSL END===");
+        }
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual-sel indexed pipeline");
+        self.keel_q4k_dual_sel_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    /// ROUND13 (copy-only): dual gate+up+SiLU dispatch that derives the
+    /// expert selection itself from the router logits (buffer 5) and
+    /// writes ids/scales (buffers 6/7) for the stock downstream readers.
+    /// Caller must have encoded dot2 (and NOT topk3) for this layer and
+    /// must gate on the topk3 conditions (k <= 8, n_expert <= 128).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_q4k_dual_sel_indexed(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate_off: u64,
+        up_off: u64,
+        ids: Act,
+        scales: Act,
+        logits: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        n_expert: usize,
+        norm: bool,
+        scale: f32,
+    ) {
+        #[repr(C)]
+        struct RouteP {
+            n_expert: u32,
+            hidden: u32,
+            k: u32,
+            norm: u32,
+            scale: f32,
+        }
+        let p = RouteP {
+            n_expert: n_expert as u32,
+            hidden: cols as u32,
+            k: k as u32,
+            norm: u32::from(norm),
+            scale,
+        };
+        let wide = crate::keel::dual_wide() == 2 && k % 2 == 0;
+        let kpipe = if wide {
+            self.q4k_dual_sel_wide_pipe(rows, cols)
+        } else {
+            self.q4k_dual_sel_pipe(rows, cols)
+        };
+        enc.set_compute_pipeline_state(&kpipe);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_buffer(0, Some(arena), gate_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids);
+        enc.set_buffer(4, Some(arena), up_off);
+        enc.set_buffer(5, Some(act), logits);
+        enc.set_buffer(6, Some(act), ids);
+        enc.set_buffer(7, Some(act), scales);
+        enc.set_bytes(8, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        let (groups, threads) = if wide {
+            crate::keel::q4k_dual_wide_grid(rows, k)
+        } else {
+            let (g, t) = crate::keel::q4k_dual_grid(rows);
+            (g * k, t)
+        };
+        enc.dispatch_thread_groups(
+            MTLSize { width: groups as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+    }
+
+    // SPEC-VERIFY M2: strided-x variant of the decode dual pipe (SAME
+    // geometry as q4k_dual_pipe — dual_nsg_for/dual_nr_for — so each
+    // slot's accumulation matches decode's dual bit for bit; only the
+    // per-slot x row changes: x = x_base + slot * x_stride, the grouped
+    // verify layout over gathered rows).
+    fn q4k_dual_v_pipe(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_dual_v_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        let stride = (rows * (cols / 256) * 144) as u64;
+        let src = dual_indexed_expert_msl_n(src, stride, rows as u64, x_stride, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual-v indexed pipeline");
+        self.keel_q4k_dual_v_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    /// SPEC-VERIFY M2: dual gate+up+SiLU over `slots` gathered rows in
+    /// ONE dispatch (slot = global grouped row; ids at buffer 3 are the
+    /// batched pbids; x rows at x_stride in the gathered buffer).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_q4k_dual_v(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate_off: u64,
+        up_off: u64,
+        ids: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        slots: usize,
+        x_stride: u64,
+    ) {
+        let p = self.q4k_dual_v_pipe(rows, cols, x_stride);
+        enc.set_compute_pipeline_state(&p);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_buffer(0, Some(arena), gate_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids);
+        enc.set_buffer(4, Some(arena), up_off);
+        let (groups, threads) = crate::keel::q4k_dual_grid(rows);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * slots) as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+    }
+
+    // SPEC-VERIFY M2: grouped sel-dual pipe (decode dual geometry +
+    // strided x + in-kernel per-token selection from batched logits).
+    fn q4k_dual_sel_v_pipe(&self, rows: usize, cols: usize, x_stride: u64, topk: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_dual_sel_v_pipes.borrow().get(&(rows, cols, x_stride, topk)) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows));
+        let stride = (rows * (cols / 256) * 144) as u64;
+        let src = dual_sel_grouped_msl_n(src, stride, rows as u64, x_stride, crate::keel::dual_nsg_for(rows), crate::keel::dual_nr_for(rows), topk);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual-sel-v indexed pipeline");
+        self.keel_q4k_dual_sel_v_pipes.borrow_mut().insert((rows, cols, x_stride, topk), p.clone());
+        p
+    }
+
+    /// SPEC-VERIFY M2: grouped dual gate+up+SiLU that derives each
+    /// token's topk selection itself from the batched router logits
+    /// (buffer 5, prouter rows) and writes ids/scales (buffers 6/7 =
+    /// pbids/pbscales) for the downstream readers. Caller must have
+    /// encoded dot2b (and NOT topk3b) for this layer and must gate on
+    /// the topk3 conditions (topk <= 8, n_expert <= 128).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_q4k_dual_sel_v(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate_off: u64,
+        up_off: u64,
+        ids: Act,
+        scales: Act,
+        logits: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        slots: usize,
+        x_stride: u64,
+        n_expert: usize,
+        topk: usize,
+        norm: bool,
+        scale: f32,
+    ) {
+        #[repr(C)]
+        struct RouteP {
+            n_expert: u32,
+            hidden: u32,
+            k: u32,
+            norm: u32,
+            scale: f32,
+        }
+        let p = RouteP {
+            n_expert: n_expert as u32,
+            hidden: cols as u32,
+            k: topk as u32,
+            norm: u32::from(norm),
+            scale,
+        };
+        let kpipe = self.q4k_dual_sel_v_pipe(rows, cols, x_stride, topk);
+        enc.set_compute_pipeline_state(&kpipe);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_buffer(0, Some(arena), gate_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids);
+        enc.set_buffer(4, Some(arena), up_off);
+        enc.set_buffer(5, Some(act), logits);
+        enc.set_buffer(6, Some(act), ids);
+        enc.set_buffer(7, Some(act), scales);
+        enc.set_bytes(8, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        let (groups, threads) = crate::keel::q4k_dual_grid(rows);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * slots) as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+    }
+
+    /// ROUND13 (copy-only): ONLY the dot2 half of encode_moe_route
+    /// (router logits, no selection dispatch). Pairs with
+    /// encode_q4k_dual_sel_indexed. Returns false when the route2
+    /// (dot2/topk3) path is not the active one, so the caller falls
+    /// back to the full stock route.
+    pub(crate) fn encode_moe_route_dot2(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        router_off: u64,
+        x: Act,
+        logits_off: Act,
+        n_expert: usize,
+        hidden: usize,
+        k: usize,
+        norm: bool,
+        scale: f32,
+    ) -> bool {
+        #[repr(C)]
+        struct RouteP {
+            n_expert: u32,
+            hidden: u32,
+            k: u32,
+            norm: u32,
+            scale: f32,
+        }
+        static ROUTE2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let route2 = *ROUTE2.get_or_init(|| std::env::var("UNDERKEEL_ROUTE2").map(|v| v != "0").unwrap_or(true));
+        if !route2 {
+            return false;
+        }
+        let p = RouteP {
+            n_expert: n_expert as u32,
+            hidden: hidden as u32,
+            k: k as u32,
+            norm: u32::from(norm),
+            scale,
+        };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let dotw = Self::route_dotw();
+        let dot2 = if dotw == 256 { self.moe_dot2_pipeline() } else { self.moe_dot2_pipeline_w(dotw) };
+        enc.set_compute_pipeline_state(&dot2);
+        enc.set_buffer(0, Some(arena), router_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), logits_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: n_expert as u64, height: 1, depth: 1 },
+            MTLSize { width: dotw as u64, height: 1, depth: 1 },
+        );
+        true
+    }
+
+
+    // ROUND9c (copy-only): strided-x variant of the fused dual
+    // gate+up+SiLU indexed kernel for grouped prefill rows: slot =
+    // grouped row, x = x_base + slot * x_stride (each row's own
+    // gathered activation), y = silu(gate.x) * (up.x) at slot * rows.
+    fn q4k_dual_b_pipe(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_dual_b_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_rpt(rows, cols, crate::keel::idx_nsg(), 4);
+        let stride = (rows * (cols / 256) * 144) as u64;
+        let src = dual_indexed_expert_msl(src, stride, rows as u64, x_stride);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").expect("q4k dual-b indexed pipeline");
+        self.keel_q4k_dual_b_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_q4k_dual_b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate_off: u64,
+        up_off: u64,
+        ids: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        x_stride: u64,
+    ) {
+        let p = self.q4k_dual_b_pipe(rows, cols, x_stride);
+        enc.set_compute_pipeline_state(&p);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_buffer(0, Some(arena), gate_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids);
+        enc.set_buffer(4, Some(arena), up_off);
+        let (groups, threads) = crate::keel::q4k_indexed_grid(rows);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+    }
+
+    // PHASE33: repartitioned indexed Q4_K pipe (nb==3 only),
+    // env UNDERKEEL_Q4K_IDX3=1.
+    fn q4k_idx3_pipe(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_idx3_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let groups = crate::keel::q4k_indexed_grid(rows).0;
+        let src = crate::keel::msl_q4k_idx3(rows, cols, crate::keel::idx_nsg(), groups, x_stride);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k").unwrap_or_else(|e| {
+            panic!("idx3 Q4_K pipeline: {e}\n{src}")
+        });
+        self.keel_q4k_idx3_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    pub(crate) fn encode_q4k_indexed(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        base_off: u64,
+        ids_off: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        x_stride: u64,
+    ) {
+        let kpipe = if crate::keel::q4k_idx3_enabled() && cols == 768 {
+            self.q4k_idx3_pipe(rows, cols, x_stride)
+        } else {
+            self.q4k_indexed_pipe(rows, cols, x_stride)
+        };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&kpipe);
+        enc.set_buffer(0, Some(arena), base_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids_off);
+        let (groups, threads) = crate::keel::q4k_indexed_grid(rows);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+    }
+
+
+
+
+    // ROUND10 (copy-only): grouped-tile Q4_K expert pipe + encoder.
+    fn q4k_grouped_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q4k_grp_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = q4k_grouped_msl(rows, cols);
+        let p = pipe(&self.device, &src, "keel_q4k_grouped").unwrap_or_else(|e| {
+            panic!("grouped Q4_K pipeline: {e}\n{src}")
+        });
+        self.keel_q4k_grp_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_q4k_grouped(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        base_off: u64,
+        groups_off: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        ngroups: usize,
+    ) {
+        let kpipe = self.q4k_grouped_pipe(rows, cols);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&kpipe);
+        enc.set_buffer(0, Some(arena), base_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), groups_off);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (ngroups * (rows / 32)) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    // ROUND9b (copy-only): indexed variants of the Q5_K / Q8_0 keel
+    // matvecs (same indexed_expert_msl transform contract as Q4_K/Q6_K).
+    // Used by grouped/batched MoE prefill: slot = grouped row (or prompt
+    // token with an all-zero eid buffer for plain segment projections).
+    fn q5k_indexed_pipe(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q5k_id_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let stride = (rows as u64) * ((cols as u64) / 256) * 176;
+        let groups = crate::keel::q5k_grid(rows).0 as u64;
+        let src = indexed_expert_msl(
+            crate::keel::q5k_matvec_program().msl_q5k(rows, cols),
+            stride,
+            rows as u64,
+            x_stride,
+            groups,
+        );
+        let p = pipe(&self.device, &src, "keel_q5k_matvec_q5k").unwrap_or_else(|e| {
+            panic!("indexed Q5_K pipeline: {e}\n{src}")
+        });
+        self.keel_q5k_id_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_q5k_indexed(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        base_off: u64,
+        ids_off: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        x_stride: u64,
+    ) {
+        let kpipe = self.q5k_indexed_pipe(rows, cols, x_stride);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&kpipe);
+        enc.set_buffer(0, Some(arena), base_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids_off);
+        let (groups, threads) = crate::keel::q5k_grid(rows);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+    }
+
+    fn q8_0_indexed_pipe(&self, rows: usize, cols: usize, x_stride: u64) -> ComputePipelineState {
+        if let Some(p) = self.keel_q8_0_id_pipes.borrow().get(&(rows, cols, x_stride)) {
+            return p.clone();
+        }
+        let stride = (rows as u64) * ((cols as u64) / 32) * 34;
+        let groups = crate::keel::q8_0_grid(rows).0 as u64;
+        let src = indexed_expert_msl(
+            crate::keel::q8_0_matvec_program().msl_q8_0(rows, cols),
+            stride,
+            rows as u64,
+            x_stride,
+            groups,
+        );
+        let p = pipe(&self.device, &src, "keel_q8_0_matvec_q8_0").unwrap_or_else(|e| {
+            panic!("indexed Q8_0 pipeline: {e}\n{src}")
+        });
+        self.keel_q8_0_id_pipes.borrow_mut().insert((rows, cols, x_stride), p.clone());
+        p
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_q8_0_indexed(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        base_off: u64,
+        ids_off: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        x_stride: u64,
+    ) {
+        let kpipe = self.q8_0_indexed_pipe(rows, cols, x_stride);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&kpipe);
+        enc.set_buffer(0, Some(arena), base_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids_off);
+        let (groups, threads) = crate::keel::q8_0_grid(rows);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+    }
+    // ROUND7 (copy-only): indexed-expert variant of the gemma Q6_K v5
+    // matvec (ggml geometry, float4 x loads), env UNDERKEEL_Q6V5_IDX=1.
+    // Same slot semantics as indexed_expert_msl: slot = tg_lin / groups,
+    // w = w_base + eid[slot]*stride, x = x_base + slot*x_stride,
+    // y = y_base + slot*out_rows. Params at buffer(4); eid at buffer(3).
+    fn q6k_v5_indexed_pipe(&self) -> ComputePipelineState {
+        if let Some(p) = self.q6k_v5_idx_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct IdxP { ulong stride; uint blocks; uint out_rows; uint x_stride; uint groups; };
+kernel void keel_q6k_v5_indexed(
+    device const uchar* w_base [[buffer(0)]],
+    device const float* x_base [[buffer(1)]],
+    device float* y_base [[buffer(2)]],
+    device const uint* eid [[buffer(3)]],
+    constant IdxP& prm [[buffer(4)]],
+    uint tg_lin [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint slot = tg_lin / prm.groups;
+    uint tg = tg_lin - slot * prm.groups;
+    device const uchar* w = w_base + ulong(eid[slot]) * prm.stride;
+    device const float* x = x_base + ulong(slot) * prm.x_stride;
+    device float* y = y_base + ulong(slot) * prm.out_rows;
+    const uint first_row = (tg * 2u + sg) * 2u;
+    const ulong row_bytes = ulong(prm.blocks) * 210ul;
+    device const uchar* rows = w + ulong(first_row) * row_bytes;
+    const uint tid = lane / 2u;
+    const uint ix  = lane % 2u;
+    const uint ip  = tid / 8u;
+    const uint il  = tid % 8u;
+    const uint l0  = 4u * il;
+    const uint is  = 8u * ip + l0 / 16u;
+    const uint y_off   = 128u * ip + l0;
+    const uint q_off_l = 64u * ip + l0;
+    const uint q_off_h = 32u * ip + l0;
+    float sumf0 = 0.0f, sumf1 = 0.0f;
+    for (uint i = ix; i < prm.blocks; i += 2u) {
+        device const float* y1 = x + i * 256u + y_off;
+        float4 ya = *(device const float4*)(y1);
+        float4 yb = *(device const float4*)(y1 + 32u);
+        float4 yc = *(device const float4*)(y1 + 64u);
+        float4 yd = *(device const float4*)(y1 + 96u);
+        device const uchar* blk = rows + ulong(i) * 210ul;
+        #pragma unroll
+        for (uint row = 0u; row < 2u; row++) {
+            device const uchar* rb = blk + ulong(row) * row_bytes;
+            device const uchar* q1 = rb + q_off_l;
+            device const uchar* q2 = q1 + 32u;
+            device const uchar* qh = rb + 128u + q_off_h;
+            device const char* sc = (device const char*)(rb + 192u + is);
+            float d = float(*(device const half*)(rb + 208u));
+            float4 sums = float4(0.0f);
+            #pragma unroll
+            for (uint l = 0u; l < 4u; l++) {
+                uint q1b = q1[l];
+                uint q2b = q2[l];
+                uint qhb = qh[l];
+                sums.x += ya[l] * (float(int((q1b & 0x0Fu) | ((qhb & 0x03u) << 4))) - 32.0f);
+                sums.y += yb[l] * (float(int((q2b & 0x0Fu) | ((qhb & 0x0Cu) << 2))) - 32.0f);
+                sums.z += yc[l] * (float(int((q1b >> 4) | (qhb & 0x30u))) - 32.0f);
+                sums.w += yd[l] * (float(int((q2b >> 4) | ((qhb & 0xC0u) >> 2))) - 32.0f);
+            }
+            float tot = d * (sums.x * float(sc[0]) + sums.y * float(sc[2])
+                           + sums.z * float(sc[4]) + sums.w * float(sc[6]));
+            if (row == 0u) { sumf0 += tot; } else { sumf1 += tot; }
+        }
+    }
+    float t0 = simd_sum(sumf0);
+    float t1 = simd_sum(sumf1);
+    if (lane == 0u) {
+        if (first_row < prm.out_rows) y[first_row] = t0;
+        if (first_row + 1u < prm.out_rows) y[first_row + 1u] = t1;
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "keel_q6k_v5_indexed").expect("q6k v5 indexed pipeline");
+        *self.q6k_v5_idx_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    pub(crate) fn encode_q6k_indexed(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        base_off: u64,
+        ids_off: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        x_stride: u64,
+        tpk: bool,
+    ) {
+        // ROUND14 (copy-only): tpk=true ONLY from the expert-down call
+        // sites when the loader repacked the down stacks
+        // (UNDERKEEL_Q6K_REPACK). Stock grid, TPACK pipe, no variants.
+        if tpk {
+            let kpipe = self.q6k_indexed_pipe_tpk(rows, cols, x_stride);
+            let arena = self.arena.as_ref().expect("weight arena");
+            let act = self.act.as_ref().expect("act arena");
+            enc.set_compute_pipeline_state(&kpipe);
+            enc.set_buffer(0, Some(arena), base_off);
+            enc.set_buffer(1, Some(act), x);
+            enc.set_buffer(2, Some(act), y);
+            enc.set_buffer(3, Some(act), ids_off);
+            let (groups, threads) = crate::keel::q6k_grid(rows);
+            enc.dispatch_thread_groups(
+                MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+                MTLSize { width: threads as u64, height: 1, depth: 1 },
+            );
+            return;
+        }
+        // ROUND7 (copy-only): UNDERKEEL_Q6V5_IDX=1 routes Q6_K expert
+        // downs through the v5-geometry indexed kernel.
+        static Q6V5IDX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *Q6V5IDX.get_or_init(|| std::env::var("UNDERKEEL_Q6V5_IDX").is_ok_and(|v| v != "0")) {
+            #[repr(C)]
+            struct IdxP {
+                stride: u64,
+                blocks: u32,
+                out_rows: u32,
+                x_stride: u32,
+                groups: u32,
+            }
+            let prm = IdxP {
+                stride: (rows as u64) * ((cols as u64) / 256) * 210,
+                blocks: (cols / 256) as u32,
+                out_rows: rows as u32,
+                x_stride: x_stride as u32,
+                groups: (rows / 4) as u32,
+            };
+            let arena = self.arena.as_ref().expect("weight arena");
+            let act = self.act.as_ref().expect("act arena");
+            enc.set_compute_pipeline_state(&self.q6k_v5_indexed_pipe());
+            enc.set_buffer(0, Some(arena), base_off);
+            enc.set_buffer(1, Some(act), x);
+            enc.set_buffer(2, Some(act), y);
+            enc.set_buffer(3, Some(act), ids_off);
+            enc.set_bytes(4, std::mem::size_of::<IdxP>() as u64, &prm as *const IdxP as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(
+                MTLSize { width: ((rows / 4) * k) as u64, height: 1, depth: 1 },
+                MTLSize { width: 64, height: 1, depth: 1 },
+            );
+            return;
+        }
+        let kpipe = if crate::keel::q6k_gpf_enabled() {
+            self.q6k_indexed_pipe_gpf(rows, cols, x_stride)
+        } else if crate::keel::q6k_gsw_enabled() {
+            self.q6k_indexed_pipe_gsw(rows, cols, x_stride, k)
+        } else {
+            self.q6k_indexed_pipe(rows, cols, x_stride)
+        };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&kpipe);
+        enc.set_buffer(0, Some(arena), base_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids_off);
+        let (groups, threads) = if crate::keel::q6k_rpt4_enabled() && rows % 8 == 0 {
+            let nsg: usize = if rows % 16 == 0 { 4 } else { 2 };
+            (rows / (nsg * 4), nsg * 32)
+        } else {
+            crate::keel::q6k_grid(rows)
+        };
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: threads as u64, height: 1, depth: 1 },
+        );
+    }
+
+    fn moe_route_pipeline(&self) -> (ComputePipelineState, ComputePipelineState) {
+        if let Some(p) = self.moe_route_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct RouteP { uint n_expert; uint hidden; uint k; uint norm; float scale; };
+kernel void moe_route_dot(
+    device const float* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* logits [[buffer(2)]],
+    constant RouteP& p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]])
+{
+    uint eid = tg * 32u + sg;
+    if (eid >= p.n_expert) return;
+    device const float* row = w + eid * p.hidden;
+    float4 acc = float4(0.0f);
+    uint h4 = p.hidden >> 2u;
+    for (uint i = lane; i < h4; i += 32u) {
+        acc += ((device const float4*)row)[i] * ((device const float4*)x)[i];
+    }
+    float s = acc.x + acc.y + acc.z + acc.w;
+    s = simd_sum(s);
+    if (lane == 0u) logits[eid] = s;
+}
+kernel void moe_route_topk(
+    device const float* logits [[buffer(0)]],
+    device uint* ids [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    constant RouteP& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float probs[256];
+    if (tid != 0u) return;
+    float m = -1.0e30f;
+    for (uint i = 0u; i < p.n_expert; i++) m = max(m, logits[i]);
+    float sum = 0.0f;
+    for (uint i = 0u; i < p.n_expert; i++) {
+        float e = exp(logits[i] - m);
+        probs[i] = e;
+        sum += e;
+    }
+    float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (uint i = 0u; i < p.n_expert; i++) probs[i] *= inv;
+    for (uint s = 0u; s < p.k; s++) {
+        uint best = 0u;
+        float bv = -1.0f;
+        for (uint i = 0u; i < p.n_expert; i++) {
+            if (probs[i] > bv) { bv = probs[i]; best = i; }
+        }
+        ids[s] = best;
+        scales[s] = bv;
+        probs[best] = -1.0f;
+    }
+    if (p.norm != 0u) {
+        float ssum = 0.0f;
+        for (uint s = 0u; s < p.k; s++) ssum += scales[s];
+        float invs = ssum > 0.0f ? 1.0f / ssum : 0.0f;
+        for (uint s = 0u; s < p.k; s++) scales[s] *= invs;
+    }
+    for (uint s = 0u; s < p.k; s++) scales[s] *= p.scale;
+}
+"#;
+        let dot = pipe(&self.device, src, "moe_route_dot").expect("moe route dot pipeline");
+        let topk = pipe(&self.device, src, "moe_route_topk").expect("moe route topk pipeline");
+        *self.moe_route_pipe.borrow_mut() = Some((dot.clone(), topk.clone()));
+        (dot, topk)
+    }
+
+    fn moe_fma_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_fma_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct FmaKP { uint n; uint k; };
+kernel void moe_fma(
+    device float* y [[buffer(0)]],
+    device const float* f [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    constant FmaKP& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < p.n) {
+        float a = 0.0f;
+        for (uint s = 0u; s < p.k; s++) a += scales[s] * f[s * p.n + tid];
+        y[tid] += a;
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_fma").expect("moe fma pipeline");
+        *self.moe_fma_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    // ROUND6 (copy-only): parallel top-k. The stock moe_route_topk runs its
+    // whole softmax + selection on ONE thread and measured ~94 us/layer
+    // (~4.5 ms/token — the entire "skeleton" bucket). This version: one
+    // thread per expert, tree reductions for max/sum, and per-slot parallel
+    // argmax with the same tie-breaking (lowest index wins). k <= 8 only;
+    // encode falls back to the stock kernel otherwise.
+    fn moe_topk2_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_topk2_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct RouteP { uint n_expert; uint hidden; uint k; uint norm; float scale; };
+kernel void moe_route_topk2(
+    device const float* logits [[buffer(0)]],
+    device uint* ids [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    constant RouteP& p [[buffer(3)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    // ROUND6 v3 (copy-only): simdgroup reductions. 128 threads, one per
+    // expert (n_expert <= 128 is the caller's gate); cross-simdgroup
+    // combines go through 4 threadgroup slots. The v1 tree-reduction
+    // version measured ~35 us/layer; the serial stock kernel ~94.
+    threadgroup float redv[4];
+    threadgroup uint redi[4];
+    threadgroup float bcast_v[1];
+    threadgroup uint bcast_i[1];
+    bool live = tid < p.n_expert;
+    float v = live ? logits[tid] : -1.0e30f;
+    float mx = simd_max(v);
+    if (lane == 0u) redv[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float m = redv[0];
+        m = max(m, redv[1]); m = max(m, redv[2]); m = max(m, redv[3]);
+        bcast_v[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = bcast_v[0];
+    float e = live ? exp(v - mx) : 0.0f;
+    float sm = simd_sum(e);
+    if (lane == 0u) redv[sg] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) bcast_v[0] = redv[0] + redv[1] + redv[2] + redv[3];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = bcast_v[0];
+    float prob = e * (sum > 0.0f ? 1.0f / sum : 0.0f);
+    float sel_sc[8];
+    uint sel_id[8];
+    for (uint s = 0u; s < p.k; s++) {
+        float mv = simd_max(prob);
+        uint mi = simd_min(prob == mv ? tid : 255u);
+        if (lane == 0u) { redv[sg] = mv; redi[sg] = mi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float bv = redv[0]; uint bi = redi[0];
+            for (uint g = 1u; g < 4u; g++) {
+                if (redv[g] > bv || (redv[g] == bv && redi[g] < bi)) { bv = redv[g]; bi = redi[g]; }
+            }
+            sel_id[s] = bi; sel_sc[s] = bv;
+            bcast_i[0] = bi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == bcast_i[0]) prob = -1.0f;
+    }
+    if (tid == 0u) {
+        if (p.norm != 0u) {
+            float ssum = 0.0f;
+            for (uint s = 0u; s < p.k; s++) ssum += sel_sc[s];
+            float invs = ssum > 0.0f ? 1.0f / ssum : 0.0f;
+            for (uint s = 0u; s < p.k; s++) sel_sc[s] *= invs;
+        }
+        for (uint s = 0u; s < p.k; s++) {
+            ids[s] = sel_id[s];
+            scales[s] = sel_sc[s] * p.scale;
+        }
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_route_topk2").expect("moe topk2 pipeline");
+        *self.moe_topk2_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+
+    // ROUND7 (copy-only): barrier-light router pair, env UNDERKEEL_ROUTE2=1.
+    // dot2: one TG per expert (128 TGs x 256 thr, one threadgroup barrier).
+    // topk3: ONE simdgroup, zero threadgroup barriers (simd reductions only).
+    fn moe_dot2_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_dot2_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct RouteP { uint n_expert; uint hidden; uint k; uint norm; float scale; };
+kernel void moe_route_dot2(
+    device const float* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* logits [[buffer(2)]],
+    constant RouteP& p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]])
+{
+    threadgroup float part[8];
+    device const float* row = w + ulong(tg) * p.hidden;
+    uint h4 = p.hidden >> 2u;
+    float4 acc = float4(0.0f);
+    for (uint i = sg * 32u + lane; i < h4; i += 256u) {
+        acc += ((device const float4*)row)[i] * ((device const float4*)x)[i];
+    }
+    float ssum = acc.x + acc.y + acc.z + acc.w;
+    ssum = simd_sum(ssum);
+    if (lane == 0u) part[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (uint g = 0u; g < 8u; g++) t += part[g];
+        logits[tg] = t;
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_route_dot2").expect("moe dot2 pipeline");
+        *self.moe_dot2_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    // ROUND12 (copy-only): dot2 with a parameterized threadgroup
+    // width (`width` threads = width/32 simdgroups per expert TG).
+    // Stock is 256; the dot itself is 2048 elements, so narrower TGs
+    // trade per-thread serial iterations against barrier/scheduling
+    // cost. Selected by UNDERKEEL_ROUTE_DOTW (default 256 = stock).
+    fn moe_dot2_pipeline_w(&self, width: u32) -> ComputePipelineState {
+        if let Some(p) = self.moe_dot2w_pipes.borrow().get(&width) {
+            return p.clone();
+        }
+        let nsg = width / 32;
+        let src = format!(r#"
+#include <metal_stdlib>
+using namespace metal;
+struct RouteP {{ uint n_expert; uint hidden; uint k; uint norm; float scale; }};
+kernel void moe_route_dot2w(
+    device const float* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* logits [[buffer(2)]],
+    constant RouteP& p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]])
+{{
+    threadgroup float part[8];
+    device const float* row = w + ulong(tg) * p.hidden;
+    uint h4 = p.hidden >> 2u;
+    float4 acc = float4(0.0f);
+    for (uint i = tid; i < h4; i += {width}u) {{
+        acc += ((device const float4*)row)[i] * ((device const float4*)x)[i];
+    }}
+    float ssum = acc.x + acc.y + acc.z + acc.w;
+    ssum = simd_sum(ssum);
+    if (lane == 0u) part[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {{
+        float t = 0.0f;
+        for (uint g = 0u; g < {nsg}u; g++) t += part[g];
+        logits[tg] = t;
+    }}
+}}
+"#);
+        let p = pipe(&self.device, &src, "moe_route_dot2w").expect("moe dot2w pipeline");
+        self.moe_dot2w_pipes.borrow_mut().insert(width, p.clone());
+        p
+    }
+
+    /// ROUND12 (copy-only): UNDERKEEL_ROUTE_DOTW (32|64|128|256;
+    /// default 256 = stock dot2).
+    fn route_dotw() -> u32 {
+        static W: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *W.get_or_init(|| {
+            std::env::var("UNDERKEEL_ROUTE_DOTW")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&w| matches!(w, 32 | 64 | 128 | 256))
+                .unwrap_or(256)
+        })
+    }
+
+    fn moe_topk3_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_topk3_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct RouteP { uint n_expert; uint hidden; uint k; uint norm; float scale; };
+kernel void moe_route_topk3(
+    device const float* logits [[buffer(0)]],
+    device uint* ids [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    constant RouteP& p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    // One simdgroup; lane holds experts lane, lane+32, lane+64, lane+96.
+    // Metal simd reductions return the reduced value to every lane, so all
+    // lanes track the selection identically with zero barriers. Tie-break:
+    // lowest expert index wins, matching the stock kernel.
+    float pr[4];
+    uint id[4];
+    float mx = -1.0e30f;
+    for (uint j = 0u; j < 4u; j++) {
+        uint e = lane + j * 32u;
+        id[j] = e;
+        pr[j] = e < p.n_expert ? logits[e] : -1.0e30f;
+        mx = max(mx, pr[j]);
+    }
+    mx = simd_max(mx);
+    float sm = 0.0f;
+    for (uint j = 0u; j < 4u; j++) {
+        pr[j] = (id[j] < p.n_expert) ? exp(pr[j] - mx) : 0.0f;
+        sm += pr[j];
+    }
+    sm = simd_sum(sm);
+    float inv = sm > 0.0f ? 1.0f / sm : 0.0f;
+    for (uint j = 0u; j < 4u; j++) pr[j] *= inv;
+    uint sel_id[8];
+    float sel_sc[8];
+    for (uint s = 0u; s < p.k; s++) {
+        float cand = pr[0];
+        uint cid = id[0];
+        for (uint j = 1u; j < 4u; j++) {
+            if (pr[j] > cand) { cand = pr[j]; cid = id[j]; }
+        }
+        float mv = simd_max(cand);
+        uint mi = simd_min(cand == mv ? cid : 255u);
+        sel_id[s] = mi;
+        sel_sc[s] = mv;
+        for (uint j = 0u; j < 4u; j++) {
+            if (id[j] == mi) pr[j] = -1.0f;
+        }
+    }
+    if (lane == 0u) {
+        if (p.norm != 0u) {
+            float ssum = 0.0f;
+            for (uint s = 0u; s < p.k; s++) ssum += sel_sc[s];
+            float invs = ssum > 0.0f ? 1.0f / ssum : 0.0f;
+            for (uint s = 0u; s < p.k; s++) sel_sc[s] *= invs;
+        }
+        for (uint s = 0u; s < p.k; s++) {
+            ids[s] = sel_id[s];
+            scales[s] = sel_sc[s] * p.scale;
+        }
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_route_topk3").expect("moe topk3 pipeline");
+        *self.moe_topk3_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    // ROUND12 (copy-only): fused router -- dot2's 128 expert TGs each
+    // atomically count themselves in; the LAST TG's first simdgroup
+    // then runs the topk3 selection body verbatim as an epilogue.
+    // This removes the standalone topk dispatch (measured ~0.83
+    // ms/token of launch + serialization latency in Phase 8) from
+    // the critical path. The counter lives in a dedicated act slot,
+    // zero at arena creation, and every fused dispatch adds exactly
+    // n_expert, so `prev % n_expert == n_expert - 1` identifies the
+    // last TG of every dispatch for the process lifetime (the fused
+    // path is the counter's only writer). Ordering argument: this
+    // SDK's device atomics are relaxed-only, so the pattern relies
+    // on (a) per-thread program order -- tid0's logit store issues
+    // before its counter RMW -- and (b) the RMW chain through the
+    // coherent L2 serializing the TGs, i.e. the classic
+    // threadfence-reduction argument. It is NOT spec-guaranteed by
+    // the Metal memory model, so the gate ships only with the
+    // Phase 8 empirical bar: bit-identical generation vs stock over
+    // long runs and repeated stress (see ROUND12 report).
+    fn moe_route_fused_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_dot2f_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct RouteP { uint n_expert; uint hidden; uint k; uint norm; float scale; };
+kernel void moe_route_dot2f(
+    device const float* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* logits [[buffer(2)]],
+    constant RouteP& p [[buffer(3)]],
+    device atomic_uint* ctr [[buffer(4)]],
+    device uint* ids [[buffer(5)]],
+    device float* scales [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]])
+{
+    threadgroup float part[8];
+    threadgroup uint last_flag;
+    device const float* row = w + ulong(tg) * p.hidden;
+    uint h4 = p.hidden >> 2u;
+    float4 acc = float4(0.0f);
+    for (uint i = sg * 32u + lane; i < h4; i += 256u) {
+        acc += ((device const float4*)row)[i] * ((device const float4*)x)[i];
+    }
+    float ssum = acc.x + acc.y + acc.z + acc.w;
+    ssum = simd_sum(ssum);
+    if (lane == 0u) part[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (uint g = 0u; g < 8u; g++) t += part[g];
+        logits[tg] = t;
+        uint prev = atomic_fetch_add_explicit(ctr, 1u, memory_order_relaxed);
+        last_flag = (prev % p.n_expert == p.n_expert - 1u) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (last_flag != 0u && sg == 0u) {
+        // topk3 selection body, verbatim (single simdgroup).
+        float pr[4];
+        uint id[4];
+        float mx = -1.0e30f;
+        for (uint j = 0u; j < 4u; j++) {
+            uint e = lane + j * 32u;
+            id[j] = e;
+            pr[j] = e < p.n_expert ? logits[e] : -1.0e30f;
+            mx = max(mx, pr[j]);
+        }
+        mx = simd_max(mx);
+        float sm = 0.0f;
+        for (uint j = 0u; j < 4u; j++) {
+            pr[j] = (id[j] < p.n_expert) ? exp(pr[j] - mx) : 0.0f;
+            sm += pr[j];
+        }
+        sm = simd_sum(sm);
+        float inv = sm > 0.0f ? 1.0f / sm : 0.0f;
+        for (uint j = 0u; j < 4u; j++) pr[j] *= inv;
+        uint sel_id[8];
+        float sel_sc[8];
+        for (uint s = 0u; s < p.k; s++) {
+            float cand = pr[0];
+            uint cid = id[0];
+            for (uint j = 1u; j < 4u; j++) {
+                if (pr[j] > cand) { cand = pr[j]; cid = id[j]; }
+            }
+            float mv = simd_max(cand);
+            uint mi = simd_min(cand == mv ? cid : 255u);
+            sel_id[s] = mi;
+            sel_sc[s] = mv;
+            for (uint j = 0u; j < 4u; j++) {
+                if (id[j] == mi) pr[j] = -1.0f;
+            }
+        }
+        if (lane == 0u) {
+            if (p.norm != 0u) {
+                float ssum2 = 0.0f;
+                for (uint s = 0u; s < p.k; s++) ssum2 += sel_sc[s];
+                float invs = ssum2 > 0.0f ? 1.0f / ssum2 : 0.0f;
+                for (uint s = 0u; s < p.k; s++) sel_sc[s] *= invs;
+            }
+            for (uint s = 0u; s < p.k; s++) {
+                ids[s] = sel_id[s];
+                scales[s] = sel_sc[s] * p.scale;
+            }
+        }
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_route_dot2f").expect("moe dot2f pipeline");
+        *self.moe_dot2f_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    /// ROUND12 (copy-only): the fused route (dot + selection in ONE
+    /// dispatch). Returns false when the shape is outside the fused
+    /// kernel's envelope (caller falls back to `encode_moe_route`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_moe_route_fused(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        router_off: u64,
+        x: Act,
+        logits_off: Act,
+        ids_off: Act,
+        scales_off: Act,
+        ctr_off: Act,
+        n_expert: usize,
+        hidden: usize,
+        k: usize,
+        norm: bool,
+        scale: f32,
+    ) -> bool {
+        if k > 8 || n_expert > 128 || n_expert == 0 || hidden % 4 != 0 {
+            return false;
+        }
+        #[repr(C)]
+        struct RouteP {
+            n_expert: u32,
+            hidden: u32,
+            k: u32,
+            norm: u32,
+            scale: f32,
+        }
+        let p = RouteP {
+            n_expert: n_expert as u32,
+            hidden: hidden as u32,
+            k: k as u32,
+            norm: u32::from(norm),
+            scale,
+        };
+        let pipe = self.moe_route_fused_pipeline();
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(arena), router_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), logits_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.set_buffer(4, Some(act), ctr_off);
+        enc.set_buffer(5, Some(act), ids_off);
+        enc.set_buffer(6, Some(act), scales_off);
+        enc.dispatch_thread_groups(
+            MTLSize { width: n_expert as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    pub(crate) fn encode_moe_route(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        router_off: u64,
+        x: Act,
+        logits_off: Act,
+        ids_off: Act,
+        scales_off: Act,
+        n_expert: usize,
+        hidden: usize,
+        k: usize,
+        norm: bool,
+        scale: f32,
+    ) {
+        #[repr(C)]
+        struct RouteP {
+            n_expert: u32,
+            hidden: u32,
+            k: u32,
+            norm: u32,
+            scale: f32,
+        }
+        let p = RouteP {
+            n_expert: n_expert as u32,
+            hidden: hidden as u32,
+            k: k as u32,
+            norm: u32::from(norm),
+            scale,
+        };
+        let (dot, topk) = self.moe_route_pipeline();
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        assert!(hidden % 4 == 0, "MoE router hidden {hidden} must be a multiple of 4");
+        assert!(n_expert <= 256 && n_expert > 0, "MoE router supports 1 to 256 experts");
+        // ROUND6 (copy-only) micro-ablation: UNDERKEEL_ROUTE_ABLATE=nodot|notopk
+        static RABL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let rabl = RABL.get_or_init(|| std::env::var("UNDERKEEL_ROUTE_ABLATE").unwrap_or_default()).as_str();
+        let groups = n_expert.div_ceil(32);
+        // ROUND7 (copy-only): UNDERKEEL_ROUTE2=1 swaps in dot2/topk3.
+        static ROUTE2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let route2 = *ROUTE2.get_or_init(|| std::env::var("UNDERKEEL_ROUTE2").map(|v| v != "0").unwrap_or(true));
+        if route2 && rabl != "nodot" {
+        let dotw = Self::route_dotw();
+        let dot2 = if dotw == 256 { self.moe_dot2_pipeline() } else { self.moe_dot2_pipeline_w(dotw) };
+        enc.set_compute_pipeline_state(&dot2);
+        enc.set_buffer(0, Some(arena), router_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), logits_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: n_expert as u64, height: 1, depth: 1 },
+            MTLSize { width: dotw as u64, height: 1, depth: 1 },
+        );
+        } else if rabl != "nodot" {
+        enc.set_compute_pipeline_state(&dot);
+        enc.set_buffer(0, Some(arena), router_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), logits_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: groups as u64, height: 1, depth: 1 },
+            MTLSize { width: 1024, height: 1, depth: 1 },
+        );
+        } // rabl != nodot
+        if rabl != "notopk" {
+        if route2 && k <= 8 && p.n_expert <= 128 {
+            let topk3 = self.moe_topk3_pipeline();
+            enc.set_compute_pipeline_state(&topk3);
+            enc.set_buffer(0, Some(act), logits_off);
+            enc.set_buffer(1, Some(act), ids_off);
+            enc.set_buffer(2, Some(act), scales_off);
+            enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(
+                MTLSize { width: 1, height: 1, depth: 1 },
+                MTLSize { width: 32, height: 1, depth: 1 },
+            );
+        } else if k <= 8 && p.n_expert <= 128 {
+            let topk2 = self.moe_topk2_pipeline();
+            enc.set_compute_pipeline_state(&topk2);
+            enc.set_buffer(0, Some(act), logits_off);
+            enc.set_buffer(1, Some(act), ids_off);
+            enc.set_buffer(2, Some(act), scales_off);
+            enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(
+                MTLSize { width: 1, height: 1, depth: 1 },
+                MTLSize { width: 128, height: 1, depth: 1 },
+            );
+        } else {
+        enc.set_compute_pipeline_state(&topk);
+        enc.set_buffer(0, Some(act), logits_off);
+        enc.set_buffer(1, Some(act), ids_off);
+        enc.set_buffer(2, Some(act), scales_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 32, height: 1, depth: 1 },
+        );
+        } // k > 8 stock topk
+        } // rabl != notopk
+    }
+
+
+    // ROUND10 (copy-only): batched MoE router for prefill chunks. One
+    // dot2_b dispatch (grid = n_expert x T) + one topk3_b dispatch
+    // (grid = T) replace the 2T per-token dispatches of encode_moe_route.
+    // Kernel math is the ROUND7 dot2/topk3 math verbatim, re-indexed by
+    // token, so results are bit-identical to the per-token route2 path.
+    fn moe_dot2b_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_dot2b_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct RouteP { uint n_expert; uint hidden; uint k; uint norm; float scale; };
+kernel void moe_route_dot2_b(
+    device const float* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* logits [[buffer(2)]],
+    constant RouteP& p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]])
+{
+    threadgroup float part[8];
+    device const float* row = w + ulong(tg.x) * p.hidden;
+    device const float* xr = x + ulong(tg.y) * p.hidden;
+    uint h4 = p.hidden >> 2u;
+    float4 acc = float4(0.0f);
+    for (uint i = sg * 32u + lane; i < h4; i += 256u) {
+        acc += ((device const float4*)row)[i] * ((device const float4*)xr)[i];
+    }
+    float ssum = acc.x + acc.y + acc.z + acc.w;
+    ssum = simd_sum(ssum);
+    if (lane == 0u) part[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint g = 0u; g < 8u; g++) tot += part[g];
+        logits[ulong(tg.y) * p.n_expert + tg.x] = tot;
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_route_dot2_b").expect("moe dot2_b pipeline");
+        *self.moe_dot2b_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    fn moe_topk3b_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_topk3b_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct RouteP { uint n_expert; uint hidden; uint k; uint norm; float scale; };
+kernel void moe_route_topk3_b(
+    device const float* logits [[buffer(0)]],
+    device uint* ids [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    constant RouteP& p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tg [[threadgroup_position_in_grid]])
+{
+    logits += ulong(tg) * p.n_expert;
+    ids += ulong(tg) * p.k;
+    scales += ulong(tg) * p.k;
+    float pr[4];
+    uint id[4];
+    float mx = -1.0e30f;
+    for (uint j = 0u; j < 4u; j++) {
+        uint e = lane + j * 32u;
+        id[j] = e;
+        pr[j] = e < p.n_expert ? logits[e] : -1.0e30f;
+        mx = max(mx, pr[j]);
+    }
+    mx = simd_max(mx);
+    float sm = 0.0f;
+    for (uint j = 0u; j < 4u; j++) {
+        pr[j] = (id[j] < p.n_expert) ? exp(pr[j] - mx) : 0.0f;
+        sm += pr[j];
+    }
+    sm = simd_sum(sm);
+    float inv = sm > 0.0f ? 1.0f / sm : 0.0f;
+    for (uint j = 0u; j < 4u; j++) pr[j] *= inv;
+    uint sel_id[8];
+    float sel_sc[8];
+    for (uint s = 0u; s < p.k; s++) {
+        float cand = pr[0];
+        uint cid = id[0];
+        for (uint j = 1u; j < 4u; j++) {
+            if (pr[j] > cand) { cand = pr[j]; cid = id[j]; }
+        }
+        float mv = simd_max(cand);
+        uint mi = simd_min(cand == mv ? cid : 255u);
+        sel_id[s] = mi;
+        sel_sc[s] = mv;
+        for (uint j = 0u; j < 4u; j++) {
+            if (id[j] == mi) pr[j] = -1.0f;
+        }
+    }
+    if (lane == 0u) {
+        if (p.norm != 0u) {
+            float ssum = 0.0f;
+            for (uint s = 0u; s < p.k; s++) ssum += sel_sc[s];
+            float invs = ssum > 0.0f ? 1.0f / ssum : 0.0f;
+            for (uint s = 0u; s < p.k; s++) sel_sc[s] *= invs;
+        }
+        for (uint s = 0u; s < p.k; s++) {
+            ids[s] = sel_id[s];
+            scales[s] = sel_sc[s] * p.scale;
+        }
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_route_topk3_b").expect("moe topk3_b pipeline");
+        *self.moe_topk3b_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    /// ROUND10: batched counterpart of encode_moe_route for a chunk of
+    /// t_n tokens whose activations are rows of stride `hidden` starting
+    /// at `x` (logits rows stride n_expert; ids/scales rows stride k).
+    /// Returns false when the fast-path preconditions (the same ones the
+    /// per-token route2 path uses) do not hold; caller falls back.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_moe_route_b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        router_off: u64,
+        x: Act,
+        logits_off: Act,
+        ids_off: Act,
+        scales_off: Act,
+        n_expert: usize,
+        hidden: usize,
+        k: usize,
+        norm: bool,
+        scale: f32,
+        t_n: usize,
+    ) -> bool {
+        if hidden % 4 != 0 || n_expert == 0 || n_expert > 128 || k > 8 || t_n == 0 {
+            return false;
+        }
+        #[repr(C)]
+        struct RouteP {
+            n_expert: u32,
+            hidden: u32,
+            k: u32,
+            norm: u32,
+            scale: f32,
+        }
+        let p = RouteP {
+            n_expert: n_expert as u32,
+            hidden: hidden as u32,
+            k: k as u32,
+            norm: u32::from(norm),
+            scale,
+        };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let dot2b = self.moe_dot2b_pipeline();
+        enc.set_compute_pipeline_state(&dot2b);
+        enc.set_buffer(0, Some(arena), router_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), logits_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: n_expert as u64, height: t_n as u64, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        let topk3b = self.moe_topk3b_pipeline();
+        enc.set_compute_pipeline_state(&topk3b);
+        enc.set_buffer(0, Some(act), logits_off);
+        enc.set_buffer(1, Some(act), ids_off);
+        enc.set_buffer(2, Some(act), scales_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: t_n as u64, height: 1, depth: 1 },
+            MTLSize { width: 32, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    /// SPEC-VERIFY M2: ONLY the dot2b half of encode_moe_route_b
+    /// (batched router logits into prouter rows, no topk3b). Pairs with
+    /// encode_q4k_dual_sel_v, whose in-kernel selection consumes the
+    /// logits directly. Same guards and RouteP layout as route_b.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_moe_route_dot2b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        router_off: u64,
+        x: Act,
+        logits_off: Act,
+        n_expert: usize,
+        hidden: usize,
+        k: usize,
+        norm: bool,
+        scale: f32,
+        t_n: usize,
+    ) -> bool {
+        if hidden % 4 != 0 || n_expert == 0 || n_expert > 128 || k > 8 || t_n == 0 {
+            return false;
+        }
+        #[repr(C)]
+        struct RouteP {
+            n_expert: u32,
+            hidden: u32,
+            k: u32,
+            norm: u32,
+            scale: f32,
+        }
+        let p = RouteP {
+            n_expert: n_expert as u32,
+            hidden: hidden as u32,
+            k: k as u32,
+            norm: u32::from(norm),
+            scale,
+        };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let dot2b = self.moe_dot2b_pipeline();
+        enc.set_compute_pipeline_state(&dot2b);
+        enc.set_buffer(0, Some(arena), router_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), logits_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: n_expert as u64, height: t_n as u64, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    /// ROUND10: batched StdPrep for a prefill chunk — the monolith batch
+    /// executor's std_prep_g_b kernel driven from the MoE chunk layout:
+    /// token rows are strided (q/k/v strides in elems, derived by the
+    /// caller from its offset map), positions are start_pos + row, and
+    /// K/V append into the KV cache exactly as enc_std_prep does per
+    /// token. Returns false if the batch pipe is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_std_prep_b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        kv: &KvState,
+        q: Act,
+        k: Act,
+        v: Act,
+        layer: usize,
+        nq: Option<TensorRef>,
+        nk: Option<TensorRef>,
+        fr: TensorRef,
+        heads: usize,
+        kvh: usize,
+        hd: usize,
+        rope_dim: usize,
+        rope_neox: bool,
+        eps: f32,
+        start_pos: usize,
+        t_n: usize,
+        q_stride: usize,
+        k_stride: usize,
+        v_stride: usize,
+    ) -> bool {
+        let pipe = match kv.kv_fmt {
+            KvFmt::F32 => self.pipes.std_prep_b.as_ref(),
+            KvFmt::F16 => self.pipes.std_prep_b_f16.as_ref(),
+            KvFmt::Q8_0 => self.pipes.std_prep_b_q8.as_ref(),
+        };
+        let Some(pipe) = pipe else { return false };
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        let kvbuf = kv.buf.as_ref().expect("kv buffer");
+        #[repr(C)]
+        struct StdPrepP {
+            hd: u32, heads: u32, kvh: u32, qkv_dim: u32,
+            pos: u32, has_nq: u32, has_nk: u32, rope_neox: u32,
+            eps: f32, q_stride: u32, k_stride: u32, v_stride: u32,
+            pos_offs: u32, rope_hf: u32,
+        }
+        let prm = StdPrepP {
+            hd: hd as u32,
+            heads: heads as u32,
+            kvh: kvh as u32,
+            qkv_dim: (kvh * hd) as u32,
+            pos: start_pos as u32,
+            has_nq: nq.is_some() as u32,
+            has_nk: nk.is_some() as u32,
+            rope_neox: rope_neox as u32,
+            eps,
+            q_stride: q_stride as u32,
+            k_stride: k_stride as u32,
+            v_stride: v_stride as u32,
+            pos_offs: 0,
+            rope_hf: (rope_dim.min(hd) / 2) as u32,
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(act), q);
+        enc.set_buffer(1, Some(act), k);
+        enc.set_buffer(2, Some(act), v);
+        enc.set_buffer(3, Some(kvbuf), kv.k_off[layer]);
+        enc.set_buffer(4, Some(kvbuf), kv.v_off[layer]);
+        match nq {
+            Some(wr) => enc.set_buffer(5, Some(arena), wr.off),
+            None => enc.set_buffer(5, Some(act), 0),
+        }
+        match nk {
+            Some(wr) => enc.set_buffer(6, Some(arena), wr.off),
+            None => enc.set_buffer(6, Some(act), 0),
+        }
+        enc.set_buffer(7, Some(arena), fr.off);
+        enc.set_bytes(8, std::mem::size_of::<StdPrepP>() as u64, &prm as *const _ as *const _);
+        let nt = if hd <= 128 { 128 } else { 256 };
+        enc.dispatch_thread_groups(
+            MTLSize { width: (heads + kvh) as u64, height: t_n as u64, depth: 1 },
+            MTLSize { width: nt as u64, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    /// ROUND10: batched flash attention for a prefill chunk — the
+    /// monolith batch executor's attn_flash_b kernel driven from the MoE
+    /// chunk layout (q rows strided in PQ, out rows strided in BA;
+    /// token row bp attends causally to [0, start_pos + bp], K/V read
+    /// from the cache the batched StdPrep just appended). Plain flash
+    /// pipe only (no qt/mma variants). Returns false if unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_attn_flash_b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        q: Act,
+        kv: &KvState,
+        layer: usize,
+        out: Act,
+        heads: usize,
+        hd: usize,
+        kvh: usize,
+        win: usize,
+        scale: f32,
+        start_pos: usize,
+        t_n: usize,
+        q_stride: usize,
+        out_stride: usize,
+    ) -> bool {
+        let pipe = match kv.kv_fmt {
+            KvFmt::F32 => self.pipes.attn_flash_b.as_ref(),
+            KvFmt::F16 => self.pipes.attn_flash_b_f16.as_ref(),
+            KvFmt::Q8_0 => self.pipes.attn_flash_b_q8.as_ref(),
+        };
+        let Some(pipe) = pipe else { return false };
+        let act = self.act.as_ref().expect("act arena");
+        let kvbuf = kv.buf.as_ref().expect("kv buffer");
+        #[repr(C)]
+        struct AttnFlashBP {
+            hd: u32, qkv_dim: u32, group: u32, start_pos: u32,
+            win: u32, scale: f32, q_stride: u32, out_stride: u32,
+            k_batch: u32, tree_mask_lo: u32, tree_mask_hi: u32, _pad: u32,
+        }
+        let prm = AttnFlashBP {
+            hd: hd as u32,
+            qkv_dim: (kvh * hd) as u32,
+            group: (heads / kvh) as u32,
+            start_pos: start_pos as u32,
+            win: win as u32,
+            scale,
+            q_stride: q_stride as u32,
+            out_stride: out_stride as u32,
+            k_batch: t_n as u32,
+            tree_mask_lo: 0,
+            tree_mask_hi: 0,
+            _pad: 0,
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(act), q);
+        enc.set_buffer(1, Some(kvbuf), kv.k_off[layer]);
+        enc.set_buffer(2, Some(kvbuf), kv.v_off[layer]);
+        enc.set_buffer(3, Some(act), out);
+        enc.set_bytes(4, std::mem::size_of::<AttnFlashBP>() as u64, &prm as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: heads as u64, height: t_n as u64, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    fn moe_silu_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_silu_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct SiluKP { uint n; uint k; };
+kernel void moe_silu_k(
+    device const float* g [[buffer(0)]],
+    device const float* u [[buffer(1)]],
+    device float* o [[buffer(2)]],
+    constant SiluKP& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint total = p.n * p.k;
+    if (tid < total) {
+        float x = g[tid];
+        o[tid] = (x / (1.0f + exp(-x))) * u[tid];
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_silu_k").expect("moe silu pipeline");
+        *self.moe_silu_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    // ROUND6 v2 (copy-only): like encode_moe_fma but OVERWRITES y instead of
+    // accumulating, so the fused MoE path needs no separate Zero dispatch.
+    fn moe_fma0_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_fma0_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct FmaKP { uint n; uint k; };
+kernel void moe_fma0(
+    device float* y [[buffer(0)]],
+    device const float* f [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    constant FmaKP& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < p.n) {
+        float a = 0.0f;
+        for (uint s = 0u; s < p.k; s++) a += scales[s] * f[s * p.n + tid];
+        y[tid] = a;
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_fma0").expect("moe fma0 pipeline");
+        *self.moe_fma0_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    pub(crate) fn encode_moe_fma0(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        y: Act,
+        f: Act,
+        scales_off: Act,
+        n: usize,
+        k: usize,
+    ) {
+        #[repr(C)]
+        struct FmaKP { n: u32, k: u32 }
+        let p = FmaKP { n: n as u32, k: k as u32 };
+        let pipe = self.moe_fma0_pipeline();
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(act), y);
+        enc.set_buffer(1, Some(act), f);
+        enc.set_buffer(2, Some(act), scales_off);
+        enc.set_bytes(3, std::mem::size_of::<FmaKP>() as u64, &p as *const FmaKP as *const std::ffi::c_void);
+        let groups = n.div_ceil(256);
+        enc.dispatch_thread_groups(
+            MTLSize { width: groups as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    pub(crate) fn encode_moe_silu(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        g: Act,
+        u: Act,
+        o: Act,
+        n: usize,
+        k: usize,
+    ) {
+        #[repr(C)]
+        struct SiluKP {
+            n: u32,
+            k: u32,
+        }
+        let p = SiluKP { n: n as u32, k: k as u32 };
+        let pipe = self.moe_silu_pipeline();
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(act), g);
+        enc.set_buffer(1, Some(act), u);
+        enc.set_buffer(2, Some(act), o);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<SiluKP>() as u64,
+            &p as *const SiluKP as *const std::ffi::c_void,
+        );
+        let groups = (n * k).div_ceil(256);
+        enc.dispatch_thread_groups(
+            MTLSize { width: groups as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    // ROUND9 (copy-only): grouped/batched MoE prefill encoders. The *_b
+    // helpers wrap the same pipelines the dense batched executor uses
+    // (FP32 paths only: keel batch kernels with fp16_mma = false, batch
+    // rows in 2..=32); gather/bcombine are new small kernels for the
+    // grouped expert stage (gather token activations into expert-major
+    // rows, then weighted-combine per token over its k slots).
+
+    fn moe_gather_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_gather_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct GatherP { uint rows; uint n; };
+kernel void moe_gather_k(
+    device const float* x [[buffer(0)]],
+    device const uint* idx [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant GatherP& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint total = p.rows * p.n;
+    if (tid < total) {
+        uint r = tid / p.n;
+        uint c = tid - r * p.n;
+        y[tid] = x[uint(idx[r]) * p.n + c];
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_gather_k").expect("moe gather pipeline");
+        *self.moe_gather_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    pub(crate) fn encode_gather_rows(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        x: Act,
+        idx: Act,
+        y: Act,
+        rows: usize,
+        n: usize,
+    ) {
+        #[repr(C)]
+        struct GatherP {
+            rows: u32,
+            n: u32,
+        }
+        let p = GatherP { rows: rows as u32, n: n as u32 };
+        let pipe = self.moe_gather_pipeline();
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(act), idx);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_bytes(3, std::mem::size_of::<GatherP>() as u64, &p as *const GatherP as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (rows * n) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn moe_bcombine_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_bcombine_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct CombP { uint hidden; uint k; uint tokens; };
+kernel void moe_bcombine_k(
+    device const float* go [[buffer(0)]],
+    device const uint* slotrow [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant CombP& p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint total = p.tokens * p.hidden;
+    if (tid < total) {
+        uint t = tid / p.hidden;
+        uint c = tid - t * p.hidden;
+        float a = 0.0f;
+        for (uint s = 0u; s < p.k; s++) {
+            uint slot = t * p.k + s;
+            a += scales[slot] * go[uint(slotrow[slot]) * p.hidden + c];
+        }
+        out[tid] = a;
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_bcombine_k").expect("moe bcombine pipeline");
+        *self.moe_bcombine_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    pub(crate) fn encode_bcombine(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        go: Act,
+        slotrow: Act,
+        scales: Act,
+        out: Act,
+        hidden: usize,
+        k: usize,
+        tokens: usize,
+    ) {
+        #[repr(C)]
+        struct CombP {
+            hidden: u32,
+            k: u32,
+            tokens: u32,
+        }
+        let p = CombP { hidden: hidden as u32, k: k as u32, tokens: tokens as u32 };
+        let pipe = self.moe_bcombine_pipeline();
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(act), go);
+        enc.set_buffer(1, Some(act), slotrow);
+        enc.set_buffer(2, Some(act), scales);
+        enc.set_buffer(3, Some(act), out);
+        enc.set_bytes(4, std::mem::size_of::<CombP>() as u64, &p as *const CombP as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (tokens * hidden) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    /// Batched RMSNorm over `batch` rows of `n` (rms_norm_g_b, as in the
+    /// dense batched executor's RmsNorm arm with rows = 1).
+    pub(crate) fn encode_rms_b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        x: Act,
+        y: Act,
+        w: Option<TensorRef>,
+        n: usize,
+        eps: f32,
+        batch: usize,
+    ) -> bool {
+        let Some(p) = self.pipes.rms_b.as_ref() else { return false };
+        #[repr(C)]
+        struct P {
+            n: u32,
+            use_w: u32,
+            eps: f32,
+        }
+        let prm = P { n: n as u32, use_w: w.is_some() as u32, eps };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(p);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(act), y);
+        match w {
+            Some(wr) => enc.set_buffer(2, Some(arena), wr.off),
+            None => enc.set_buffer(2, Some(act), 0),
+        }
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: batch as u64, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    /// Batched ResNorm over `batch` rows (res_norm_g_b): bx += bf (well,
+    /// bx = bx + bf per the kernel), bh = rmsnorm(bx) * wnext.
+    pub(crate) fn encode_resnorm_b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        bf: Act,
+        bx: Act,
+        bh: Act,
+        wnext: TensorRef,
+        n: usize,
+        eps: f32,
+        batch: usize,
+    ) -> bool {
+        let Some(p) = self.pipes.res_norm_b.as_ref() else { return false };
+        #[repr(C)]
+        struct P {
+            n: u32,
+            eps: f32,
+        }
+        let prm = P { n: n as u32, eps };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(p);
+        enc.set_buffer(0, Some(act), bf);
+        enc.set_buffer(1, Some(act), bx);
+        enc.set_buffer(2, Some(act), bh);
+        enc.set_buffer(3, Some(arena), wnext.off);
+        enc.set_bytes(4, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: batch as u64, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    /// Batched AddBias over `batch` rows of `n` (add_bias_g_b).
+    pub(crate) fn encode_addbias_b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        v: Act,
+        b: TensorRef,
+        n: usize,
+        batch: usize,
+    ) -> bool {
+        let Some(p) = self.pipes.add_bias_b.as_ref() else { return false };
+        #[repr(C)]
+        struct P {
+            n: u32,
+        }
+        let prm = P { n: n as u32 };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(p);
+        enc.set_buffer(0, Some(act), v);
+        enc.set_buffer(1, Some(arena), b.off);
+        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: n as u64, height: batch as u64, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    /// Batched SiluMul over `batch` rows of `n` with separate gate/up
+    /// buffers (gu_stride = n), as in the executor's SiluMul arm.
+    pub(crate) fn encode_silu_b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        g: Act,
+        u: Act,
+        o: Act,
+        n: usize,
+        batch: usize,
+    ) -> bool {
+        let Some(p) = self.pipes.silu_mul_b.as_ref() else { return false };
+        #[repr(C)]
+        struct SiluBP {
+            n: u32,
+            gu_stride: u32,
+        }
+        let prm = SiluBP { n: n as u32, gu_stride: n as u32 };
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(p);
+        enc.set_buffer(0, Some(act), g);
+        enc.set_buffer(1, Some(act), u);
+        enc.set_buffer(2, Some(act), o);
+        enc.set_bytes(3, std::mem::size_of::<SiluBP>() as u64, &prm as *const SiluBP as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: ((n + 3) / 4) as u64, height: batch as u64, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    /// Batched matvec over `rows` activation rows (2..=32), FP32 keel
+    /// batch kernels only (fp16_mma = false, fp16_act = false): x is
+    /// [rows][inn] f32 at act offset `x`, y is [rows][out] at `y`.
+    /// Returns false for formats without a verified FP32 batch path.
+    pub(crate) fn encode_matvec_b(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: TensorRef,
+        x: Act,
+        y: Act,
+        inn: usize,
+        out: usize,
+        cap: f32,
+        rows: usize,
+    ) -> bool {
+        if rows < 2 || rows > 32 {
+            return false;
+        }
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        match w.fmt {
+            Fmt::Q4_K => {
+                let kp = self.keel_q4k_b_pipe(out, inn, rows, false);
+                enc.set_compute_pipeline_state(&kp);
+                enc.set_buffer(0, Some(arena), w.off);
+                enc.set_buffer(1, Some(act), x);
+                enc.set_buffer(2, Some(act), y);
+                let (groups, threads) = crate::keel::q4k_batch_grid(out, rows);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+            }
+            Fmt::Q6_K => {
+                let kp = self.keel_q6k_b_pipe(out, inn, cap, rows, false, false);
+                enc.set_compute_pipeline_state(&kp);
+                enc.set_buffer(0, Some(arena), w.off);
+                enc.set_buffer(1, Some(act), x);
+                enc.set_buffer(2, Some(act), y);
+                let (groups, threads) = crate::keel::q6k_batch_grid(out, rows, false);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+            }
+            Fmt::Q5_K => {
+                let kp = self.keel_q5k_b_pipe(out, inn, rows, false);
+                enc.set_compute_pipeline_state(&kp);
+                enc.set_buffer(0, Some(arena), w.off);
+                enc.set_buffer(1, Some(act), x);
+                enc.set_buffer(2, Some(act), y);
+                let (groups, threads) = crate::keel::q5k_batch_grid(out, rows);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+            }
+            Fmt::Q8_0 => {
+                let kp = self.keel_q8_0_b_pipe(out, inn, rows, false);
+                enc.set_compute_pipeline_state(&kp);
+                enc.set_buffer(0, Some(arena), w.off);
+                enc.set_buffer(1, Some(act), x);
+                enc.set_buffer(2, Some(act), y);
+                let (groups, threads) = crate::keel::q8_0_batch_grid(out, rows);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+            }
+            Fmt::F16 => {
+                let kp = self.keel_f16_b_pipe(out, inn, rows, false);
+                enc.set_compute_pipeline_state(&kp);
+                enc.set_buffer(0, Some(arena), w.off);
+                enc.set_buffer(1, Some(act), x);
+                enc.set_buffer(2, Some(act), y);
+                let (groups, threads) = crate::keel::f16_batch_grid(out, rows);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+            }
+            Fmt::BF16 => {
+                let kp = self.keel_bf16_b_pipe(out, inn, rows, false);
+                enc.set_compute_pipeline_state(&kp);
+                enc.set_buffer(0, Some(arena), w.off);
+                enc.set_buffer(1, Some(act), x);
+                enc.set_buffer(2, Some(act), y);
+                let (groups, threads) = crate::keel::f16_batch_grid(out, rows);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// PHASE36: grow the private DIRECT_B x_ht scratch to at
+    /// least `bytes`. Called from &mut contexts before
+    /// submit_encoder (whose closure only receives &Runtime).
+    pub fn ensure_x_ht(&mut self, bytes: u64) {
+        let grow = self.x_ht_buf.as_ref().map_or(true, |b| b.length() < bytes);
+        if grow {
+            self.x_ht_buf = Some(self.device.new_buffer(
+                bytes.max(256),
+                MTLResourceOptions::StorageModePrivate,
+            ));
+        }
+    }
+
+    /// PHASE36: batched GEMM for one Matvec over `k` batch rows,
+    /// via the keel DIRECT_B FP16-MMA pipes (the dense prefill
+    /// path's kernels): transpose x [k][inn] f32 -> x_ht[inn][k_pad]
+    /// f16, then the 2D MMA kernel writing y [k][out]. The caller
+    /// guarantees x rows are inn-contiguous, y rows are
+    /// out-contiguous, and ensure_x_ht covered inn * k_pad * 2.
+    /// Returns false when the format/shape has no MMA variant
+    /// (k < 9, K-format inn % 256 != 0, pipe or scratch missing,
+    /// FP16-MMA prefill disabled) — the caller falls back.
+    pub(crate) fn encode_matvec_gemm(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: TensorRef,
+        x: Act,
+        y: Act,
+        inn: usize,
+        out: usize,
+        cap: f32,
+        k: usize,
+    ) -> bool {
+        if k < 9 || !self.prefill_fp16_mma {
+            return false;
+        }
+        let Some(p_tr) = self.pipes.f32_to_f16_t.as_ref() else {
+            return false;
+        };
+        let Some(x_ht) = self.x_ht_buf.as_ref() else {
+            return false;
+        };
+        let k_pad = (k + 63) & !63;
+        if (inn * k_pad * 2) as u64 > x_ht.length() {
+            return false;
+        }
+        let kp = match w.fmt {
+            Fmt::Q4_K if inn % 256 == 0 => self.keel_q4k_b_pipe(out, inn, k, true),
+            Fmt::Q5_K if inn % 256 == 0 => self.keel_q5k_b_pipe(out, inn, k, true),
+            Fmt::Q6_K if inn % 256 == 0 => self.keel_q6k_b_pipe(out, inn, cap, k, false, true),
+            Fmt::Q8_0 if inn % 32 == 0 => self.keel_q8_0_b_pipe(out, inn, k, true),
+            _ => return false,
+        };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let tr_dims = [k as u32, inn as u32, k_pad as u32];
+        enc.set_compute_pipeline_state(p_tr);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: inn.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+            MTLSize { width: 32, height: 8, depth: 1 },
+        );
+        enc.set_compute_pipeline_state(&kp);
+        enc.set_buffer(0, Some(arena), w.off);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_buffer(2, Some(act), y);
+        let kp_2d = [k as u32, k_pad as u32];
+        enc.set_bytes(3, 8, kp_2d.as_ptr() as *const _);
+        let (gx, gy, th) = crate::keel::mma_f16_grid_2d(out, k);
+        enc.dispatch_thread_groups(
+            MTLSize { width: gx as u64, height: gy as u64, depth: 1 },
+            MTLSize { width: th as u64, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    /// PHASE37: grouped-expert DIRECT_B MMA pipe for one expert
+    /// projection format/shape. Source is the stock batch kernel
+    /// (k normalized to 64, as in keel_q4k_b_pipe) lowered through
+    /// grouped_expert_mma_msl.
+    fn keel_grouped_b_pipe(&self, fmt: Fmt, rows: usize, cols: usize, cap: f32) -> Option<ComputePipelineState> {
+        let (tag, stride): (u8, u64) = match fmt {
+            Fmt::Q4_K if cols % 256 == 0 => (4, (rows * (cols / 256) * 144) as u64),
+            Fmt::Q6_K if cols % 256 == 0 => (6, (rows * (cols / 256) * 210) as u64),
+            _ => return None,
+        };
+        let key = (tag, rows, cols, cap.to_bits());
+        if let Some(p) = self.keel_grp_b_pipes.borrow().get(&key) {
+            return Some(p.clone());
+        }
+        let src = match fmt {
+            Fmt::Q4_K => crate::keel::q4k_matvec_program().msl_q4k_batch_ex(rows, cols, 64, true),
+            Fmt::Q6_K => crate::keel::q6k_matvec_program().msl_q6k_batch_ex(rows, cols, cap, 64, false, true),
+            _ => unreachable!(),
+        };
+        let src = grouped_expert_mma_msl(src, stride);
+        let fn_name = match fmt {
+            Fmt::Q4_K => "keel_q4k_matvec_q4k_b",
+            _ => "keel_q6k_matvec_q6k_b",
+        };
+        let p = pipe(&self.device, &src, fn_name).unwrap_or_else(|e| {
+            panic!("grouped expert MMA pipeline: {e}\n{src}")
+        });
+        self.keel_grp_b_pipes.borrow_mut().insert(key, p.clone());
+        Some(p)
+    }
+
+    /// PHASE37: grouped expert GEMM for one projection over the
+    /// whole grouped row set: transpose x [total][inn] f32 ->
+    /// x_ht[inn][k_pad] f16 once, then ONE grouped DIRECT_B dispatch
+    /// (grid depth = active groups; each z-slice multiplies its
+    /// expert's matrix by its own rows). `groups_off` carries
+    /// (eid, first row, count) u32 triples; `max_cnt` bounds the
+    /// token-tile grid height. Returns false when the format/shape
+    /// has no grouped MMA variant or scratch is missing — the
+    /// caller falls back to the indexed path for the whole stage.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_expert_grouped_gemm(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: TensorRef,
+        groups_off: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        cap: f32,
+        ngroups: usize,
+        total_rows: usize,
+        max_cnt: usize,
+    ) -> bool {
+        if total_rows < 9 || ngroups == 0 || max_cnt == 0 || !self.prefill_fp16_mma {
+            return false;
+        }
+        let Some(p_tr) = self.pipes.f32_to_f16_t.as_ref() else {
+            return false;
+        };
+        let Some(x_ht) = self.x_ht_buf.as_ref() else {
+            return false;
+        };
+        let k_pad = (total_rows + 63) & !63;
+        if (cols * k_pad * 2) as u64 > x_ht.length() {
+            return false;
+        }
+        let Some(kp) = self.keel_grouped_b_pipe(w.fmt, rows, cols, cap) else {
+            return false;
+        };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let tr_dims = [total_rows as u32, cols as u32, k_pad as u32];
+        enc.set_compute_pipeline_state(p_tr);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: cols.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+            MTLSize { width: 32, height: 8, depth: 1 },
+        );
+        self.encode_expert_grouped_gemm_ht(enc, &kp, w, groups_off, y, rows, ngroups, max_cnt, total_rows, k_pad)
+    }
+
+    /// PHASE37: the grouped DIRECT_B dispatch alone, against an
+    /// x_ht transpose already encoded by
+    /// encode_expert_grouped_gemm (same encoder, earlier). Lets the
+    /// gate and up projections share ONE transpose of the gathered
+    /// activations instead of paying it per projection.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_expert_grouped_gemm_ht(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        kp: &ComputePipelineState,
+        w: TensorRef,
+        groups_off: Act,
+        y: Act,
+        rows: usize,
+        ngroups: usize,
+        max_cnt: usize,
+        total_rows: usize,
+        k_pad: usize,
+    ) -> bool {
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let Some(x_ht) = self.x_ht_buf.as_ref() else {
+            return false;
+        };
+        enc.set_compute_pipeline_state(kp);
+        enc.set_buffer(0, Some(arena), w.off);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_buffer(2, Some(act), y);
+        let kp_2d = [total_rows as u32, k_pad as u32];
+        enc.set_bytes(3, 8, kp_2d.as_ptr() as *const _);
+        enc.set_buffer(4, Some(act), groups_off);
+        let (gx, gy, th) = crate::keel::mma_f16_grid_2d(rows, max_cnt);
+        enc.dispatch_thread_groups(
+            MTLSize { width: gx as u64, height: gy as u64, depth: ngroups as u64 },
+            MTLSize { width: th as u64, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    /// PHASE37: gate+up pair sharing one activation transpose:
+    /// transpose x once, then two grouped DIRECT_B dispatches
+    /// (gate -> y1, up -> y2) against the same x_ht.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_expert_grouped_gemm_pair(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w1: TensorRef,
+        w2: TensorRef,
+        groups_off: Act,
+        x: Act,
+        y1: Act,
+        y2: Act,
+        rows: usize,
+        cols: usize,
+        ngroups: usize,
+        total_rows: usize,
+        max_cnt: usize,
+    ) -> bool {
+        if total_rows < 9 || ngroups == 0 || max_cnt == 0 || !self.prefill_fp16_mma {
+            return false;
+        }
+        let Some(p_tr) = self.pipes.f32_to_f16_t.as_ref() else {
+            return false;
+        };
+        let Some(x_ht) = self.x_ht_buf.as_ref() else {
+            return false;
+        };
+        let k_pad = (total_rows + 63) & !63;
+        if (cols * k_pad * 2) as u64 > x_ht.length() {
+            return false;
+        }
+        let Some(kp1) = self.keel_grouped_b_pipe(w1.fmt, rows, cols, 0.0) else {
+            return false;
+        };
+        let Some(kp2) = self.keel_grouped_b_pipe(w2.fmt, rows, cols, 0.0) else {
+            return false;
+        };
+        let act = self.act.as_ref().expect("act arena");
+        let tr_dims = [total_rows as u32, cols as u32, k_pad as u32];
+        enc.set_compute_pipeline_state(p_tr);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: cols.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+            MTLSize { width: 32, height: 8, depth: 1 },
+        );
+        self.encode_expert_grouped_gemm_ht(enc, &kp1, w1, groups_off, y1, rows, ngroups, max_cnt, total_rows, k_pad)
+            && self.encode_expert_grouped_gemm_ht(enc, &kp2, w2, groups_off, y2, rows, ngroups, max_cnt, total_rows, k_pad)
+    }
+
+    pub(crate) fn encode_moe_fma(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        y: Act,
+        f: Act,
+        scales_off: Act,
+        n: usize,
+        k: usize,
+    ) {
+        #[repr(C)]
+        struct FmaKP {
+            n: u32,
+            k: u32,
+        }
+        let p = FmaKP { n: n as u32, k: k as u32 };
+        let pipe = self.moe_fma_pipeline();
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(act), y);
+        enc.set_buffer(1, Some(act), f);
+        enc.set_buffer(2, Some(act), scales_off);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<FmaKP>() as u64,
+            &p as *const FmaKP as *const std::ffi::c_void,
+        );
+        let groups = n.div_ceil(256);
+        enc.dispatch_thread_groups(
+            MTLSize { width: groups as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    // ROUND6 (copy-only): fused MoE combine+ResNorm. Replaces the three
+    // dispatches Zero(bacc) + moe_fma(bacc += scales*bo) + ResNorm with one:
+    // v = bx + sum_s scales[s]*bo[s*n+i]; bx = v; bh = v * rmsinv(v) * wn.
+    // Arithmetic order matches the unfused path (slots accumulated in order).
+    fn moe_combine_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_combine_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct CombineP { uint n; uint k; float eps; };
+kernel void moe_combine_norm(
+    device float* bx [[buffer(0)]],
+    device const float* f [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device float* bh [[buffer(3)]],
+    device const float* wn [[buffer(4)]],
+    constant CombineP& prm [[buffer(5)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]])
+{
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    float reg[16];
+    float ss = 0.0f;
+    uint cnt = 0u;
+    for (uint i = tid; i < prm.n; i += nt) {
+        float a = 0.0f;
+        for (uint s = 0u; s < prm.k; s++) a += scales[s] * f[s * prm.n + i];
+        float v = bx[i] + a;
+        bx[i] = v;
+        reg[cnt++] = v;
+        ss += v * v;
+    }
+    float sg = simd_sum(ss);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) { float s = 0.0f; for (uint i = 0; i < 8; i++) s += red[i]; bc[0] = 1.0f / sqrt(s / float(prm.n) + prm.eps); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = bc[0];
+    cnt = 0u;
+    for (uint i = tid; i < prm.n; i += nt) {
+        bh[i] = reg[cnt++] * inv * wn[i];
+    }
+}
+"#;
+        let p = pipe(&self.device, src, "moe_combine_norm").expect("moe combine pipeline");
+        *self.moe_combine_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_moe_combine_norm(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        bx: Act,
+        f: Act,
+        scales_off: Act,
+        bh: Act,
+        wnext: TensorRef,
+        n: usize,
+        k: usize,
+        eps: f32,
+    ) {
+        #[repr(C)]
+        struct CombineP { n: u32, k: u32, eps: f32 }
+        assert!(n <= 256 * 16, "moe_combine_norm n {n} too large for register file");
+        let p = CombineP { n: n as u32, k: k as u32, eps };
+        let pipe = self.moe_combine_pipeline();
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(act), bx);
+        enc.set_buffer(1, Some(act), f);
+        enc.set_buffer(2, Some(act), scales_off);
+        enc.set_buffer(3, Some(act), bh);
+        enc.set_buffer(4, Some(arena), wnext.off);
+        enc.set_bytes(5, std::mem::size_of::<CombineP>() as u64, &p as *const CombineP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    // ROUND6 (copy-only): single-dispatch MoE router. One threadgroup:
+    // 2 threads per expert (each dots half the hidden row, float4), partials
+    // combined in threadgroup memory, then thread 0 runs the exact same
+    // softmax + top-k selection as moe_route_topk. Replaces route_dot +
+    // route_topk (2 dispatches + a global logits round-trip) with 1 dispatch.
+    fn moe_route1_pipeline(&self) -> ComputePipelineState {
+        if let Some(p) = self.moe_route1_pipe.borrow().clone() {
+            return p;
+        }
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct RouteP { uint n_expert; uint hidden; uint k; uint norm; float scale; };
+kernel void moe_route1(
+    device const float* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device uint* ids [[buffer(2)]],
+    device float* scales [[buffer(3)]],
+    constant RouteP& p [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup float part[512];
+    threadgroup float probs[256];
+    uint e = tid >> 1u;
+    uint hf = tid & 1u;
+    float acc = 0.0f;
+    if (e < p.n_expert) {
+        uint h2 = p.hidden >> 1u;
+        device const float4* row = (device const float4*)(w + e * p.hidden + hf * h2);
+        device const float4* xv = (device const float4*)(x + hf * h2);
+        uint n4 = h2 >> 2u;
+        float4 a4 = float4(0.0f);
+        for (uint i = 0; i < n4; i++) a4 += row[i] * xv[i];
+        acc = a4.x + a4.y + a4.z + a4.w;
+    }
+    part[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (hf == 0u && e < p.n_expert) probs[e] = part[tid] + part[tid + 1u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0u) return;
+    float m = -1.0e30f;
+    for (uint i = 0; i < p.n_expert; i++) m = max(m, probs[i]);
+    float sum = 0.0f;
+    for (uint i = 0; i < p.n_expert; i++) {
+        float ev = exp(probs[i] - m);
+        probs[i] = ev;
+        sum += ev;
+    }
+    float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (uint i = 0; i < p.n_expert; i++) probs[i] *= inv;
+    for (uint s = 0u; s < p.k; s++) {
+        uint best = 0u;
+        float bv = -1.0f;
+        for (uint i = 0; i < p.n_expert; i++) {
+            if (probs[i] > bv) { bv = probs[i]; best = i; }
+        }
+        ids[s] = best;
+        scales[s] = bv;
+        probs[best] = -1.0f;
+    }
+    if (p.norm != 0u) {
+        float ssum = 0.0f;
+        for (uint s = 0u; s < p.k; s++) ssum += scales[s];
+        float invs = ssum > 0.0f ? 1.0f / ssum : 0.0f;
+        for (uint s = 0u; s < p.k; s++) scales[s] *= invs;
+    }
+    for (uint s = 0u; s < p.k; s++) scales[s] *= p.scale;
+}
+"#;
+        let p = pipe(&self.device, src, "moe_route1").expect("moe route1 pipeline");
+        *self.moe_route1_pipe.borrow_mut() = Some(p.clone());
+        p
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_moe_route1(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        router_off: u64,
+        x: Act,
+        ids_off: Act,
+        scales_off: Act,
+        n_expert: usize,
+        hidden: usize,
+        k: usize,
+        norm: bool,
+        scale: f32,
+    ) {
+        #[repr(C)]
+        struct RouteP {
+            n_expert: u32,
+            hidden: u32,
+            k: u32,
+            norm: u32,
+            scale: f32,
+        }
+        let p = RouteP {
+            n_expert: n_expert as u32,
+            hidden: hidden as u32,
+            k: k as u32,
+            norm: u32::from(norm),
+            scale,
+        };
+        assert!(hidden % 8 == 0, "MoE route1 hidden {hidden} must be a multiple of 8");
+        assert!(n_expert <= 256 && n_expert > 0, "MoE route1 supports 1 to 256 experts");
+        let pipe = self.moe_route1_pipeline();
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(arena), router_off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), ids_off);
+        enc.set_buffer(3, Some(act), scales_off);
+        enc.set_bytes(4, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: (n_expert * 2) as u64, height: 1, depth: 1 },
+        );
+    }
+
+    pub(crate) fn encode_op(&self, enc: &ComputeCommandEncoderRef, op: &Op, kv: &KvState, pos: usize) {
         match op {
             Op::Matvec { w, x, y, inn, out, pro, cap } => {
                 self.enc_matvec(enc, w, *x, *y, *inn, *out, *cap, pro);
@@ -7632,8 +12582,8 @@ impl Runtime {
             Op::Rope { v, fr, heads, hd } => {
                 self.enc_rope(enc, *v, *fr, *heads, *hd, pos);
             }
-            Op::Attn { q, k, v, layer, out, heads, hd, kvh, win, scale, prep } => {
-                self.enc_attn(enc, *q, *k, *v, kv, *layer, *out, *heads, *hd, *kvh, *win, *scale, prep, pos);
+            Op::Attn { q, k, v, layer, out, heads, hd, kvh, win, scale, prep, sinks } => {
+                self.enc_attn(enc, *q, *k, *v, kv, *layer, *out, *heads, *hd, *kvh, *win, *scale, prep, sinks, pos);
             }
             Op::Chain { ba, bx, bh, wpa, wff, n, eps } => {
                 self.enc_chain(enc, *ba, *bx, *bh, *wpa, *wff, *n, *eps);
@@ -7725,6 +12675,7 @@ impl Runtime {
             }
             Op::GateMul { x, gate, n } => self.enc_small2(enc, 1, *x, *gate, 0, *n, 0.0),
             Op::SiluMul { g, u, o, n } => self.enc_small2(enc, 0, *g, *u, *o, *n, 0.0),
+            Op::SiluMulOai { g, u, o, n } => self.enc_small2(enc, 5, *g, *u, *o, *n, 0.0),
             Op::ScaleSigmoid { x, logit, n } => self.enc_small2(enc, 2, *x, *logit, 0, *n, 0.0),
             Op::Fma { x, f, n, s } => self.enc_small2(enc, 3, *x, *f, 0, *n, *s),
             Op::Zero { x, n } => self.enc_small2(enc, 4, *x, 0, 0, *n, 0.0),
@@ -8292,7 +13243,7 @@ impl Runtime {
     }
 
     /// Elementwise small ops: kind 0 SiluMul, 1 GateMul,
-    /// 2 ScaleSigmoid, 3 Fma, 4 Zero.
+    /// 2 ScaleSigmoid, 3 Fma, 4 Zero, 5 SiluMulOai.
     #[allow(clippy::too_many_arguments)]
     fn enc_small2(
         &self,
@@ -8315,6 +13266,18 @@ impl Runtime {
                 }
                 let prm = P { n: n as u32 };
                 enc.set_compute_pipeline_state(self.pipes.silu_mul.as_ref().unwrap());
+                enc.set_buffer(0, Some(act), x);
+                enc.set_buffer(1, Some(act), f);
+                enc.set_buffer(2, Some(act), o);
+                enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+            }
+            5 => {
+                #[repr(C)]
+                struct P {
+                    n: u32,
+                }
+                let prm = P { n: n as u32 };
+                enc.set_compute_pipeline_state(self.pipes.silu_mul_oai.as_ref().unwrap());
                 enc.set_buffer(0, Some(act), x);
                 enc.set_buffer(1, Some(act), f);
                 enc.set_buffer(2, Some(act), o);
@@ -8388,10 +13351,10 @@ impl Runtime {
             Fmt::MlxQ4 => return,
             Fmt::MlxQ2 => return,
             Fmt::Q4_K => {
-                let kpipe = self.keel_q4k_pipe(out, inn);
+                let kpipe = self.keel_q4k_pipe_geo(out, inn);
                 enc.set_compute_pipeline_state(&kpipe);
                 enc.set_buffer(0, Some(arena), w.off);
-                let (groups, threads) = crate::keel::q4k_grid(out);
+                let (groups, threads) = crate::keel::q4k_geo_grid(out);
                 enc.dispatch_thread_groups(
                     MTLSize { width: groups as u64, height: 1, depth: 1 },
                     MTLSize { width: threads as u64, height: 1, depth: 1 },
@@ -8399,10 +13362,10 @@ impl Runtime {
                 return;
             }
             Fmt::Q5_K => {
-                let kpipe = self.keel_q5k_pipe(out, inn);
+                let kpipe = self.keel_q5k_pipe_geo(out, inn);
                 enc.set_compute_pipeline_state(&kpipe);
                 enc.set_buffer(0, Some(arena), w.off);
-                let (groups, threads) = crate::keel::q5k_grid(out);
+                let (groups, threads) = crate::keel::q5k_geo_grid(out);
                 enc.dispatch_thread_groups(
                     MTLSize { width: groups as u64, height: 1, depth: 1 },
                     MTLSize { width: threads as u64, height: 1, depth: 1 },
@@ -8414,6 +13377,17 @@ impl Runtime {
                 enc.set_compute_pipeline_state(&kpipe);
                 enc.set_buffer(0, Some(arena), w.off);
                 let (groups, threads) = crate::keel::q8_0_grid(out);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+                return;
+            }
+            Fmt::Mxfp4 => {
+                let kpipe = self.keel_mxfp4_pipe(out, inn);
+                enc.set_compute_pipeline_state(&kpipe);
+                enc.set_buffer(0, Some(arena), w.off);
+                let (groups, threads) = crate::keel::mxfp4_grid(out);
                 enc.dispatch_thread_groups(
                     MTLSize { width: groups as u64, height: 1, depth: 1 },
                     MTLSize { width: threads as u64, height: 1, depth: 1 },
@@ -8709,6 +13683,31 @@ impl Runtime {
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
+    /// PHASE21: runtime toggle for the KL-class flash-decode
+    /// config. CLI/server runs take the initial value from
+    /// UNDERKEEL_FA_DECODE; the fagate harness flips it between
+    /// record/replay phases in-process.
+    pub fn set_fa_decode(&self, on: bool) {
+        self.fa_mode.store(
+            if on { self.fa_sel } else { 0 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub fn fa_decode(&self) -> bool {
+        self.fa_version() != 0
+    }
+
+    /// PHASE22/23: active FA version (0 = off, 1 = v1 serial-chain,
+    /// 3 = v3 parallel shape, 4 = v3 + direct-output at short
+    /// lengths). The version is chosen once from
+    /// UNDERKEEL_FA_DECODE at startup; set_fa_decode only flips
+    /// between 0 and that version (the fagate harness relies on
+    /// this: its FA arms run the env-selected version).
+    pub fn fa_version(&self) -> u32 {
+        self.fa_mode.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn enc_attn(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -8724,6 +13723,7 @@ impl Runtime {
         win: usize,
         scale: f32,
         prep: &Option<AttnPrep>,
+        sinks: &Option<TensorRef>,
         pos: usize,
     ) {
         if let Some(p) = prep {
@@ -8739,6 +13739,7 @@ impl Runtime {
                 scale: f32,
                 v_from_k: u32,
                 eps: f32,
+                v_norm: u32,
             }
             let prm = P {
                 pos: pos as u32,
@@ -8751,6 +13752,7 @@ impl Runtime {
                 scale,
                 v_from_k: p.v_from_k as u32,
                 eps: p.eps,
+                v_norm: p.v_norm as u32,
             };
             let kvbuf = kv.buf.as_ref().expect("kv buffer");
             let arena = self.arena.as_ref().expect("weight arena");
@@ -8798,22 +13800,89 @@ impl Runtime {
         let kvbuf = kv.buf.as_ref().expect("kv buffer");
         let npos = pos + 1;
         let active_len = if win != 0 && npos > win { win } else { npos };
-        let use_splitk = (kv.is_q8() || (self.splitk_on && active_len >= 256) || npos > 2048)
+        let use_splitk = (kv.is_q8() || sinks.is_some() || (self.splitk_on && active_len >= {
+            // ROUND7 (copy-only): UNDERKEEL_SPLITK_MIN overrides the floor.
+            // PHASE14: default floor 128 -> 32 (short-prompt split-K with
+            // count 4 won its A/B at prompt 32, 4/5 pairs; count 1 at short
+            // lengths loses, which is what the old table gave below 128).
+            static SKMIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *SKMIN.get_or_init(|| std::env::var("UNDERKEEL_SPLITK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
+        }) || npos > 2048)
             && hd % 4 == 0
             && hd <= 512
             && heads <= 64
             && self.pipes.attn_splitk_p1.is_some()
             && self.pipes.attn_splitk_p2.is_some();
         if use_splitk {
-            let n_splits: u32 = if active_len >= 1024 {
-                16
-            } else if active_len >= 512 {
-                8
-            } else if active_len >= 256 {
-                4
-            } else {
-                1
+            // PHASE14 (copy-only): UNDERKEEL_SPLITK_N overrides the split
+            // count (screening); unset = the stock length table below.
+            static SKN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+            // PHASE23: FA-specific split table. Phase 22/23 screens
+            // found v3's optimum BELOW the stock table in every band
+            // (v3's per-position work is cheaper; each split costs a
+            // partial slot plus a p2 merge share): [128,256) 6->4,
+            // [512,1024) 8->4, [1024,2048) 16->8, >=2048 16->12;
+            // [32,128) and [256,512) stay 4. Applies only when the
+            // v3 pipes will actually run (the use_fa predicate,
+            // hoisted); the stock table is untouched for the stock
+            // path and v1, and SPLITK_N still overrides both.
+            let fa3_shape = self.fa_version() >= 3
+                && sinks.is_none()
+                && hd % 32 == 0
+                && hd <= 256
+                && match kv.kv_fmt {
+                    KvFmt::F32 => self.pipes.attn_fa3_p1.is_some(),
+                    KvFmt::F16 => self.pipes.attn_fa3_p1_f16.is_some(),
+                    KvFmt::Q8_0 => false,
+                };
+            let n_splits: u32 = match *SKN.get_or_init(|| {
+                std::env::var("UNDERKEEL_SPLITK_N")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            }) {
+                Some(n) => n.max(1),
+                None => {
+                    if fa3_shape {
+                        if active_len >= 2048 {
+                            12
+                        } else if active_len >= 1024 {
+                            8
+                        } else if active_len >= 32 {
+                            4
+                        } else {
+                            1
+                        }
+                    } else if active_len >= 1024 {
+                        16
+                    } else if active_len >= 512 {
+                        8
+                    } else if active_len >= 256 {
+                        4
+                    } else if active_len >= 128 {
+                        // PHASE14: 6 splits won 6/6 interleaved A/B pairs
+                        // at prompt 128 (medians 529.2 vs 535.2 ms/64tok),
+                        // md5/KL exact. The [256,512) band keeps 4: it was
+                        // not in the measured window.
+                        6
+                    } else if active_len >= 32 {
+                        // PHASE14: short-prompt band, count 4 (see floor
+                        // note above); below 32 the plain kernel runs.
+                        4
+                    } else {
+                        1
+                    }
+                }
             };
+            // PHASE19 (copy-only): attention-core decomposition arms +
+            // 128-thread split-K screening gate (see the dispatch block
+            // below). Hoisted here because sprm carries nsg.
+            static AABL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let aabl = AABL.get_or_init(|| std::env::var("UNDERKEEL_ATTN_ABLATE").unwrap_or_default()).as_str();
+            static T128: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let t128 = *T128.get_or_init(|| std::env::var("UNDERKEEL_SPLITK_T128").map(|v| v != "0").unwrap_or(false))
+                && hd <= 128
+                && matches!(kv.kv_fmt, KvFmt::F32);
+            let tw: u64 = if t128 { 128 } else { 256 };
             #[repr(C)]
             struct SplitKP {
                 hd: u32,
@@ -8824,6 +13893,8 @@ impl Runtime {
                 win: u32,
                 scale: f32,
                 n_splits: u32,
+                nsg: u32,
+                has_sink: u32,
             }
             let sprm = SplitKP {
                 hd: hd as u32,
@@ -8834,14 +13905,106 @@ impl Runtime {
                 win: win as u32,
                 scale,
                 n_splits,
+                nsg: (tw >> 5) as u32,
+                has_sink: sinks.is_some() as u32,
             };
-            let p1 = match kv.kv_fmt {
-                KvFmt::F32 => self.pipes.attn_splitk_p1.as_ref().unwrap(),
-                KvFmt::F16 => self.pipes.attn_splitk_p1_f16.as_ref().unwrap(),
-                KvFmt::Q8_0 => self.pipes.attn_splitk_p1_q8.as_ref().unwrap(),
+            // PHASE21: UNDERKEEL_FA_DECODE swaps split-K p1 for
+            // the fused flash-style kernel (same partial contract;
+            // p2 merge unchanged). KL-class config, default off.
+            // Q8 KV and hd not divisible by 32 keep split-K.
+            // PHASE22: mode 3 selects the v3 parallel-shape kernel
+            // (256-thread threadgroups, per-simdgroup online state,
+            // threadgroup merge); hd > 256 keeps stock under v3.
+            let fa_mode = self.fa_version();
+            let v3 = fa_mode >= 3;
+            // PHASE25 (merge adaptation): sinks-bearing layers
+            // (gpt-oss) NEVER take an FA p1 - the FA kernels carry
+            // no sink seeding; the sink-seeded split-K p1 is the
+            // only correct path when sinks are present. (On the
+            // phase21 line no loadable arch had sinks, so the
+            // predicate did not need the clause; the mainline
+            // SplitKP has_sink field is layout-compatible -
+            // appended last in both the Rust and MSL structs -
+            // so the FA kernels read their 9-field prefix
+            // unchanged.)
+            let use_fa = fa_mode != 0
+                && sinks.is_none()
+                && hd % 32 == 0
+                && match kv.kv_fmt {
+                    KvFmt::F32 => {
+                        if v3 {
+                            hd <= 256 && self.pipes.attn_fa3_p1.is_some()
+                        } else {
+                            self.pipes.attn_fa_p1.is_some()
+                        }
+                    }
+                    KvFmt::F16 => {
+                        if v3 {
+                            hd <= 256 && self.pipes.attn_fa3_p1_f16.is_some()
+                        } else {
+                            self.pipes.attn_fa_p1_f16.is_some()
+                        }
+                    }
+                    KvFmt::Q8_0 => false,
+                };
+            let p1 = if use_fa {
+                match (v3, kv.kv_fmt) {
+                    (true, KvFmt::F32) => self.pipes.attn_fa3_p1.as_ref().unwrap(),
+                    (true, _) => self.pipes.attn_fa3_p1_f16.as_ref().unwrap(),
+                    (false, KvFmt::F32) => self.pipes.attn_fa_p1.as_ref().unwrap(),
+                    (false, _) => self.pipes.attn_fa_p1_f16.as_ref().unwrap(),
+                }
+            } else {
+                match kv.kv_fmt {
+                    KvFmt::F32 => self.pipes.attn_splitk_p1.as_ref().unwrap(),
+                    KvFmt::F16 => self.pipes.attn_splitk_p1_f16.as_ref().unwrap(),
+                    KvFmt::Q8_0 => self.pipes.attn_splitk_p1_q8.as_ref().unwrap(),
+                }
             };
+            let p1_tw: u64 = if use_fa && !v3 { 32 } else { tw };
             let p2 = self.pipes.attn_splitk_p2.as_ref().unwrap();
             let act = self.act.as_ref().expect("act arena");
+            // PHASE23: mode 4 (v3 + direct-output) — at short active
+            // lengths, dispatch the direct kernel and skip BOTH the
+            // partial-writing p1 and the p2 merge dispatch. Cutoff
+            // from the Phase 23 sweep (default 256; the p128 record
+            // regime's active range is 128..191);
+            // UNDERKEEL_FA_DIRECT_MAX overrides it for screening.
+            static DMAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let direct = fa_mode >= 4
+                && use_fa
+                && active_len <= *DMAX.get_or_init(|| {
+                    std::env::var("UNDERKEEL_FA_DIRECT_MAX")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(256)
+                })
+                && match kv.kv_fmt {
+                    KvFmt::F32 => self.pipes.attn_fa3_direct.is_some(),
+                    KvFmt::F16 => self.pipes.attn_fa3_direct_f16.is_some(),
+                    KvFmt::Q8_0 => false,
+                };
+            if direct {
+                let dp = match kv.kv_fmt {
+                    KvFmt::F32 => self.pipes.attn_fa3_direct.as_ref().unwrap(),
+                    _ => self.pipes.attn_fa3_direct_f16.as_ref().unwrap(),
+                };
+                enc.set_compute_pipeline_state(dp);
+                enc.set_buffer(0, Some(act), q);
+                enc.set_buffer(1, Some(kvbuf), kv.k_off[layer]);
+                enc.set_buffer(2, Some(kvbuf), kv.v_off[layer]);
+                enc.set_buffer(3, Some(act), out);
+                enc.set_bytes(4, std::mem::size_of::<SplitKP>() as u64, &sprm as *const _ as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: heads as u64, height: 1, depth: 1 },
+                    MTLSize { width: tw, height: 1, depth: 1 },
+                );
+                return;
+            }
+            // UNDERKEEL_ATTN_ABLATE=nop1|nop2 skips one split-K phase
+            // (timing-only; output garbage). tw comes from the hoisted
+            // gate above (UNDERKEEL_SPLITK_T128, F32 KV + hd<=128).
+            if aabl != "nop1" {
             enc.set_compute_pipeline_state(p1);
             enc.set_buffer(0, Some(act), q);
             enc.set_buffer(1, Some(kvbuf), kv.k_off[layer]);
@@ -8849,10 +14012,16 @@ impl Runtime {
             enc.set_buffer(3, Some(&self.splitk_buf), 0);
             enc.set_buffer(4, Some(&self.splitk_buf), 8192);
             enc.set_bytes(5, std::mem::size_of::<SplitKP>() as u64, &sprm as *const _ as *const _);
+            // Attention sinks live in the weight arena (buffer 6); bound
+            // unconditionally (offset 0, has_sink=0) so stock split-K
+            // dispatches are unchanged in behavior.
+            enc.set_buffer(6, Some(self.arena.as_ref().expect("weight arena")), sinks.map(|s| s.off).unwrap_or(0));
             enc.dispatch_thread_groups(
                 MTLSize { width: heads as u64, height: n_splits as u64, depth: 1 },
-                MTLSize { width: 256, height: 1, depth: 1 },
+                MTLSize { width: p1_tw, height: 1, depth: 1 },
             );
+            }
+            if aabl != "nop2" {
             enc.set_compute_pipeline_state(p2);
             enc.set_buffer(0, Some(&self.splitk_buf), 0);
             enc.set_buffer(1, Some(&self.splitk_buf), 8192);
@@ -8860,8 +14029,9 @@ impl Runtime {
             enc.set_bytes(3, std::mem::size_of::<SplitKP>() as u64, &sprm as *const _ as *const _);
             enc.dispatch_thread_groups(
                 MTLSize { width: heads as u64, height: 1, depth: 1 },
-                MTLSize { width: 256, height: 1, depth: 1 },
+                MTLSize { width: tw, height: 1, depth: 1 },
             );
+            }
             return;
         }
         if kv.is_f16() {
@@ -9213,7 +14383,7 @@ mod kv_tests {
                 let kv = make_kv(&rt, fmt);
                 let ops = vec![
                     Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_dim: hd, rope_neox, eps: 1e-6 },
-                    Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None },
+                    Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None, sinks: None },
                 ];
                 for p in 0..10 {
                     rt.write_act(bq, &q_in);
@@ -9241,7 +14411,7 @@ mod kv_tests {
                 ];
                 let ops_both = vec![
                     Op::StdPrep { q: bq, k: bk, v: bv, layer: 0, nq: None, nk: None, fr: fr_ref, heads, kvh, hd, rope_dim: hd, rope_neox, eps: 1e-6 },
-                    Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None },
+                    Op::Attn { q: bq, k: bk, v: bv, layer: 0, out: bout, heads, hd, kvh, win: 0, scale: 1.0 / (hd as f32).sqrt(), prep: None, sinks: None },
                 ];
                 // Populate 0..10 into kv_shift, then shift (n_keep=2, n_discard=3 -> len 7).
                 for p in 0..10 {

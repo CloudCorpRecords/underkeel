@@ -70,6 +70,12 @@ pub enum Stage {
     /// GGUF Q8_0 matvec: y = W x, W in raw GGUF block_q8_0 layout
     /// (34 bytes per 32 elements: f16 d, 32 int8 quants).
     Q8_0MatVec,
+    /// GGUF MXFP4 matvec: y = W x, W in raw GGUF block_mxfp4 layout
+    /// (17 bytes per 32 elements: 1 E8M0 scale byte, then 16 packed
+    /// FP4 nibble bytes; elements 0..15 are the low nibbles, elements
+    /// 16..31 the high nibbles; value = kvalues_fp4[nib] * 2^(e-128)).
+    /// The gpt-oss expert format.
+    Mxfp4MatVec,
     /// GGUF F16 matvec: y = W x, W in raw IEEE-754 half row-major layout (2 bytes/elem).
     F16MatVec,
     /// GGUF BF16 matvec: y = W x, W in raw bfloat16 row-major layout (2 bytes/elem).
@@ -118,6 +124,7 @@ impl KernelBuilder {
                 | Stage::Q4KMatVec
                 | Stage::Q5KMatVec
                 | Stage::Q8_0MatVec
+                | Stage::Mxfp4MatVec
                 | Stage::F16MatVec
                 | Stage::BF16MatVec => {}
                 Stage::SiluMul => {
@@ -141,6 +148,7 @@ impl KernelBuilder {
                 | Stage::Q4KMatVec
                 | Stage::Q5KMatVec
                 | Stage::Q8_0MatVec
+                | Stage::Mxfp4MatVec
                 | Stage::F16MatVec
                 | Stage::BF16MatVec
             )
@@ -213,6 +221,7 @@ impl KernelProgram {
                 Stage::Q4KMatVec => "q4k_matvec(gguf-block256)".to_string(),
                 Stage::Q5KMatVec => "q5k_matvec(gguf-block256)".to_string(),
                 Stage::Q8_0MatVec => "q8_0_matvec(gguf-block32)".to_string(),
+                Stage::Mxfp4MatVec => "mxfp4_matvec(gguf-block32)".to_string(),
                 Stage::F16MatVec => "f16_matvec".to_string(),
                 Stage::BF16MatVec => "bf16_matvec".to_string(),
                 Stage::SiluMul => "silu_mul".to_string(),
@@ -495,6 +504,53 @@ impl KernelProgram {
                 acc += d * sum;
             }
             *out = acc;
+        });
+        Ok(y)
+    }
+
+    /// CPU reference for GGUF MXFP4 (17 bytes per 32 elements).
+    pub fn run_cpu_mxfp4(
+        &self,
+        x: &[f32],
+        norm_w: Option<&[f32]>,
+        packed: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if rows == 0 || cols == 0 || cols % 32 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "mxfp4 requires rows>0 and cols%32==0, got {rows}x{cols}"
+            )));
+        }
+        if x.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!("x len {} != cols {cols}", x.len())));
+        }
+        let nb = cols / 32;
+        let row_bytes = nb * 17;
+        if packed.len() < rows * row_bytes {
+            return Err(KeelError::ShapeMismatch(format!(
+                "packed len {} < {}",
+                packed.len(),
+                rows * row_bytes
+            )));
+        }
+        let normed: Vec<f32>;
+        let x: &[f32] = match self.eps() {
+            Some(eps) => {
+                let w = norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+                if w.len() != cols {
+                    return Err(KeelError::ShapeMismatch("norm_w len != cols".into()));
+                }
+                normed = kernels::rmsnorm(x, w, eps);
+                &normed
+            }
+            None => x,
+        };
+        let mut y = vec![0f32; rows];
+        y.par_iter_mut().enumerate().for_each(|(r, out)| {
+            let mut row_f = vec![0f32; cols];
+            dequant_mxfp4_row(&packed[r * row_bytes..(r + 1) * row_bytes], &mut row_f);
+            *out = row_f.iter().zip(x).map(|(a, b)| a * b).sum();
         });
         Ok(y)
     }
@@ -811,7 +867,10 @@ kernel void {fn_name}(
         assert!(cols % 256 == 0, "q6k cols must be a multiple of 256");
         assert!(rows % 4 == 0, "q6k rows must be a multiple of 4");
         assert!(self.eps().is_none(), "msl_q6k does not yet lower RmsNorm");
-        let nsg: usize = if rows % 8 == 0 { 4 } else { 2 };
+        let nsg: usize = {
+            let ov = crate::keel::q6k_nsg_override();
+            if ov > 0 && rows % (2 * ov) == 0 { ov } else if rows % 8 == 0 { 4 } else { 2 }
+        };
         let nb = cols / 256;
         let row_bytes = nb * 210;
         let fn_name = format!("keel_{}_q6k", self.name);
@@ -883,6 +942,508 @@ kernel void {fn_name}(
     if (lane == 0u) {{
 {cap_code}        if (first_row < {rows}u) y[first_row] = t0;
         if (first_row + 1u < {rows}u) y[first_row + 1u] = t1;
+    }}
+}}
+"#
+        )
+    }
+
+    /// ROUND13 (copy-only): load-ahead variant of `msl_q6k`. Identical
+    /// signature, first_row line, dot math and epilogue as stock, so
+    /// the indexed-expert transform applies unchanged. The superblock
+    /// loop preloads the NEXT superblock's weight bytes (both rows)
+    /// into registers before computing the current one, so the gather
+    /// stream runs one iteration ahead of the dot. Accumulation order
+    /// per row is exactly stock -> bit-identical results.
+    /// Gate: UNDERKEEL_Q6K_GPF (default off).
+    pub fn msl_q6k_gpf(&self, rows: usize, cols: usize, cap: f32) -> String {
+        assert!(cols % 256 == 0, "q6k cols must be a multiple of 256");
+        assert!(rows % 4 == 0, "q6k rows must be a multiple of 4");
+        assert!(self.eps().is_none(), "msl_q6k_gpf does not yet lower RmsNorm");
+        let nsg: usize = {
+            let ov = crate::keel::q6k_nsg_override();
+            if ov > 0 && rows % (2 * ov) == 0 { ov } else if rows % 8 == 0 { 4 } else { 2 }
+        };
+        let nb = cols / 256;
+        let row_bytes = nb * 210;
+        let fn_name = format!("keel_{}_q6k", self.name);
+        let cap_code = if cap > 0.0 {
+            format!(
+                "        t0 = {cap:?}f * tanh(clamp(t0 / {cap:?}f, -15.0f, 15.0f));\n        t1 = {cap:?}f * tanh(clamp(t1 / {cap:?}f, -15.0f, 15.0f));\n"
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q6_K GPF: stock v2 dot core with one-iteration load-ahead on
+// the superblock weight stream (gather runs ahead of the dot).
+inline void q6k_gpf_load(device const uchar* rb, uint q_off_l, uint q_off_h, uint is,
+                         thread uchar* o1, thread uchar* o2, thread uchar* oh,
+                         thread char* osc, thread float* od)
+{{
+    device const uchar* q1 = rb + q_off_l;
+    device const uchar* q2 = q1 + 32;
+    device const uchar* qh = rb + 128u + q_off_h;
+    device const char* sc = (device const char*)(rb + 192u + is);
+    #pragma unroll
+    for (uint l = 0; l < 4; l++) {{ o1[l] = q1[l]; o2[l] = q2[l]; oh[l] = qh[l]; }}
+    osc[0] = sc[0]; osc[1] = sc[2]; osc[2] = sc[4]; osc[3] = sc[6];
+    *od = float(*(device const half*)(rb + 208u));
+}}
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * 2u;
+    device const uchar* rows = w + ulong(first_row) * {row_bytes}ul;
+    const uint tid = lane / 2u;
+    const uint ix  = lane % 2u;
+    const uint ip  = tid / 8u;
+    const uint il  = tid % 8u;
+    const uint l0  = 4u * il;
+    const uint is  = 8u * ip + l0 / 16u;
+    const uint y_off   = 128u * ip + l0;
+    const uint q_off_l = 64u * ip + l0;
+    const uint q_off_h = 32u * ip + l0;
+    float sumf0 = 0.0f, sumf1 = 0.0f;
+    uchar cq1[2][4]; uchar cq2[2][4]; uchar cqh[2][4]; char csc[2][4]; float cdv[2];
+    uint i = ix;
+    if (i < {nb}u) {{
+        device const uchar* blk = rows + ulong(i) * 210ul;
+        q6k_gpf_load(blk, q_off_l, q_off_h, is, &cq1[0][0], &cq2[0][0], &cqh[0][0], &csc[0][0], &cdv[0]);
+        q6k_gpf_load(blk + {row_bytes}ul, q_off_l, q_off_h, is, &cq1[1][0], &cq2[1][0], &cqh[1][0], &csc[1][0], &cdv[1]);
+    }}
+    for (; i < {nb}u; i += 2u) {{
+        uint in = i + 2u;
+        uchar nq1[2][4]; uchar nq2[2][4]; uchar nqh[2][4]; char nsc[2][4]; float ndv[2];
+        if (in < {nb}u) {{
+            device const uchar* blk = rows + ulong(in) * 210ul;
+            q6k_gpf_load(blk, q_off_l, q_off_h, is, &nq1[0][0], &nq2[0][0], &nqh[0][0], &nsc[0][0], &ndv[0]);
+            q6k_gpf_load(blk + {row_bytes}ul, q_off_l, q_off_h, is, &nq1[1][0], &nq2[1][0], &nqh[1][0], &nsc[1][0], &ndv[1]);
+        }}
+        device const float* y1 = x + i * 256u + y_off;
+        float4 ya = *(device const float4*)(y1);
+        float4 yb = *(device const float4*)(y1 + 32u);
+        float4 yc = *(device const float4*)(y1 + 64u);
+        float4 yd = *(device const float4*)(y1 + 96u);
+        #pragma unroll
+        for (uint row = 0; row < 2; row++) {{
+            float4 sums = float4(0.0f);
+            #pragma unroll
+            for (uint l = 0; l < 4; l++) {{
+                uint q1b = cq1[row][l];
+                uint q2b = cq2[row][l];
+                uint qhb = cqh[row][l];
+                sums.x += ya[l] * (float(int((q1b & 0x0Fu) | ((qhb & 0x03u) << 4))) - 32.0f);
+                sums.y += yb[l] * (float(int((q2b & 0x0Fu) | ((qhb & 0x0Cu) << 2))) - 32.0f);
+                sums.z += yc[l] * (float(int((q1b >> 4) | (qhb & 0x30u))) - 32.0f);
+                sums.w += yd[l] * (float(int((q2b >> 4) | ((qhb & 0xC0u) >> 2))) - 32.0f);
+            }}
+            float tot = cdv[row] * (sums.x * float(csc[row][0]) + sums.y * float(csc[row][1])
+                           + sums.z * float(csc[row][2]) + sums.w * float(csc[row][3]));
+            if (row == 0) {{ sumf0 += tot; }} else {{ sumf1 += tot; }}
+        }}
+        if (in < {nb}u) {{
+            #pragma unroll
+            for (uint r2 = 0; r2 < 2; r2++) {{
+                #pragma unroll
+                for (uint l = 0; l < 4; l++) {{ cq1[r2][l] = nq1[r2][l]; cq2[r2][l] = nq2[r2][l]; cqh[r2][l] = nqh[r2][l]; csc[r2][l] = nsc[r2][l]; }}
+                cdv[r2] = ndv[r2];
+            }}
+        }}
+    }}
+    float t0 = simd_sum(sumf0);
+    float t1 = simd_sum(sumf1);
+    if (lane == 0u) {{
+{cap_code}        if (first_row < {rows}u) y[first_row] = t0;
+        if (first_row + 1u < {rows}u) y[first_row + 1u] = t1;
+    }}
+}}
+"#
+        )
+    }
+
+    /// ROUND11 (copy-only): raw-mask dual-FMA variant of `msl_q6k`.
+    /// Identical signature, `first_row` line and epilogue as `msl_q6k`,
+    /// so the indexed-expert source transform in core.rs applies
+    /// unchanged. Each 6-bit value v = lo + 16*hi is never materialized:
+    /// the dot accumulates two masked raw terms against pre-scaled
+    /// activations (the keel_q4_dot trick generalized, scoped in
+    /// Phase 4): x: (q1&0x0F)*ya + (qh&0x03)*ya16; y: (q2&0x0F)*yb +
+    /// (qh&0x0C)*yb4; z: (q1&0xF0)*yc/16 + (qh&0x30)*yc; w:
+    /// (q2&0xF0)*yd/16 + (qh&0xC0)*yd/4. All scale factors are powers
+    /// of two, so every product term is bit-identical to the matching
+    /// piece of the stock (v-32)*y product; only the accumulation
+    /// grouping changes, and the -32 offset folds once per superblock
+    /// as -32*sum(y_group) in the scale combination. Per weight:
+    /// 2x(AND + cvt + FMA) on two independent 2-deep chains, vs the
+    /// stock AND/AND/SHL/OR/cvt/cvt/SUB/FMA 5-deep chain.
+    /// Gate: UNDERKEEL_Q6K_FMA (default off).
+    /// ROUND14 (copy-only): transposed-layout twin of `msl_q6k` for the
+    /// load-time Q6_K repack (UNDERKEEL_Q6K_REPACK). The loader stores
+    /// each expert's blocks block-major (block index outer, row inner):
+    /// dst[(b*rows + r)*210] = src[(r*nb + b)*210]. This generator is the
+    /// stock source with ONLY the three addressing expressions rewritten
+    /// (row offset inside a block-plane = first_row*210; block stride =
+    /// plane size rows*210; second row of a simdgroup = +210). In-block
+    /// offsets, lane math and the per-row accumulation order are
+    /// byte-for-byte stock, so results are bit-identical.
+    pub fn msl_q6k_tpk(&self, rows: usize, cols: usize, cap: f32) -> String {
+        let src = self.msl_q6k(rows, cols, cap);
+        let nb = cols / 256;
+        let row_bytes = nb * 210;
+        let plane_bytes = rows * 210;
+        let n1 = format!("ulong(first_row) * {row_bytes}ul");
+        let n2 = format!("ulong(row) * {row_bytes}ul");
+        let n3 = "ulong(i) * 210ul";
+        assert!(
+            src.contains(&n1) && src.contains(&n2) && src.contains(n3),
+            "msl_q6k_tpk: stock addressing needles missing"
+        );
+        let src = src.replacen(&n1, "ulong(first_row) * 210ul", 1);
+        let src = src.replacen(&n2, "ulong(row) * 210ul", 1);
+        let src = src.replacen(n3, &format!("ulong(i) * {plane_bytes}ul"), 1);
+        src.replacen(
+            "// Keel Q6_K v2:",
+            "// Keel Q6_K v2 TPACK (transposed load-time layout):",
+            1,
+        )
+    }
+
+    pub fn msl_q6k_fma(&self, rows: usize, cols: usize, cap: f32) -> String {
+        assert!(cols % 256 == 0, "q6k cols must be a multiple of 256");
+        assert!(rows % 4 == 0, "q6k rows must be a multiple of 4");
+        assert!(self.eps().is_none(), "msl_q6k does not yet lower RmsNorm");
+        let nsg: usize = {
+            let ov = crate::keel::q6k_nsg_override();
+            if ov > 0 && rows % (2 * ov) == 0 { ov } else if rows % 8 == 0 { 4 } else { 2 }
+        };
+        let nb = cols / 256;
+        let row_bytes = nb * 210;
+        let fn_name = format!("keel_{}_q6k", self.name);
+        let cap_code = if cap > 0.0 {
+            format!(
+                "        t0 = {cap:?}f * tanh(clamp(t0 / {cap:?}f, -15.0f, 15.0f));\n        t1 = {cap:?}f * tanh(clamp(t1 / {cap:?}f, -15.0f, 15.0f));\n"
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q6_K v2 FMA: raw-mask dual-FMA dot core statically specialized on (rows, cols, cap),
+// no Params buffer, {nsg} simdgroups x 2 rows per threadgroup (168 GB/s cold).
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * 2u;
+    device const uchar* rows = w + ulong(first_row) * {row_bytes}ul;
+    const uint tid = lane / 2u;
+    const uint ix  = lane % 2u;
+    const uint ip  = tid / 8u;
+    const uint il  = tid % 8u;
+    const uint l0  = 4u * il;
+    const uint is  = 8u * ip + l0 / 16u;
+    const uint y_off   = 128u * ip + l0;
+    const uint q_off_l = 64u * ip + l0;
+    const uint q_off_h = 32u * ip + l0;
+    float sumf0 = 0.0f, sumf1 = 0.0f;
+    for (uint i = ix; i < {nb}u; i += 2u) {{
+        device const float* y1 = x + i * 256u + y_off;
+        float4 ya = *(device const float4*)(y1);
+        float4 yb = *(device const float4*)(y1 + 32u);
+        float4 yc = *(device const float4*)(y1 + 64u);
+        float4 yd = *(device const float4*)(y1 + 96u);
+        float4 ya16 = ya * 16.0f;
+        float4 yb4 = yb * 4.0f;
+        float4 yc016 = yc * 0.0625f;
+        float4 yd016 = yd * 0.0625f;
+        float4 yd025 = yd * 0.25f;
+        float sya = (ya.x + ya.y) + (ya.z + ya.w);
+        float syb = (yb.x + yb.y) + (yb.z + yb.w);
+        float syc = (yc.x + yc.y) + (yc.z + yc.w);
+        float syd = (yd.x + yd.y) + (yd.z + yd.w);
+        device const uchar* blk = rows + ulong(i) * 210ul;
+        #pragma unroll
+        for (uint row = 0; row < 2; row++) {{
+            device const uchar* rb = blk + ulong(row) * {row_bytes}ul;
+            device const uchar* q1 = rb + q_off_l;
+            device const uchar* q2 = q1 + 32;
+            device const uchar* qh = rb + 128 + q_off_h;
+            device const char* sc = (device const char*)(rb + 192 + is);
+            float d = float(*(device const half*)(rb + 208));
+            float4 sums = float4(0.0f);
+            #pragma unroll
+            for (uint l = 0; l < 4; l++) {{
+                uint q1b = q1[l];
+                uint q2b = q2[l];
+                uint qhb = qh[l];
+                sums.x = fma(float(q1b & 0x0Fu), ya[l], sums.x);
+                sums.x = fma(float(qhb & 0x03u), ya16[l], sums.x);
+                sums.y = fma(float(q2b & 0x0Fu), yb[l], sums.y);
+                sums.y = fma(float(qhb & 0x0Cu), yb4[l], sums.y);
+                sums.z = fma(float(q1b & 0xF0u), yc016[l], sums.z);
+                sums.z = fma(float(qhb & 0x30u), yc[l], sums.z);
+                sums.w = fma(float(q2b & 0xF0u), yd016[l], sums.w);
+                sums.w = fma(float(qhb & 0xC0u), yd025[l], sums.w);
+            }}
+            float tot = d * ((sums.x - 32.0f * sya) * float(sc[0]) + (sums.y - 32.0f * syb) * float(sc[2])
+                           + (sums.z - 32.0f * syc) * float(sc[4]) + (sums.w - 32.0f * syd) * float(sc[6]));
+            if (row == 0) {{ sumf0 += tot; }} else {{ sumf1 += tot; }}
+        }}
+    }}
+    float t0 = simd_sum(sumf0);
+    float t1 = simd_sum(sumf1);
+    if (lane == 0u) {{
+{cap_code}        if (first_row < {rows}u) y[first_row] = t0;
+        if (first_row + 1u < {rows}u) y[first_row + 1u] = t1;
+    }}
+}}
+"#
+        )
+    }
+
+    /// ROUND12 (copy-only): fused mixed-format QKV matvec -- ONE
+    /// dispatch computing a Q4_K projection (`qk_rows`) and a Q6_K
+    /// projection (`v_rows`) from the same input x. The two bodies are
+    /// the verbatim `msl_q4k_rpt` / `msl_q6k` kernels demoted to device
+    /// functions (see `demote_kernel`), so per-row accumulation order --
+    /// hence numerics -- is bit-identical to the two separate
+    /// dispatches; only the dispatch boundary changes. Requires
+    /// v_rows % 8 == 0 so the Q6_K part keeps its 4 simdgroups x 2 rows
+    /// geometry at the Q4_K part's 128 threads/TG.
+    pub fn msl_qkv_fused(&self, qk_rows: usize, v_rows: usize, cols: usize) -> String {
+        assert!(v_rows % 8 == 0, "qkv fused requires v_rows % 8 == 0");
+        let q4_src = self.msl_q4k_rpt(qk_rows, cols, 4, 4);
+        let q6_src = self.msl_q6k(v_rows, cols, 0.0);
+        let q4_fn = format!("keel_{}_q4k", self.name);
+        let q6_fn = format!("keel_{}_q6k", self.name);
+        let q4_part = demote_kernel(&q4_src, &q4_fn);
+        let q6_part = demote_kernel(&q6_src, &q6_fn);
+        let qk_tgs = qk_rows.div_ceil(16);
+        let fn_name = format!("keel_{}_qkvf", self.name);
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+{q4_part}
+{q6_part}
+// Keel QKV fused (ROUND12): one dispatch -- Q4_K rows first, then Q6_K.
+kernel void {fn_name}(
+    device const uchar* wqk [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* yqk [[buffer(2)]],
+    device const uchar* wv [[buffer(3)]],
+    device float* yv [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    if (tg < {qk_tgs}u) {{
+        {q4_fn}_part(wqk, x, yqk, tg, sg, lane);
+    }} else {{
+        {q6_fn}_part(wv, x, yv, tg - {qk_tgs}u, sg, lane);
+    }}
+}}
+"#
+        )
+    }
+
+    /// ROUND8 (copy-only): vectorized-load variant of `msl_q6k`.
+    /// Identical signature, `first_row` line and epilogue as `msl_q6k`, so
+    /// the indexed-expert / combine source transforms in core.rs apply
+    /// unchanged. The dequant loop packs each 4-byte ql/qh chunk into a
+    /// uint with ONE aligned uint load when the block base is 4-aligned,
+    /// or two overlapping aligned uint loads when it is 2-mod-4 (a Q6_K
+    /// block is 210 bytes so block bases alternate; tensor bases are
+    /// 256B-aligned via Runtime::stage, expert strides are 4-divisible
+    /// because rows % 4 == 0, and first_row is always even, so parity is
+    /// exactly ((row*nb + i) & 1)). Replaces 12 scalar uchar loads per
+    /// block-row with 3 (aligned) or 6 (odd) uint loads.
+    pub fn msl_q6k_vec(&self, rows: usize, cols: usize, cap: f32) -> String {
+        assert!(cols % 256 == 0, "q6k cols must be a multiple of 256");
+        assert!(rows % 4 == 0, "q6k rows must be a multiple of 4");
+        assert!(self.eps().is_none(), "msl_q6k_vec does not yet lower RmsNorm");
+        let nsg: usize = {
+            let ov = crate::keel::q6k_nsg_override();
+            if ov > 0 && rows % (2 * ov) == 0 { ov } else if rows % 8 == 0 { 4 } else { 2 }
+        };
+        let nb = cols / 256;
+        let row_bytes = nb * 210;
+        let fn_name = format!("keel_{}_q6k", self.name);
+        let cap_code = if cap > 0.0 {
+            format!(
+                "        t0 = {cap:?}f * tanh(clamp(t0 / {cap:?}f, -15.0f, 15.0f));\n        t1 = {cap:?}f * tanh(clamp(t1 / {cap:?}f, -15.0f, 15.0f));\n"
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q6_K vec (ROUND8): uint-packed plane loads, statically specialized
+// on (rows, cols, cap), no Params buffer, {nsg} simdgroups x 2 rows per TG.
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * 2u;
+    device const uchar* rows = w + ulong(first_row) * {row_bytes}ul;
+    const uint tid = lane / 2u;
+    const uint ix  = lane % 2u;
+    const uint ip  = tid / 8u;
+    const uint il  = tid % 8u;
+    const uint l0  = 4u * il;
+    const uint is  = 8u * ip + l0 / 16u;
+    const uint y_off   = 128u * ip + l0;
+    const uint q_off_l = 64u * ip + l0;
+    const uint q_off_h = 32u * ip + l0;
+    float sumf0 = 0.0f, sumf1 = 0.0f;
+    for (uint i = ix; i < {nb}u; i += 2u) {{
+        device const float* y1 = x + i * 256u + y_off;
+        float4 ya = *(device const float4*)(y1);
+        float4 yb = *(device const float4*)(y1 + 32u);
+        float4 yc = *(device const float4*)(y1 + 64u);
+        float4 yd = *(device const float4*)(y1 + 96u);
+        device const uchar* blk = rows + ulong(i) * 210ul;
+        #pragma unroll
+        for (uint row = 0; row < 2; row++) {{
+            device const uchar* rb = blk + ulong(row) * {row_bytes}ul;
+            device const uchar* q1 = rb + q_off_l;
+            device const uchar* q2 = q1 + 32;
+            device const uchar* qh = rb + 128 + q_off_h;
+            device const char* sc = (device const char*)(rb + 192 + is);
+            float d = float(*(device const half*)(rb + 208));
+            uchar4 a4, b4, h4;
+            if ((((row * {nb}u) + i) & 1u) == 0u) {{
+                a4 = *(device const uchar4*)(q1);
+                b4 = *(device const uchar4*)(q2);
+                h4 = *(device const uchar4*)(qh);
+            }} else {{
+                a4 = as_type<uchar4>((*(device const uint*)(q1 - 2) >> 16) | (*(device const uint*)(q1 + 2) << 16));
+                b4 = as_type<uchar4>((*(device const uint*)(q2 - 2) >> 16) | (*(device const uint*)(q2 + 2) << 16));
+                h4 = as_type<uchar4>((*(device const uint*)(qh - 2) >> 16) | (*(device const uint*)(qh + 2) << 16));
+            }}
+            float4 sums = float4(0.0f);
+            #pragma unroll
+            for (uint l = 0; l < 4; l++) {{
+                uint q1b = a4[l];
+                uint q2b = b4[l];
+                uint qhb = h4[l];
+                sums.x += ya[l] * (float(int((q1b & 0x0Fu) | ((qhb & 0x03u) << 4))) - 32.0f);
+                sums.y += yb[l] * (float(int((q2b & 0x0Fu) | ((qhb & 0x0Cu) << 2))) - 32.0f);
+                sums.z += yc[l] * (float(int((q1b >> 4) | (qhb & 0x30u))) - 32.0f);
+                sums.w += yd[l] * (float(int((q2b >> 4) | ((qhb & 0xC0u) >> 2))) - 32.0f);
+            }}
+            float tot = d * (sums.x * float(sc[0]) + sums.y * float(sc[2])
+                           + sums.z * float(sc[4]) + sums.w * float(sc[6]));
+            if (row == 0) {{ sumf0 += tot; }} else {{ sumf1 += tot; }}
+        }}
+    }}
+    float t0 = simd_sum(sumf0);
+    float t1 = simd_sum(sumf1);
+    if (lane == 0u) {{
+{cap_code}        if (first_row < {rows}u) y[first_row] = t0;
+        if (first_row + 1u < {rows}u) y[first_row + 1u] = t1;
+    }}
+}}
+"#
+        )
+    }
+
+    /// ROUND8 (copy-only): 4-rows-per-simdgroup variant of `msl_q6k`
+    /// (stock scalar-load dequant body), for the indexed-expert path.
+    /// Mirrors the fast indexed Q4_K geometry (4 rows/SG) to double the
+    /// independent accumulation chains per thread. Signature matches
+    /// `msl_q6k` so `indexed_expert_msl` applies unchanged; the
+    /// `first_row` line differs (* 4u), so the dormant combine transform
+    /// (no live callers) must not be paired with this generator.
+    pub fn msl_q6k_rpt(&self, rows: usize, cols: usize) -> String {
+        assert!(cols % 256 == 0, "q6k cols must be a multiple of 256");
+        assert!(rows % 8 == 0, "q6k rpt rows must be a multiple of 8");
+        assert!(self.eps().is_none(), "msl_q6k_rpt does not yet lower RmsNorm");
+        let nsg: usize = if rows % 16 == 0 { 4 } else { 2 };
+        let nb = cols / 256;
+        let row_bytes = nb * 210;
+        let fn_name = format!("keel_{}_q6k", self.name);
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q6_K rpt4 (ROUND8): stock dot core, {nsg} simdgroups x 4 rows per TG.
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * 4u;
+    device const uchar* rows = w + ulong(first_row) * {row_bytes}ul;
+    const uint tid = lane / 2u;
+    const uint ix  = lane % 2u;
+    const uint ip  = tid / 8u;
+    const uint il  = tid % 8u;
+    const uint l0  = 4u * il;
+    const uint is  = 8u * ip + l0 / 16u;
+    const uint y_off   = 128u * ip + l0;
+    const uint q_off_l = 64u * ip + l0;
+    const uint q_off_h = 32u * ip + l0;
+    float sumf0 = 0.0f, sumf1 = 0.0f, sumf2 = 0.0f, sumf3 = 0.0f;
+    for (uint i = ix; i < {nb}u; i += 2u) {{
+        device const float* y1 = x + i * 256u + y_off;
+        float4 ya = *(device const float4*)(y1);
+        float4 yb = *(device const float4*)(y1 + 32u);
+        float4 yc = *(device const float4*)(y1 + 64u);
+        float4 yd = *(device const float4*)(y1 + 96u);
+        device const uchar* blk = rows + ulong(i) * 210ul;
+        #pragma unroll
+        for (uint row = 0; row < 4; row++) {{
+            device const uchar* rb = blk + ulong(row) * {row_bytes}ul;
+            device const uchar* q1 = rb + q_off_l;
+            device const uchar* q2 = q1 + 32;
+            device const uchar* qh = rb + 128 + q_off_h;
+            device const char* sc = (device const char*)(rb + 192 + is);
+            float d = float(*(device const half*)(rb + 208));
+            float4 sums = float4(0.0f);
+            #pragma unroll
+            for (uint l = 0; l < 4; l++) {{
+                uint q1b = q1[l];
+                uint q2b = q2[l];
+                uint qhb = qh[l];
+                sums.x += ya[l] * (float(int((q1b & 0x0Fu) | ((qhb & 0x03u) << 4))) - 32.0f);
+                sums.y += yb[l] * (float(int((q2b & 0x0Fu) | ((qhb & 0x0Cu) << 2))) - 32.0f);
+                sums.z += yc[l] * (float(int((q1b >> 4) | (qhb & 0x30u))) - 32.0f);
+                sums.w += yd[l] * (float(int((q2b >> 4) | ((qhb & 0xC0u) >> 2))) - 32.0f);
+            }}
+            float tot = d * (sums.x * float(sc[0]) + sums.y * float(sc[2])
+                           + sums.z * float(sc[4]) + sums.w * float(sc[6]));
+            if (row == 0) {{ sumf0 += tot; }} else if (row == 1) {{ sumf1 += tot; }} else if (row == 2) {{ sumf2 += tot; }} else {{ sumf3 += tot; }}
+        }}
+    }}
+    float t0 = simd_sum(sumf0);
+    float t1 = simd_sum(sumf1);
+    float t2 = simd_sum(sumf2);
+    float t3 = simd_sum(sumf3);
+    if (lane == 0u) {{
+        if (first_row < {rows}u) y[first_row] = t0;
+        if (first_row + 1u < {rows}u) y[first_row + 1u] = t1;
+        if (first_row + 2u < {rows}u) y[first_row + 2u] = t2;
+        if (first_row + 3u < {rows}u) y[first_row + 3u] = t3;
     }}
 }}
 "#
@@ -1766,13 +2327,18 @@ kernel void {fn_name}(
     ///   on 12288x4096, 153.2 GB/s cold on 8192x3072 — +69% over v1).
     /// Dispatch: `q4k_grid(rows)` -> `((rows + 15) / 16, 128)`.
     pub fn msl_q4k(&self, rows: usize, cols: usize) -> String {
+        self.msl_q4k_rpt(rows, cols, 4, 4)
+    }
+
+    /// Q4_K matvec with explicit rows-per-threadgroup geometry
+    /// (`nsg` simdgroups x `nr` rows). Used by the indexed-expert
+    /// variant at 8x4 = 32 rows/TG (Phase 1 quick-win experiment).
+    pub fn msl_q4k_rpt(&self, rows: usize, cols: usize, nsg: usize, nr: usize) -> String {
         assert!(cols % 256 == 0, "q4k cols must be a multiple of 256");
         assert!(rows > 0, "q4k rows must be > 0");
         assert!(self.eps().is_none(), "msl_q4k does not yet lower RmsNorm");
         let nb = cols / 256;
         let row_bytes = nb * 144;
-        let nsg = 4usize;
-        let nr = 4usize;
         let fn_name = format!("keel_{}_q4k", self.name);
         let exact_rows = rows % 16 == 0;
 
@@ -2478,6 +3044,143 @@ kernel void {fn_name}(
         )
     }
 
+    /// ROUND12 (copy-only): `msl_q5k` with explicit rows-per-
+    /// threadgroup geometry (`nsg` simdgroups x `nr` rows). Body,
+    /// lane mapping and per-row accumulation order are verbatim
+    /// `msl_q5k`; only `first_row` and the sum/reduce/write sets are
+    /// generated for the requested geometry, so a row's numerics are
+    /// bit-identical to stock for any (nsg, nr).
+    pub fn msl_q5k_rpt(&self, rows: usize, cols: usize, nsg: usize, nr: usize) -> String {
+        assert!(cols % 256 == 0, "q5k cols must be a multiple of 256");
+        assert!(rows > 0, "q5k rows must be > 0");
+        assert!(nsg >= 1 && nsg <= 8 && nr >= 1 && nr <= 8, "q5k rpt geometry out of range");
+        let nb = cols / 256;
+        let row_bytes = nb * 176;
+        let fn_name = format!("keel_{}_q5k", self.name);
+        let exact_rows = rows % (nsg * nr) == 0;
+
+        let mut row_body = String::new();
+        let mut s_write = String::new();
+        for r in 0..nr {
+            let rb_expr = if exact_rows {
+                format!("device const uchar* rb = blk + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rb = w + ulong(rr_{r}) * {row_bytes}ul + ulong(b) * 176ul;",
+                    rows - 1
+                )
+            };
+            row_body.push_str(&format!(
+                r#"        {{
+            {rb_expr}
+            half2 dm = *(device const half2*)rb;
+            uint s0 = *(device const uint*)(rb + 4u);
+            uint s1 = *(device const uint*)(rb + 8u);
+            uint s2 = *(device const uint*)(rb + 12u);
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = is_lo ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = is_lo ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = is_lo ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = is_lo ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            device const uchar4* qhp = (device const uchar4*)(rb + h_off);
+            device const uchar4* qsp = (device const uchar4*)(rb + q_off);
+            float dlo = 0.0f, dhi = 0.0f;
+            {{
+                uchar4 qs = qsp[0], qh = qhp[0];
+                dlo += dot(xa0, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
+                dhi += dot(xb0, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
+            }}
+            {{
+                uchar4 qs = qsp[1], qh = qhp[1];
+                dlo += dot(xa1, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
+                dhi += dot(xb1, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
+            }}
+            {{
+                uchar4 qs = qsp[2], qh = qhp[2];
+                dlo += dot(xa2, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
+                dhi += dot(xb2, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
+            }}
+            {{
+                uchar4 qs = qsp[3], qh = qhp[3];
+                dlo += dot(xa3, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
+                dhi += dot(xb3, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
+            }}
+            sum{r} += float(dm.x) * (dlo * float(sc_lo) + dhi * float(sc_hi))
+                   - float(dm.y) * (sa * float(m_lo) + sb * float(m_hi));
+        }}
+"#
+            ));
+            if exact_rows {
+                s_write.push_str(&format!("        y[first_row + {r}u] = t{r};\n"));
+            } else {
+                s_write.push_str(&format!(
+                    "        if (first_row + {r}u < {rows}u) y[first_row + {r}u] = t{r};\n"
+                ));
+            }
+        }
+        let blk_decl = if exact_rows {
+            "        device const uchar* blk = rows_p + ulong(b) * 176ul;\n"
+        } else {
+            ""
+        };
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        let s_decl = (0..nr)
+            .map(|r| format!("sum{r} = 0.0f"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let s_decl = format!("    float {s_decl};\n");
+        let s_red = (0..nr)
+            .map(|r| format!("    float t{r} = simd_sum(sum{r});\n"))
+            .collect::<Vec<_>>()
+            .join("");
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q5_K rpt (ROUND12): {nsg} simdgroups x {nr} rows geometry variant of msl_q5k.
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 3u;
+    const uint lt = lane & 7u;
+    const uint ic = lt >> 1u;
+    const uint il = lt & 1u;
+    const uint h_off = 16u + (il << 4u);
+    const uint q_off = 48u + (ic << 5u) + (il << 4u);
+    const uint x_off = (ic << 6u) + (il << 4u);
+    const uint sh = (ic & 1u) << 4u;
+    const bool is_lo = ic < 2u;
+    const uchar sh_lo = uchar(2u * ic);
+    const uchar sh_hi = uchar(2u * ic + 1u);
+{rows_p_decl}{s_decl}    for (uint b = ix; b < {nb}u; b += 4u) {{
+        device const float* xb = x + b * 256u + x_off;
+        float4 xa0 = *(device const float4*)(xb);
+        float4 xa1 = *(device const float4*)(xb + 4u);
+        float4 xa2 = *(device const float4*)(xb + 8u);
+        float4 xa3 = *(device const float4*)(xb + 12u);
+        float4 xb0 = *(device const float4*)(xb + 32u);
+        float4 xb1 = *(device const float4*)(xb + 36u);
+        float4 xb2 = *(device const float4*)(xb + 40u);
+        float4 xb3 = *(device const float4*)(xb + 44u);
+        float sa = (xa0.x+xa0.y+xa0.z+xa0.w)+(xa1.x+xa1.y+xa1.z+xa1.w)+(xa2.x+xa2.y+xa2.z+xa2.w)+(xa3.x+xa3.y+xa3.z+xa3.w);
+        float sb = (xb0.x+xb0.y+xb0.z+xb0.w)+(xb1.x+xb1.y+xb1.z+xb1.w)+(xb2.x+xb2.y+xb2.z+xb2.w)+(xb3.x+xb3.y+xb3.z+xb3.w);
+{blk_decl}{row_body}    }}
+{s_red}    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
     /// Lower a batched Q5KMatVec kernel (`k` in `2..=256`).
     pub fn msl_q5k_batch(&self, rows: usize, cols: usize, k: usize) -> String {
         self.msl_q5k_batch_ex(rows, cols, k, true)
@@ -3129,6 +3832,115 @@ kernel void {fn_name}(
     const uint first_row = (tg * {nsg}u + sg) * {nr}u;
     const uint ix = lane >> 2u;
     const uint il = (lane & 3u) << 3u;
+{rows_p_decl}    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint b = ix; b < {nb}u; b += 8u) {{
+        device const float* xb = x + b * 32u + il;
+        float4 x0 = *(device const float4*)(xb);
+        float4 x1 = *(device const float4*)(xb + 4u);
+{blk_decl}{row_body}    }}
+    float t0 = simd_sum(sum0);
+    float t1 = simd_sum(sum1);
+    float t2 = simd_sum(sum2);
+    float t3 = simd_sum(sum3);
+    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
+    /// Lower a Mxfp4MatVec program (GGUF block_mxfp4, 17 bytes per 32
+    /// elements) to a statically specialized Metal kernel. Same geometry
+    /// as Q8_0: 4 simdgroups x 4 rows = 16 rows/TG, 4 lanes per block
+    /// (8 blocks per simdgroup/iter); each lane owns 8 consecutive
+    /// elements of the block (low nibbles for lanes 0-1, high nibbles
+    /// for lanes 2-3). Correctness-grade: the FP4 value table is an
+    /// arithmetic select, the E8M0 scale is materialized as raw f32
+    /// bits exactly as llama.cpp's e8m0 half-scale conversion does.
+    /// Dispatch: `mxfp4_grid(rows)` -> `((rows + 15) / 16, 128)`.
+    pub fn msl_mxfp4(&self, rows: usize, cols: usize) -> String {
+        assert!(cols % 32 == 0, "mxfp4 cols must be a multiple of 32");
+        assert!(rows > 0, "mxfp4 rows must be > 0");
+        assert!(self.eps().is_none(), "msl_mxfp4 does not yet lower RmsNorm");
+        let nb = cols / 32;
+        let row_bytes = nb * 17;
+        let nsg = 4usize;
+        let nr = 4usize;
+        let fn_name = format!("keel_{}_mxfp4", self.name);
+        let exact_rows = rows % 16 == 0;
+
+        let mut row_body = String::new();
+        let mut s_write = String::new();
+        for r in 0..nr {
+            let rb_expr = if exact_rows {
+                format!("device const uchar* rb = blk + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rb = w + ulong(rr_{r}) * {row_bytes}ul + ulong(b) * 17ul;",
+                    rows - 1
+                )
+            };
+            row_body.push_str(&format!(
+                r#"        {{
+            {rb_expr}
+            uint e = rb[0];
+            float d = e < 2u ? as_type<float>(0x00200000u << e) : as_type<float>((e - 1u) << 23u);
+            packed_uchar4 q0 = *(device const packed_uchar4*)(rb + 1u + qoff);
+            packed_uchar4 q1 = *(device const packed_uchar4*)(rb + 5u + qoff);
+            float4 t0 = float4(keel_mxfp4_tab((uint(q0.x) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.y) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.z) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.w) >> qsh) & 0xFu));
+            float4 t1 = float4(keel_mxfp4_tab((uint(q1.x) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.y) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.z) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.w) >> qsh) & 0xFu));
+            sum{r} += d * (dot(t0, x0) + dot(t1, x1));
+        }}
+"#
+            ));
+            if exact_rows {
+                s_write.push_str(&format!("        y[first_row + {r}u] = t{r};\n"));
+            } else {
+                s_write.push_str(&format!(
+                    "        if (first_row + {r}u < {rows}u) y[first_row + {r}u] = t{r};\n"
+                ));
+            }
+        }
+        let blk_decl = if exact_rows {
+            format!("        device const uchar* blk = rows_p + ulong(b) * 17ul;\n")
+        } else {
+            String::new()
+        };
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel MXFP4 v1: 4 simdgroups x 4 rows (16 rows/TG), 4 lanes/block (8 blocks/iter),
+// packed_uchar4 nibble loads, 4x activation reuse. GPT-OSS milestone A:
+// correctness-grade native MXFP4 matvec (block = E8M0 byte + 16 qs bytes / 32 elems).
+inline float keel_mxfp4_tab(uint nib) {{
+    uint m = nib & 7u;
+    float v = m <= 4u ? float(m) : (m == 5u ? 6.0f : (m == 6u ? 8.0f : 12.0f));
+    return (nib & 8u) != 0u ? -v : v;
+}}
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 3u;
+    const uint qoff = il & 15u;
+    const uint qsh = il >= 16u ? 4u : 0u;
 {rows_p_decl}    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
     for (uint b = ix; b < {nb}u; b += 8u) {{
         device const float* xb = x + b * 32u + il;
@@ -5235,6 +6047,35 @@ pub fn dequant_q8_0_row(row: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Dequantize one GGUF MXFP4 row (`cols % 32 == 0`) into `dst[..cols]`.
+/// Block = 17 bytes per 32 elements: [E8M0 byte][16 qs bytes]; elements
+/// 0..15 are the LOW nibbles of qs[0..15], elements 16..31 the HIGH
+/// nibbles. value = kvalues_fp4[nib] * 2^(e-128) (llama.cpp semantics:
+/// the E8M0 half-scale bit pattern, e==0 -> 2^-128 subnormal).
+pub fn dequant_mxfp4_row(row: &[u8], dst: &mut [f32]) {
+    const TAB: [f32; 16] = [
+        0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0,
+    ];
+    let nb = dst.len() / 32;
+    for b in 0..nb {
+        let blk = &row[b * 17..(b + 1) * 17];
+        let e = blk[0];
+        // ggml_e8m0_to_fp32_half: e<2 uses subnormal patterns
+        // (0x00200000 << e); e>=2 -> (e-1)<<23.
+        let d = if e < 2 {
+            f32::from_bits(0x0020_0000u32 << e)
+        } else {
+            f32::from_bits(((e as u32 - 1) << 23))
+        };
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let q = blk[1 + j];
+            out[j] = TAB[(q & 0x0F) as usize] * d;
+            out[j + 16] = TAB[(q >> 4) as usize] * d;
+        }
+    }
+}
+
 /// Dequantize one GGUF Q6_K row (`cols % 256 == 0`) into `dst[..cols]`.
 pub fn dequant_q6k_row(row: &[u8], dst: &mut [f32]) {
     let nb = dst.len() / 256;
@@ -5289,8 +6130,451 @@ pub fn q4k_matvec_program() -> KernelProgram {
 }
 
 /// Dispatch geometry for `KernelProgram::msl_q4k`: 4 simdgroups x 4 rows = 16 rows/TG.
+/// ROUND12 (copy-only): demote a generated `kernel void` matvec
+/// source to a device function taking (w, x, y, tg, sg, lane)
+/// explicitly, so several generated bodies can share one wrapper
+/// dispatch (`msl_qkv_fused`). The body text is untouched.
+fn demote_kernel(src: &str, fn_name: &str) -> String {
+    let stripped = src.replacen("#include <metal_stdlib>\nusing namespace metal;\n", "", 1);
+    let sig_start = stripped
+        .find(&format!("kernel void {fn_name}("))
+        .expect("demote_kernel: kernel signature not found");
+    let end_marker = "[[thread_index_in_simdgroup]])";
+    let sig_end = stripped[sig_start..]
+        .find(end_marker)
+        .map(|i| sig_start + i + end_marker.len())
+        .expect("demote_kernel: signature end not found");
+    let mut out = String::with_capacity(stripped.len());
+    out.push_str(&stripped[..sig_start]);
+    out.push_str(&format!(
+        "void {fn_name}_part(device const uchar* w, device const float* x, device float* y, uint tg, uint sg, uint lane)"
+    ));
+    out.push_str(&stripped[sig_end..]);
+    out
+}
+
+/// ROUND12 (copy-only): env gate for the fused mixed-format QKV
+/// dispatch in the fused MoE decode forward (`UNDERKEEL_QKV_FUSED`).
+/// Default off; =0 also off.
+pub fn qkv_fused_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_QKV_FUSED").is_ok_and(|v| v != "0"))
+}
+
+/// Dispatch geometry for `KernelProgram::msl_qkv_fused`: the Q4_K
+/// section at 16 rows/TG followed by the Q6_K section at 8 rows/TG,
+/// all at 128 threads/TG.
+pub fn qkv_fused_grid(qk_rows: usize, v_rows: usize) -> (usize, usize) {
+    (qk_rows.div_ceil(16) + v_rows / 8, 128)
+}
+
 pub fn q4k_grid(rows: usize) -> (usize, usize) {
     (rows.div_ceil(16), 128)
+}
+
+/// ROUND15: Q4_K geometry selection for the PLAIN (non-indexed) matvec
+/// (`UNDERKEEL_Q4K_GEO` = "NSGxNR", e.g. "4x2"), mirroring the Q5_K
+/// ROUND12 pattern. Unset (the default): the rows-scoped 2x4 geometry
+/// in `q4k_geo_for`. Applies only to 2048..=4096-row
+/// shapes that tile exactly (the Q-proj / down-projection band named
+/// in ROUND14); every other shape keeps stock 4x4. `off`/`0`/`stock`
+/// force stock. The rpt row body is per-row independent, so geometry
+/// variants are bit-identical by construction (verified by md5/KL
+/// before any default flip, as with Q5_K).
+pub fn q4k_geo() -> Option<(usize, usize)> {
+    static GEO: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *GEO.get_or_init(|| {
+        let Ok(v) = std::env::var("UNDERKEEL_Q4K_GEO") else {
+            return None;
+        };
+        if v == "off" || v == "0" || v == "stock" {
+            return None;
+        }
+        let (a, b) = v.split_once('x')?;
+        let nsg: usize = a.parse().ok()?;
+        let nr: usize = b.parse().ok()?;
+        if (1..=8).contains(&nsg) && (1..=8).contains(&nr) {
+            Some((nsg, nr))
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether UNDERKEEL_Q4K_GEO was explicitly set (to anything).
+fn q4k_geo_explicit() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| std::env::var("UNDERKEEL_Q4K_GEO").is_ok())
+}
+
+/// PHASE17 (screening gate): env gate for plain Q4_K geometry in the
+/// (4096, 8192] rows band — the dense QKV-projection shapes (5120, 6144)
+/// that sit outside the Phase 11 scoped band and have never been
+/// screened. `UNDERKEEL_Q4K_GEO_WIDE` = "NSGxNR" mirroring
+/// `UNDERKEEL_Q4K_GEO`; unset (or off/0/stock) = no change anywhere.
+pub fn q4k_geo_wide() -> Option<(usize, usize)> {
+    static GEO: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *GEO.get_or_init(|| {
+        let Ok(v) = std::env::var("UNDERKEEL_Q4K_GEO_WIDE") else {
+            return None;
+        };
+        if v == "off" || v == "0" || v == "stock" {
+            return None;
+        }
+        let (a, b) = v.split_once('x')?;
+        let nsg: usize = a.parse().ok()?;
+        let nr: usize = b.parse().ok()?;
+        if (1..=8).contains(&nsg) && (1..=8).contains(&nr) {
+            Some((nsg, nr))
+        } else {
+            None
+        }
+    })
+}
+
+/// The Q4_K geo geometry applicable to `rows`, if any: the env
+/// geometry when it tiles an in-band shape, else the rows-scoped
+/// ROUND15 default. Single source of the pipe/grid decision.
+pub fn q4k_geo_for(rows: usize) -> Option<(usize, usize)> {
+    // PHASE17: the wide-band screening gate owns (4096, 8192] while set.
+    if (4097..=8192).contains(&rows) {
+        if let Some(g) = q4k_geo_wide() {
+            return Some(g).filter(|&(nsg, nr)| rows % (nsg * nr) == 0);
+        }
+    }
+    if let Some(g) = q4k_geo() {
+        return Some(g).filter(|&(nsg, nr)| {
+            (2048..=4096).contains(&rows) && rows % (nsg * nr) == 0
+        });
+    }
+    if q4k_geo_explicit() {
+        return None; // explicitly off / stock / unparseable
+    }
+    // Unset: the rows-scoped Phase 11 default. 2x4 (8 rows/TG,
+    // 64 threads) won the model-level screen + interleaved A/B on
+    // Qwen3-MoE Q-proj (4096 rows): run median 559.6 vs stock
+    // 567.5 ms/64tok, 4/4 pair wins on invocation bests, generation
+    // md5 and KL bit-identical to stock. 1x4 was statistically tied
+    // (same run median); 2x4 took the pair-win tiebreak. All nr=2
+    // variants and 4x2/8x2 lost; nr=8 does not generate (the rpt
+    // generator declares accumulators for nr <= 4 only).
+    if (2048..=4096).contains(&rows) && rows % 8 == 0 {
+        Some((2, 4))
+    } else {
+        None
+    }
+}
+
+/// Dispatch geometry matching `q4k_geo_for`: geo grid when a geo
+/// geometry applies to `rows`, else the stock `q4k_grid`.
+pub fn q4k_geo_grid(rows: usize) -> (usize, usize) {
+    match q4k_geo_for(rows) {
+        Some((nsg, nr)) => (rows / (nsg * nr), nsg * 32),
+        None => q4k_grid(rows),
+    }
+}
+
+/// Grid for the indexed-expert Q4_K variant at 32 rows/TG (8 simdgroups).
+pub fn q4k_indexed_grid(rows: usize) -> (usize, usize) {
+    let nsg = idx_nsg();
+    (rows.div_ceil(nsg * 4), nsg * 32)
+}
+
+/// ROUND7 (copy-only): env-selectable simdgroup count for the indexed
+/// expert Q4_K geometry (default 8 = stock 32 rows/TG).
+/// ROUND16 (copy-only): dual-kernel-scoped simdgroup count for the
+/// gate+up dual family (decode pipes only; prefill dual_b and the plain
+/// indexed pipes keep idx_nsg()). Env UNDERKEEL_DUAL_NSG, fallback
+/// idx_nsg() (stock 8 = 32 rows/TG at nr=4).
+pub fn dual_nsg() -> usize {
+    dual_nsg_for(usize::MAX)
+}
+
+/// ROUND16: scoped default for the dual family. Phase 12 screen + 5/5
+/// interleaved A/B pair wins put nsg=2 (8 rows/TG, 64 threads) ahead of
+/// stock nsg=8 at ff=768 (median of invocation bests 544.4 vs 558.0
+/// ms/64tok, md5/KL bit-exact). Scoped to the TG-starved band
+/// rows <= 1024 (stock launches <=32 TGs/slot there); larger shapes
+/// keep stock until screened. Explicit UNDERKEEL_DUAL_NSG wins;
+/// =off restores stock (idx_nsg()).
+pub fn dual_nsg_for(rows: usize) -> usize {
+    // Env read once: outer None = unset; Some(None) = off/invalid
+    // (stock); Some(Some(n)) = explicit n.
+    static NSG: std::sync::OnceLock<Option<Option<usize>>> = std::sync::OnceLock::new();
+    let env = NSG.get_or_init(|| {
+        std::env::var("UNDERKEEL_DUAL_NSG").ok().map(|v| {
+            if v == "off" {
+                None
+            } else {
+                v.parse().ok().filter(|&n| n >= 1 && n <= 16)
+            }
+        })
+    });
+    match env {
+        Some(Some(n)) => *n,
+        Some(None) => idx_nsg(),
+        None => {
+            if rows <= 1024 {
+                2
+            } else {
+                idx_nsg()
+            }
+        }
+    }
+}
+
+/// ROUND17: env-selectable rows-per-simdgroup for the dual family
+/// (UNDERKEEL_DUAL_NR in 1..=4; default 4 = stock). The rpt
+/// generator's accumulator tail is hardwired to 4 sums, so nr>4 does
+/// not compile; nr<4 leaves sum{nr}..sum3 declared but unused.
+pub fn dual_nr() -> usize {
+    dual_nr_for(usize::MAX)
+}
+
+/// ROUND17: scoped default for the dual nr. Phase 13 screen + 5-cycle
+/// interleaved A/B put nr=2 (at the Phase 12 scoped nsg=2) ahead of
+/// stock nr=4: A/B pair wins 4/5 (the one loss is a shared stock
+/// outlier), medians 536.5 vs 540.7 ms/64tok, md5/KL bit-exact.
+/// Scoped to the same TG-starved band as dual_nsg_for (rows <= 1024);
+/// larger shapes keep nr=4 until screened. Explicit
+/// UNDERKEEL_DUAL_NR wins; =off restores stock nr=4.
+pub fn dual_nr_for(rows: usize) -> usize {
+    // Env read once: outer None = unset; Some(None) = off/invalid
+    // (stock); Some(Some(n)) = explicit n.
+    static NR: std::sync::OnceLock<Option<Option<usize>>> = std::sync::OnceLock::new();
+    let env = NR.get_or_init(|| {
+        std::env::var("UNDERKEEL_DUAL_NR").ok().map(|v| {
+            if v == "off" {
+                None
+            } else {
+                v.parse().ok().filter(|&n| n >= 1 && n <= 4)
+            }
+        })
+    });
+    match env {
+        Some(Some(n)) => *n,
+        Some(None) => 4,
+        None => {
+            if rows <= 1024 {
+                2
+            } else {
+                4
+            }
+        }
+    }
+}
+
+/// Grid for the dual gate+up kernels at dual_nsg x dual_nr rows/TG.
+pub fn q4k_dual_grid(rows: usize) -> (usize, usize) {
+    let nsg = dual_nsg_for(rows);
+    (rows.div_ceil(nsg * dual_nr_for(rows)), nsg * 32)
+}
+
+/// PHASE33: env gate for the 2-slot-wide dual-sel variant
+/// (UNDERKEEL_DUAL_WIDE=2). One threadgroup owns two expert
+/// slots: the redundant per-TG selection prologue and the
+/// per-slot x reload are paid once per two slots; every row
+/// keeps its exact stock arithmetic. Default off.
+pub fn dual_wide() -> usize {
+    static W: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("UNDERKEEL_DUAL_WIDE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n == 2)
+            .unwrap_or(0)
+    })
+}
+
+/// PHASE33: env gate for the repartitioned indexed Q4_K body
+/// (UNDERKEEL_Q4K_IDX3=1), live only at nb==3 (cols==768).
+///
+/// PHASE34 PROMOTION: default ON as of the Phase 34 gate
+/// (Rene's terms: full 2,688-position KL gate + bar-class
+/// formal above llama.cpp's 124.54 — both cleared; see
+/// ROUND38-PHASE34-IDX3-GATE-REPORT.md). The bit-exact stock
+/// body remains reachable by opt-out: UNDERKEEL_Q4K_IDX3=0.
+///
+/// PHASE34: in-process override for the fagate harness, which
+/// must record under the true stock config and replay under
+/// the candidate inside one process (the env read is
+/// process-global). -1 = unset (env decides), 0 = forced off,
+/// 1 = forced on. Only the gate harness sets it.
+static Q4K_IDX3_OVERRIDE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_q4k_idx3_override(v: i32) {
+    Q4K_IDX3_OVERRIDE.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn q4k_idx3_enabled() -> bool {
+    match Q4K_IDX3_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("UNDERKEEL_Q4K_IDX3")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Grid for the wide dual: same per-slot groups/threads as
+/// q4k_dual_grid, half the slot count.
+
+/// PHASE33: standalone source for the repartitioned indexed
+/// Q4_K kernel (nb==3 shapes only). Lane layout: 8 lanes per
+/// row (the msl_q4k_rpt per-lane chunk math verbatim), 4 rows
+/// per simdgroup, blocks walked sequentially per lane; the
+/// activation vector is staged once per threadgroup. The
+/// per-row reduction (per-lane block-order accumulation +
+/// 8-lane butterfly) differs from the stock simd_sum order,
+/// so this body is NOT bit-exact by construction; it ships
+/// only behind UNDERKEEL_Q4K_IDX3 with the gate as judge.
+pub fn msl_q4k_idx3(
+    rows: usize,
+    cols: usize,
+    nsg: usize,
+    groups: usize,
+    x_stride: u64,
+) -> String {
+    let nb = cols / 256;
+    assert!(nb == 3, "idx3 is specialized to nb==3");
+    assert!(rows % (nsg * 4) == 0, "idx3 requires exact tiling");
+    let row_bytes = nb * 144;
+    let stride = rows * row_bytes;
+    IDX3_TEMPLATE
+        .replace("__ROWS__", &rows.to_string())
+        .replace("__COLS__", &cols.to_string())
+        .replace("__NB__", &nb.to_string())
+        .replace("__NSG__", &nsg.to_string())
+        .replace("__GROUPS__", &groups.to_string())
+        .replace("__STRIDE__", &stride.to_string())
+        .replace("__ROW_BYTES__", &row_bytes.to_string())
+        .replace("__XSTRIDE__", &x_stride.to_string())
+}
+
+const IDX3_TEMPLATE: &str = r##"#include <metal_stdlib>
+using namespace metal;
+// PHASE33 IDX3: repartitioned indexed Q4_K (nb==3), TG-staged x.
+kernel void keel_q4k_matvec_q4k(
+    device const uchar* w_base [[buffer(0)]],
+    device const float* x_base [[buffer(1)]],
+    device float* y_base [[buffer(2)]],
+    device const uint* eid [[buffer(3)]],
+    uint tg_lin [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tcount [[threads_per_threadgroup]])
+{
+    uint slot = tg_lin / __GROUPS__u;
+    uint tg = tg_lin - slot * __GROUPS__u;
+    device const uchar* w = w_base + ulong(eid[slot]) * __STRIDE__ul;
+    device const float* x = x_base + ulong(slot) * __XSTRIDE__ul;
+    device float* y = y_base + ulong(slot) * __ROWS__ul;
+    threadgroup float xs[__COLS__];
+    for (uint i = tid; i < __COLS__u; i += tcount) xs[i] = x[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint rg = lane >> 3u;
+    const uint lt = lane & 7u;
+    const uint row = (tg * __NSG__u + sg) * 4u + rg;
+    const uint ic = lt >> 1u;
+    const uint il = lt & 1u;
+    const uint q_off = 16u + (ic << 5u) + (il << 4u);
+    const uint x_off = (ic << 6u) + (il << 4u);
+    const uint sh = (ic & 1u) << 4u;
+    const bool is_lo = ic < 2u;
+    device const uchar* rows_p = w + ulong(row) * __ROW_BYTES__ul;
+    float acc = 0.0f;
+    for (uint b = 0u; b < __NB__u; b++) {
+        threadgroup const float* xb = xs + b * 256u + x_off;
+        float4 xa0 = *(threadgroup const float4*)(xb);
+        float4 xa1 = *(threadgroup const float4*)(xb + 4u);
+        float4 xa2 = *(threadgroup const float4*)(xb + 8u);
+        float4 xa3 = *(threadgroup const float4*)(xb + 12u);
+        float4 xb0 = *(threadgroup const float4*)(xb + 32u);
+        float4 xb1 = *(threadgroup const float4*)(xb + 36u);
+        float4 xb2 = *(threadgroup const float4*)(xb + 40u);
+        float4 xb3 = *(threadgroup const float4*)(xb + 44u);
+        float sa = (xa0.x+xa0.y+xa0.z+xa0.w)+(xa1.x+xa1.y+xa1.z+xa1.w)+(xa2.x+xa2.y+xa2.z+xa2.w)+(xa3.x+xa3.y+xa3.z+xa3.w);
+        float sb = (xb0.x+xb0.y+xb0.z+xb0.w)+(xb1.x+xb1.y+xb1.z+xb1.w)+(xb2.x+xb2.y+xb2.z+xb2.w)+(xb3.x+xb3.y+xb3.z+xb3.w);
+        float ya0=xa0.x, ya1=xa0.y*0.00390625f, ya2=xa0.z, ya3=xa0.w*0.00390625f;
+        float ya4=xa1.x, ya5=xa1.y*0.00390625f, ya6=xa1.z, ya7=xa1.w*0.00390625f;
+        float ya8=xa2.x, ya9=xa2.y*0.00390625f, ya10=xa2.z, ya11=xa2.w*0.00390625f;
+        float ya12=xa3.x, ya13=xa3.y*0.00390625f, ya14=xa3.z, ya15=xa3.w*0.00390625f;
+        float yb0=xb0.x*0.0625f, yb1=xb0.y*0.000244140625f, yb2=xb0.z*0.0625f, yb3=xb0.w*0.000244140625f;
+        float yb4=xb1.x*0.0625f, yb5=xb1.y*0.000244140625f, yb6=xb1.z*0.0625f, yb7=xb1.w*0.000244140625f;
+        float yb8=xb2.x*0.0625f, yb9=xb2.y*0.000244140625f, yb10=xb2.z*0.0625f, yb11=xb2.w*0.000244140625f;
+        float yb12=xb3.x*0.0625f, yb13=xb3.y*0.000244140625f, yb14=xb3.z*0.0625f, yb15=xb3.w*0.000244140625f;
+        device const uchar* rb = rows_p + ulong(b) * 144ul;
+        half2 dm = *(device const half2*)rb;
+        uint s0 = *(device const uint*)(rb + 4u);
+        uint s1 = *(device const uint*)(rb + 8u);
+        uint s2 = *(device const uint*)(rb + 12u);
+        uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+        uint sc_lo = is_lo ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+        uint sc_hi = is_lo ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+        uint m_lo  = is_lo ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+        uint m_hi  = is_lo ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+        device const ushort4* qp = (device const ushort4*)(rb + q_off);
+        ushort4 qa = qp[0];
+        ushort4 qb = qp[1];
+        float dlo = (ya0 * float(qa.x & 0x000Fu) + ya1 * float(qa.x & 0x0F00u))
+                  + (ya2 * float(qa.y & 0x000Fu) + ya3 * float(qa.y & 0x0F00u))
+                  + (ya4 * float(qa.z & 0x000Fu) + ya5 * float(qa.z & 0x0F00u))
+                  + (ya6 * float(qa.w & 0x000Fu) + ya7 * float(qa.w & 0x0F00u))
+                  + (ya8 * float(qb.x & 0x000Fu) + ya9 * float(qb.x & 0x0F00u))
+                  + (ya10 * float(qb.y & 0x000Fu) + ya11 * float(qb.y & 0x0F00u))
+                  + (ya12 * float(qb.z & 0x000Fu) + ya13 * float(qb.z & 0x0F00u))
+                  + (ya14 * float(qb.w & 0x000Fu) + ya15 * float(qb.w & 0x0F00u));
+        float dhi = (yb0 * float(qa.x & 0x00F0u) + yb1 * float(qa.x & 0xF000u))
+                  + (yb2 * float(qa.y & 0x00F0u) + yb3 * float(qa.y & 0xF000u))
+                  + (yb4 * float(qa.z & 0x00F0u) + yb5 * float(qa.z & 0xF000u))
+                  + (yb6 * float(qa.w & 0x00F0u) + yb7 * float(qa.w & 0xF000u))
+                  + (yb8 * float(qb.x & 0x00F0u) + yb9 * float(qb.x & 0xF000u))
+                  + (yb10 * float(qb.y & 0x00F0u) + yb11 * float(qb.y & 0xF000u))
+                  + (yb12 * float(qb.z & 0x00F0u) + yb13 * float(qb.z & 0xF000u))
+                  + (yb14 * float(qb.w & 0x00F0u) + yb15 * float(qb.w & 0xF000u));
+        acc += float(dm.x) * (dlo * float(sc_lo) + dhi * float(sc_hi))
+             - float(dm.y) * (sa * float(m_lo) + sb * float(m_hi));
+    }
+    acc += simd_shuffle_xor(acc, 1u);
+    acc += simd_shuffle_xor(acc, 2u);
+    acc += simd_shuffle_xor(acc, 4u);
+    if (lt == 0u) y[row] = acc;
+}
+"##;
+
+pub fn q4k_dual_wide_grid(rows: usize, k: usize) -> (usize, usize) {
+    let (groups, threads) = q4k_dual_grid(rows);
+    (groups * (k / 2), threads)
+}
+
+pub fn idx_nsg() -> usize {
+    static NSG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *NSG.get_or_init(|| {
+        std::env::var("UNDERKEEL_IDX_NSG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n >= 1 && n <= 16)
+            .unwrap_or(8)
+    })
+}
+
+/// ROUND7 (copy-only): env override for the Q6_K simdgroup count
+/// (0 = stock behaviour: 4 SG when rows%8==0 else 2).
+pub fn q6k_nsg_override() -> usize {
+    static NSG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *NSG.get_or_init(|| {
+        std::env::var("UNDERKEEL_Q6K_NSG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n >= 1 && n <= 16)
+            .unwrap_or(0)
+    })
 }
 
 /// Dispatch geometry for `KernelProgram::msl_q4k_batch`:
@@ -5307,6 +6591,84 @@ pub fn q5k_matvec_program() -> KernelProgram {
         .stage(Stage::Q5KMatVec)
         .build()
         .expect("q5k program is valid")
+}
+
+/// ROUND12 (copy-only): Q5_K geometry selection
+/// (`UNDERKEEL_Q5K_GEO` = "NSGxNR", e.g. "2x4").
+///
+/// - Explicit env value: that geometry, any row count.
+/// - `UNDERKEEL_Q5K_GEO=off` (or "0" / "stock"): stock 4x4.
+/// - Unset (the default): 1x1 at rows == 2048 (Phase 31, see
+///   q5k_geo_for), else 4x2 for rows < 4096, stock above. The
+///   4x2 win is a TG-starvation fix (Phase 8: MoE O-proj at 2048
+///   rows, stock 128 TGs -> +3.6% decode, all A/B pairs won); at
+///   4096 rows stock already launches 256 TGs and the measured
+///   effect was a wash (Qwen3 8B neutral, Llama 3.1 8B -0.6%), so
+///   the default does not apply there. See ROUND12 report.
+pub fn q5k_geo() -> Option<(usize, usize)> {
+    static GEO: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *GEO.get_or_init(|| {
+        let Ok(v) = std::env::var("UNDERKEEL_Q5K_GEO") else {
+            return None; // unset: the rows-scoped default lives in q5k_geo_for
+        };
+        if v == "off" || v == "0" || v == "stock" {
+            return None;
+        }
+        let (a, b) = v.split_once('x')?;
+        let nsg: usize = a.parse().ok()?;
+        let nr: usize = b.parse().ok()?;
+        if (1..=8).contains(&nsg) && (1..=8).contains(&nr) {
+            Some((nsg, nr))
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether UNDERKEEL_Q5K_GEO was explicitly set (to anything).
+fn q5k_geo_explicit() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| std::env::var("UNDERKEEL_Q5K_GEO").is_ok())
+}
+
+/// ROUND12 (copy-only): the geo geometry applicable to `rows`, if
+/// any: the env geometry when it tiles `rows` exactly, else None
+/// (stock). Single source of the pipe/grid decision.
+pub fn q5k_geo_for(rows: usize) -> Option<(usize, usize)> {
+    if let Some(g) = q5k_geo() {
+        return Some(g).filter(|&(nsg, nr)| rows % (nsg * nr) == 0);
+    }
+    if q5k_geo_explicit() {
+        return None; // explicitly off / stock / unparseable
+    }
+    // Unset: the rows-scoped defaults (see q5k_geo docs).
+    if rows == 2048 {
+        // Phase 24: at the MoE O-projection point (2048 rows),
+        // 1x2 (2 rows/TG, 1024 TGs) beat the Phase 8 (4,2) by a
+        // paired +2.39% whole-token (5/5 pairs, verdict WIN),
+        // generation md5 / KL bit-exact. Scoped to exactly the
+        // measured shape; every other row count keeps its prior
+        // default until screened.
+        // Phase 31: 1x1 (1 row/TG, 2048 TGs) beat 1x2 by a paired
+        // +0.81 tok/s (+0.66%, 5/5 pairs, verdict WIN; sensitivity
+        // without the flagged first cycle +0.79, 4/4, clean WIN),
+        // generation md5 / KL bit-exact under the env and on this
+        // flipped build env-unset. Same scope: rows == 2048 only.
+        Some((1, 1))
+    } else if rows < 4096 && rows % 8 == 0 {
+        Some((4, 2))
+    } else {
+        None
+    }
+}
+
+/// Dispatch geometry matching `q5k_geo_for`: geo grid when a geo
+/// geometry applies to `rows`, else the stock `q5k_grid`.
+pub fn q5k_geo_grid(rows: usize) -> (usize, usize) {
+    match q5k_geo_for(rows) {
+        Some((nsg, nr)) => (rows / (nsg * nr), nsg * 32),
+        None => q5k_grid(rows),
+    }
 }
 
 /// Dispatch geometry for `KernelProgram::msl_q5k`: 4 simdgroups x 4 rows = 16 rows/TG.
@@ -5360,6 +6722,19 @@ pub fn q8_0_grid(rows: usize) -> (usize, usize) {
     (rows.div_ceil(16), 128)
 }
 
+/// The GGUF MXFP4 Keel program: a single block_mxfp4 matvec.
+pub fn mxfp4_matvec_program() -> KernelProgram {
+    KernelBuilder::new("mxfp4_matvec")
+        .stage(Stage::Mxfp4MatVec)
+        .build()
+        .expect("mxfp4 program is valid")
+}
+
+/// Dispatch geometry for `KernelProgram::msl_mxfp4`: 4 simdgroups x 4 rows = 16 rows/TG.
+pub fn mxfp4_grid(rows: usize) -> (usize, usize) {
+    (rows.div_ceil(16), 128)
+}
+
 /// Dispatch geometry for `KernelProgram::msl_q8_0_batch`.
 pub fn q8_0_batch_grid(rows: usize, k: usize) -> (usize, usize) {
     let rpt = if k >= 9 {
@@ -5373,6 +6748,55 @@ pub fn q8_0_batch_grid(rows: usize, k: usize) -> (usize, usize) {
 }
 
 /// The Gemma lm_head Keel program: a single GGUF Q6_K matvec.
+
+/// ROUND8 (copy-only): env gate for the vectorized-load Q6_K kernel
+/// (`KernelProgram::msl_q6k_vec`). Default off; =0 also off.
+pub fn q6k_vec_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_Q6K_VEC").is_ok_and(|v| v != "0"))
+}
+
+
+/// ROUND8 (copy-only): env gate for the 4-rows-per-simdgroup indexed
+/// Q6_K geometry (`KernelProgram::msl_q6k_rpt`). Default off.
+pub fn q6k_rpt4_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_Q6K_RPT4").is_ok_and(|v| v != "0"))
+}
+
+/// ROUND11 (copy-only): env gate for the raw-mask dual-FMA Q6_K
+/// kernel (`KernelProgram::msl_q6k_fma`). Default off; =0 also off.
+pub fn q6k_fma_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_Q6K_FMA").is_ok_and(|v| v != "0"))
+}
+
+/// ROUND13 (copy-only): UNDERKEEL_Q6K_GSW routes the indexed Q6_K
+/// expert path through the slot-interleaved TG mapping (gather-order
+/// experiment; dequant math untouched). Default off.
+pub fn q6k_gsw_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_Q6K_GSW").is_ok_and(|v| v != "0"))
+}
+
+/// ROUND13 (copy-only): UNDERKEEL_Q6K_GPF routes the indexed Q6_K
+/// expert path through the load-ahead (prefetch) superblock loop.
+/// Default off.
+pub fn q6k_gpf_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_Q6K_GPF").is_ok_and(|v| v != "0"))
+}
+
+/// ROUND14 (copy-only): UNDERKEEL_Q6K_REPACK routes the indexed Q6_K
+/// expert path through the transposed-layout kernel (`msl_q6k_tpk`) and
+/// makes the GGUF loader repack Q6_K expert-down blocks at load into
+/// the matching block-major layout. The two sides MUST agree — both
+/// read this one gate. Default off; =0 also off.
+pub fn q6k_repack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_Q6K_REPACK").is_ok_and(|v| v != "0"))
+}
+
 pub fn q6k_matvec_program() -> KernelProgram {
     KernelBuilder::new("q6k_matvec")
         .stage(Stage::Q6KMatVec)
@@ -5385,6 +6809,10 @@ pub fn q6k_matvec_program() -> KernelProgram {
 /// else 2 simdgroups x 2 rows = 4 rows/TG (64 threads).
 pub fn q6k_grid(rows: usize) -> (usize, usize) {
     assert!(rows % 4 == 0, "q6k_grid requires rows % 4 == 0");
+    let ov = q6k_nsg_override();
+    if ov > 0 && rows % (2 * ov) == 0 {
+        return (rows / (2 * ov), ov * 32);
+    }
     if rows % 8 == 0 {
         (rows / 8, 128)
     } else {
@@ -5440,6 +6868,90 @@ mod tests {
         let w2: Vec<i8> = (0..rows * cols).map(|_| (next() % 3) as i8 - 1).collect();
         let x: Vec<f32> = (0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02).collect();
         (w, w2, x)
+    }
+
+    // ROUND8 (copy-only): isolated streaming-rate bench for the plain
+    // matvec kernels at the MoE model's shapes. Rotates through many
+    // weight copies so every dispatch streams from DRAM, never cache.
+    // Run: cargo test --release --lib r8_kernel_stream_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn r8_kernel_stream_bench() {
+        #[cfg(target_os = "macos")]
+        {
+            use metal::*;
+            let dev = Device::system_default().expect("metal device");
+            let q = dev.new_command_queue();
+            let fill = |n: usize| -> Vec<u8> {
+                let mut s: u64 = 0x1234_5678_9abc_def1;
+                let mut v = vec![0u8; n];
+                for chunk in v.chunks_mut(8) {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    let b = s.to_le_bytes();
+                    chunk.copy_from_slice(&b[..chunk.len()]);
+                }
+                v
+            };
+            let bench = |name: &str, src: &str, fname: &str, wbytes: &[u8], x: &[f32], rows: usize, grid: (usize, usize), copies: usize, iters: usize| {
+                let lib = dev.new_library_with_source(src, &CompileOptions::new()).expect(name);
+                let f = lib.get_function(fname, None).expect(name);
+                let pipe = dev.new_compute_pipeline_state_with_function(&f).expect(name);
+                let unit = wbytes.len();
+                let mut big = Vec::with_capacity(unit * copies);
+                for _ in 0..copies {
+                    big.extend_from_slice(wbytes);
+                }
+                let bw = dev.new_buffer_with_data(big.as_ptr() as *const _, big.len() as u64, MTLResourceOptions::StorageModeShared);
+                let bx = dev.new_buffer_with_data(x.as_ptr() as *const _, (x.len() * 4) as u64, MTLResourceOptions::StorageModeShared);
+                let by = dev.new_buffer((rows * 4) as u64, MTLResourceOptions::StorageModeShared);
+                for wu in 0..3usize {
+                    let cmd = q.new_command_buffer();
+                    let enc = cmd.new_compute_command_encoder();
+                    enc.set_compute_pipeline_state(&pipe);
+                    enc.set_buffer(0, Some(&bw), (wu % copies) as u64 * unit as u64);
+                    enc.set_buffer(1, Some(&bx), 0);
+                    enc.set_buffer(2, Some(&by), 0);
+                    enc.dispatch_thread_groups(MTLSize::new(grid.0 as u64, 1, 1), MTLSize::new(grid.1 as u64, 1, 1));
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                }
+                let cmd = q.new_command_buffer();
+                for it in 0..iters {
+                    let enc = cmd.new_compute_command_encoder();
+                    enc.set_compute_pipeline_state(&pipe);
+                    enc.set_buffer(0, Some(&bw), (it % copies) as u64 * unit as u64);
+                    enc.set_buffer(1, Some(&bx), 0);
+                    enc.set_buffer(2, Some(&by), 0);
+                    enc.dispatch_thread_groups(MTLSize::new(grid.0 as u64, 1, 1), MTLSize::new(grid.1 as u64, 1, 1));
+                    enc.end_encoding();
+                }
+                let t0 = std::time::Instant::now();
+                cmd.commit();
+                cmd.wait_until_completed();
+                let el = t0.elapsed().as_secs_f64();
+                let gbs = (unit as f64 * iters as f64) / el / 1e9;
+                println!(
+                    "R8BENCH {name}: {gbs:.1} GB/s ({:.1} us/dispatch, unit {:.2} MB, copies {copies})",
+                    el / iters as f64 * 1e6,
+                    unit as f64 / 1e6
+                );
+            };
+            let x4096: Vec<f32> = (0..4096).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05).collect();
+            let x2048: Vec<f32> = x4096[..2048].to_vec();
+            let x768: Vec<f32> = x4096[..768].to_vec();
+            let w5 = fill(2048 * 16 * 176);
+            bench("q5k_2048x4096", &q5k_matvec_program().msl_q5k(2048, 4096), "keel_q5k_matvec_q5k", &w5, &x4096, 2048, q5k_grid(2048), 48, 200);
+            let w6 = fill(2048 * 3 * 210);
+            bench("q6k_2048x768", &q6k_matvec_program().msl_q6k(2048, 768, 0.0), "keel_q6k_matvec_q6k", &w6, &x768, 2048, q6k_grid(2048), 192, 400);
+            bench("q6kvec_2048x768", &q6k_matvec_program().msl_q6k_vec(2048, 768, 0.0), "keel_q6k_matvec_q6k", &w6, &x768, 2048, q6k_grid(2048), 192, 400);
+            let w4a = fill(4096 * 8 * 144);
+            bench("q4k_4096x2048", &q4k_matvec_program().msl_q4k(4096, 2048), "keel_q4k_matvec_q4k", &w4a, &x2048, 4096, q4k_grid(4096), 64, 200);
+            let w4b = fill(2048 * 3 * 144);
+            bench("q4k_2048x768", &q4k_matvec_program().msl_q4k(2048, 768), "keel_q4k_matvec_q4k", &w4b, &x768, 2048, q4k_grid(2048), 256, 400);
+        }
     }
 
     #[test]
@@ -5527,6 +7039,108 @@ mod tests {
         assert!(src.contains("120u")); // 3840/32 blocks, baked in
         assert!(src.contains("2160ul")); // row stride bytes, baked in
         assert!(src.contains("simd_sum"));
+    }
+
+    /// Cross-check the CPU MXFP4 matvec against ggml's own mul_mat on a
+    /// REAL expert slab (harness: ref/mxfp4_mm.c writes slab.bin +
+    /// mm.bin = [input | ggml output]). Runs only when GPTOSS_MM_DIR
+    /// points at the directory holding those files.
+    #[test]
+    fn mxfp4_ggml_crosscheck() {
+        let Ok(dir) = std::env::var("GPTOSS_MM_DIR") else { return };
+        let slab = std::fs::read(format!("{dir}/slab.bin")).unwrap();
+        let mm = std::fs::read(format!("{dir}/mm.bin")).unwrap();
+        let f32s: Vec<f32> = mm
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let (input, want) = f32s.split_at(2880);
+        let p = mxfp4_matvec_program();
+        let out = p.run_cpu_mxfp4(input, None, &slab, 2880, 2880).unwrap();
+        let mut max_abs = 0f32;
+        let mut max_rel = 0f32;
+        for i in 0..2880 {
+            let d = (out[i] - want[i]).abs();
+            max_abs = max_abs.max(d);
+            if want[i].abs() > 0.05 {
+                max_rel = max_rel.max(d / want[i].abs());
+            }
+        }
+        println!("mxfp4 ggml crosscheck: max_abs={max_abs:.3e} max_rel={max_rel:.3e}");
+        assert!(max_rel < 1e-4, "mxfp4 matvec disagrees with ggml: {max_rel}");
+    }
+
+    #[test]
+    fn mxfp4_cpu_and_metal_match() {
+        // Synthetic MXFP4: rows=20 (non-multiple of 16, exercises the
+        // clamped-row path) and rows=32 (exact path), cols=256 (8 blocks).
+        let mut s: u64 = 0x123456789abcdef;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let cols = 256usize;
+        let nb = cols / 32;
+        let x: Vec<f32> = (0..cols).map(|i| ((i * 23 % 37) as f32 - 18.0) * 0.05).collect();
+        let p = mxfp4_matvec_program();
+        for &rows in &[20usize, 32usize] {
+            let mut w = vec![0u8; rows * nb * 17];
+            for r in 0..rows {
+                for b in 0..nb {
+                    let base = (r * nb + b) * 17;
+                    // E8M0 bytes: include 0 (subnormal scale) and a
+                    // working range around 2^-7..2^0.
+                    w[base] = match (r + b) % 5 {
+                        0 => 0,
+                        1 => 118,
+                        2 => 122,
+                        3 => 124,
+                        _ => 127,
+                    };
+                    for i in 0..16 {
+                        w[base + 1 + i] = (next() & 0xFF) as u8;
+                    }
+                }
+            }
+            let y_cpu = p.run_cpu_mxfp4(&x, None, &w, rows, cols).unwrap();
+            // CPU dequant cross-check on row 0.
+            let mut row_f = vec![0f32; cols];
+            dequant_mxfp4_row(&w[0..nb * 17], &mut row_f);
+            let dot0: f32 = row_f.iter().zip(&x).map(|(a, b)| a * b).sum();
+            assert!((dot0 - y_cpu[0]).abs() < 1e-4, "mxfp4 dequant mismatch: {dot0} vs {}", y_cpu[0]);
+
+            #[cfg(target_os = "macos")]
+            {
+                use metal::*;
+                if let Some(dev) = Device::system_default() {
+                    let q = dev.new_command_queue();
+                    let src = p.msl_mxfp4(rows, cols);
+                    let lib = dev.new_library_with_source(&src, &CompileOptions::new()).expect("mxfp4 lib");
+                    let f = lib.get_function("keel_mxfp4_matvec_mxfp4", None).expect("mxfp4 fn");
+                    let pipe = dev.new_compute_pipeline_state_with_function(&f).expect("mxfp4 pipe");
+                    let bw = dev.new_buffer_with_data(w.as_ptr() as *const _, w.len() as u64, MTLResourceOptions::StorageModeShared);
+                    let bx = dev.new_buffer_with_data(x.as_ptr() as *const _, (x.len() * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let by = dev.new_buffer((rows * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let cmd = q.new_command_buffer();
+                    let enc = cmd.new_compute_command_encoder();
+                    enc.set_compute_pipeline_state(&pipe);
+                    enc.set_buffer(0, Some(&bw), 0);
+                    enc.set_buffer(1, Some(&bx), 0);
+                    enc.set_buffer(2, Some(&by), 0);
+                    let (groups, threads) = mxfp4_grid(rows);
+                    enc.dispatch_thread_groups(MTLSize::new(groups as u64, 1, 1), MTLSize::new(threads as u64, 1, 1));
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    let mut out = vec![0f32; rows];
+                    unsafe { std::ptr::copy_nonoverlapping(by.contents() as *const f32, out.as_mut_ptr(), rows); }
+                    let max_d = out.iter().zip(&y_cpu).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    assert!(max_d < 2e-3, "mxfp4 gpu max_diff={max_d} (rows={rows})");
+                }
+            }
+        }
     }
 
     #[test]

@@ -63,6 +63,13 @@ impl Value {
         match self { Value::F32(v) => Some(*v as f64), Value::F64(v) => Some(*v), _ => None }
     }
     pub fn as_str(&self) -> Option<&str> { match self { Value::Str(s) => Some(s), _ => None } }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(v) => Some(*v),
+            Value::U8(v) => Some(*v != 0),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]

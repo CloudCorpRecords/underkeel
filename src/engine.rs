@@ -90,9 +90,15 @@ impl UnderkeelEngine {
         if arch != "gemma4" {
             let has_attn = hdr.tensor("blk.0.attn_q.weight").is_some()
                 || hdr.tensor("blk.0.attn_qkv.weight").is_some();
-            let has_ffn = hdr.tensor("blk.0.ffn_down.weight").is_some()
-                && hdr.tensor("blk.0.ffn_up.weight").is_some()
-                && hdr.tensor("blk.0.ffn_norm.weight").is_some();
+            let has_dense_ffn = hdr.tensor("blk.0.ffn_down.weight").is_some()
+                && hdr.tensor("blk.0.ffn_up.weight").is_some();
+            let has_moe_ffn = hdr.tensor("blk.0.ffn_gate_exps.weight").is_some()
+                && hdr.tensor("blk.0.ffn_up_exps.weight").is_some()
+                && hdr.tensor("blk.0.ffn_down_exps.weight").is_some()
+                && hdr.tensor("blk.0.ffn_gate_inp.weight").is_some();
+            let has_ffn = (hdr.tensor("blk.0.ffn_norm.weight").is_some()
+                || hdr.tensor("blk.0.post_attention_norm.weight").is_some())
+                && (has_dense_ffn || has_moe_ffn);
             if !has_attn || !has_ffn {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
@@ -100,11 +106,11 @@ impl UnderkeelEngine {
                 ));
             }
             for t in &hdr.tensors {
-                if !matches!(t.dtype, 0 | 1 | 2 | 8 | 12 | 13 | 14 | 30) {
+                if !matches!(t.dtype, 0 | 1 | 2 | 8 | 12 | 13 | 14 | 30 | 39) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Unsupported,
                         format!(
-                            "Unsupported quantization dtype {} on tensor '{}'. Underkeel supports Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16, and F32.",
+                            "Unsupported quantization dtype {} on tensor '{}'. Underkeel supports Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, MXFP4, F16, BF16, and F32.",
                             t.dtype, t.name
                         ),
                     ));
@@ -474,7 +480,688 @@ impl UnderkeelEngine {
         }
     }
 
+    /// GPT-OSS Milestone A gate harness (harness-only): teacher-forced
+    /// full-logit dump over a fixed token stream, one f32 row per input
+    /// token, for the KL-class comparison against llama.cpp's
+    /// ref_logits tool on the same stream and file.
+    pub fn logit_dump(&mut self, tokens: &[u32], out_path: &str) {
+        use std::io::Write as _;
+        let llm = match &mut self.backend {
+            Backend::Standard(llm) => llm,
+            _ => {
+                eprintln!("logitdump: standard (GGUF) backend only");
+                return;
+            }
+        };
+        let f = std::fs::File::create(out_path).expect("create logit dump");
+        let mut w = std::io::BufWriter::new(f);
+        llm.reset();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let row = llm.forward_logits(tok);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4)
+            };
+            w.write_all(bytes).expect("write logit row");
+            if (i + 1) % 500 == 0 {
+                eprintln!("logitdump: {}/{}", i + 1, tokens.len());
+            }
+        }
+        w.flush().expect("flush logit dump");
+        eprintln!("logitdump: wrote {} rows to {out_path}", tokens.len());
+    }
+
+    /// SPEC-VERIFY M1 harness (prototype, env-gated by the engine path
+    /// itself): mode "check" compares batched-verify logits against
+    /// sequential decode per position; mode "bench" replays a recorded
+    /// greedy stream through verify passes and reports per-round wall +
+    /// implied GB/s on the litmus union-bytes accounting.
+    pub fn spec_verify_run(
+        &mut self,
+        prompts: &[Vec<u32>],
+        k: usize,
+        mode: &str,
+        passes: usize,
+        gen: usize,
+    ) {
+        fn argmax(l: &[f32]) -> u32 {
+            let mut bi = 0u32;
+            let mut bv = f32::NEG_INFINITY;
+            for (i, &v) in l.iter().enumerate() {
+                if v > bv {
+                    bv = v;
+                    bi = i as u32;
+                }
+            }
+            bi
+        }
+        fn kl_psq(p: &[f32], q: &[f32]) -> f64 {
+            let mxp = p.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mxq = q.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sp = 0f64;
+            let mut sq = 0f64;
+            for i in 0..p.len() {
+                sp += (p[i] - mxp).exp() as f64;
+                sq += (q[i] - mxq).exp() as f64;
+            }
+            let mut kl = 0f64;
+            for i in 0..p.len() {
+                let pi = ((p[i] - mxp).exp() as f64 / sp).max(1e-12);
+                let qi = ((q[i] - mxq).exp() as f64 / sq).max(1e-12);
+                kl += pi * (pi.ln() - qi.ln());
+            }
+            kl
+        }
+        let llm = match &mut self.backend {
+            Backend::Standard(llm) => llm,
+            _ => {
+                eprintln!("specverify: standard (GGUF) backend only");
+                return;
+            }
+        };
+        if mode == "check" {
+            for (pi, prompt) in prompts.iter().enumerate() {
+                let cur = *prompt.last().expect("prompt");
+                // Sequential reference: feed cur, then the greedy chain.
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                let mut inputs: Vec<u32> = vec![cur];
+                let mut seq_rows: Vec<Vec<f32>> = Vec::with_capacity(k);
+                for i in 0..k {
+                    let l = llm.forward_logits(inputs[i]).to_vec();
+                    if inputs.len() < k {
+                        inputs.push(argmax(&l));
+                    }
+                    seq_rows.push(l);
+                }
+                // Batched verify over the same inputs.
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                let ver_rows = match llm.spec_verify_logits(&inputs) {
+                    Some(r) => r,
+                    None => {
+                        println!("check prompt[{pi}] k={k}: VERIFY DECLINED (gate/fused/cap)");
+                        continue;
+                    }
+                };
+                for i in 0..k {
+                    let (a, b) = (&seq_rows[i], &ver_rows[i]);
+                    let (aa, ab) = (argmax(a), argmax(b));
+                    let mut maxd = 0f32;
+                    for j in 0..a.len() {
+                        maxd = maxd.max((a[j] - b[j]).abs());
+                    }
+                    println!(
+                        "check prompt[{pi}] k={k} pos[{i}]: argmax seq={aa} ver={ab} agree={} max|dlogit|={:.6} KL(seq||ver)={:.8}",
+                        aa == ab,
+                        maxd,
+                        kl_psq(a, b)
+                    );
+                }
+            }
+        } else if mode == "checkbig" {
+            // SPEC-VERIFY M2 Step 2 gate harness: long-stream verify
+            // vs sequential comparison at EVERY position, aggregated.
+            // Positions per prompt = gen (the gate run uses --gen 448
+            // with the 6 standard seeds = 2,688 positions at any k).
+            // Phase A records the sequential greedy chain (inputs +
+            // logit rows); Phase B replays the same inputs through
+            // verify passes and compares row by row.
+            let mut tot_pos = 0usize;
+            let mut tot_agree = 0usize;
+            let mut sum_kl_sv = 0f64;
+            let mut sum_kl_vs = 0f64;
+            let mut max_dlogit = 0f32;
+            'prompts: for (pi, prompt) in prompts.iter().enumerate() {
+                let cur = *prompt.last().expect("prompt");
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                let mut inputs: Vec<u32> = Vec::with_capacity(gen + 1);
+                let mut seq_rows: Vec<Vec<f32>> = Vec::with_capacity(gen);
+                inputs.push(cur);
+                for i in 0..gen {
+                    let l = llm.forward_logits(inputs[i]).to_vec();
+                    inputs.push(argmax(&l));
+                    seq_rows.push(l);
+                }
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                for (ci, chunk) in inputs[..gen].chunks(k).enumerate() {
+                    let ver_rows = match llm.spec_verify_logits(chunk) {
+                        Some(r) => r,
+                        None => {
+                            println!("checkbig prompt[{pi}]: VERIFY DECLINED at chunk {ci}");
+                            break 'prompts;
+                        }
+                    };
+                    for (j, vr) in ver_rows.iter().enumerate() {
+                        let sr = &seq_rows[ci * k + j];
+                        if argmax(sr) == argmax(vr) {
+                            tot_agree += 1;
+                        }
+                        sum_kl_sv += kl_psq(sr, vr);
+                        sum_kl_vs += kl_psq(vr, sr);
+                        for t in 0..sr.len() {
+                            let d = (sr[t] - vr[t]).abs();
+                            if d > max_dlogit {
+                                max_dlogit = d;
+                            }
+                        }
+                        tot_pos += 1;
+                    }
+                }
+                println!(
+                    "checkbig prompt[{pi}]: cumulative positions={tot_pos} agree={tot_agree}"
+                );
+            }
+            let n = tot_pos.max(1) as f64;
+            println!(
+                "checkbig SUMMARY: positions={tot_pos} agree={tot_agree} ({:.4}%) meanKL(seq||ver)={:.3e} meanKL(ver||seq)={:.3e} max|dlogit|={:.6}",
+                100.0 * tot_agree as f64 / n,
+                sum_kl_sv / n,
+                sum_kl_vs / n,
+                max_dlogit
+            );
+        } else if mode == "bench" {
+            let prompt = &prompts[0];
+            let cur = *prompt.last().expect("prompt");
+            // Record a real greedy input stream from sequential decode.
+            llm.reset();
+            llm.prefill(&prompt[..prompt.len() - 1], true);
+            let mut stream: Vec<u32> = vec![cur];
+            while stream.len() < gen {
+                let l = llm.forward_logits(*stream.last().unwrap()).to_vec();
+                stream.push(argmax(&l));
+            }
+            stream.truncate(gen);
+            let union_gb = match k {
+                1 => 2.01f64,
+                2 => 3.07,
+                4 => 4.98,
+                _ => 0.891 + 128.0 * (1.0 - (1.0f64 - 8.0 / 128.0).powi(k as i32)) * (1.097 / 8.0),
+            };
+            let slot_gb = 0.891 + (k * 8) as f64 * (1.097 / 8.0);
+            let mut all_ms: Vec<f64> = Vec::new();
+            for p in 0..passes {
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                let mut pass_ms: Vec<f64> = Vec::new();
+                for chunk in stream.chunks(k) {
+                    let t0 = std::time::Instant::now();
+                    let ok = llm.forward_moe_verify(chunk);
+                    let dt = t0.elapsed().as_secs_f64() * 1e3;
+                    assert!(ok, "spec-verify declined mid-bench");
+                    pass_ms.push(dt);
+                }
+                pass_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med = pass_ms[pass_ms.len() / 2];
+                println!(
+                    "bench pass[{p}] k={k}: rounds={} median={:.3} ms  union {:.1} GB/s  slot {:.1} GB/s  min={:.3} max={:.3}",
+                    pass_ms.len(),
+                    med,
+                    union_gb / (med / 1e3),
+                    slot_gb / (med / 1e3),
+                    pass_ms[0],
+                    pass_ms[pass_ms.len() - 1]
+                );
+                all_ms.extend(pass_ms);
+            }
+            all_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = all_ms[all_ms.len() / 2];
+            println!(
+                "bench ALL k={k}: rounds={} median={:.3} ms  union {:.1} GB/s  slot {:.1} GB/s",
+                all_ms.len(),
+                med,
+                union_gb / (med / 1e3),
+                slot_gb / (med / 1e3)
+            );
+        } else {
+            eprintln!("specverify: unknown mode {mode} (check|bench)");
+        }
+    }
+
+
     /// Run an isolated pure `n=1` decode benchmark (no streaming overhead) matching `llama-bench`.
+
+    /// PHASE21 gate harness — the M2 checkbig instrument pointed at
+    /// the DECODE path. Records a sequential greedy chain with full
+    /// logit rows under the STOCK config (f32 KV, FA off), then
+    /// teacher-forced replays of the same recorded inputs under:
+    /// (a) stock again — the control, which must read exact zero;
+    /// (b) f16 KV (Step 0 config); (c) FA decode on f32 KV;
+    /// (d) FA decode on f16 KV. Every generated position is
+    /// compared: argmax agreement + mean KL both directions +
+    /// max |dlogit|. The gate (fixed in advance): a config passes
+    /// at >=99.9% argmax agreement AND mean KL(ref||cfg) <= 1e-4.
+    /// Prompts are expected to include long-context arms (>=1024);
+    /// the position set is whatever the caller built.
+    pub fn fa_gate_run(&mut self, prompts: &[Vec<u32>], gen: usize) {
+        fn argmax(l: &[f32]) -> u32 {
+            let mut bi = 0u32;
+            let mut bv = f32::NEG_INFINITY;
+            for (i, &v) in l.iter().enumerate() {
+                if v > bv {
+                    bv = v;
+                    bi = i as u32;
+                }
+            }
+            bi
+        }
+        fn kl_psq(p: &[f32], q: &[f32]) -> f64 {
+            let mxp = p.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mxq = q.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sp = 0f64;
+            let mut sq = 0f64;
+            for i in 0..p.len() {
+                sp += (p[i] - mxp).exp() as f64;
+                sq += (q[i] - mxq).exp() as f64;
+            }
+            let mut kl = 0f64;
+            for i in 0..p.len() {
+                let pi = ((p[i] - mxp).exp() as f64 / sp).max(1e-12);
+                let qi = ((q[i] - mxq).exp() as f64 / sq).max(1e-12);
+                kl += pi * (pi.ln() - qi.ln());
+            }
+            kl
+        }
+        let llm = match &mut self.backend {
+            Backend::Standard(llm) => llm,
+            _ => {
+                eprintln!("fagate: standard (GGUF) backend only");
+                return;
+            }
+        };
+        // PHASE34: IDX3 gate mode (env UNDERKEEL_FAGATE_IDX3) —
+        // record and control under forced-off, candidate under
+        // forced-on, all in this process.
+        let idx3_gate = std::env::var("UNDERKEEL_FAGATE_IDX3").is_ok_and(|v| v != "0");
+        if idx3_gate {
+            crate::keel::set_q4k_idx3_override(0);
+        }
+        // PHASE36: prefill-GEMM gate mode (env UNDERKEEL_FAGATE_GEMM)
+        // — same pattern: record and control under forced-off,
+        // candidate under forced-on, in this process. The compared
+        // rows are decode rows, but each replay's KV state is
+        // produced by a prefill under the arm's config, so the
+        // candidate's prefill numerics are what is measured.
+        let gemm_gate = std::env::var("UNDERKEEL_FAGATE_GEMM").is_ok_and(|v| v != "0");
+        if gemm_gate {
+            crate::gguf_llm::set_prefill_gemm_override(0);
+        }
+        // PHASE37: grouped expert GEMM gate mode (env
+        // UNDERKEEL_FAGATE_EXPERT) — same pattern again: record
+        // and control under forced-off (the Phase 36 default:
+        // segment GEMM on, experts indexed), candidate under
+        // forced-on, in this process.
+        let expert_gate = std::env::var("UNDERKEEL_FAGATE_EXPERT").is_ok_and(|v| v != "0");
+        if expert_gate {
+            crate::gguf_llm::set_expert_gemm_override(0);
+        }
+        // Phase A — record under stock (f32 KV, FA off).
+        llm.set_fa_decode(false);
+        llm.set_kv_fmt(KvFmt::F32);
+        let mut chains: Vec<(Vec<u32>, Vec<u32>, Vec<Vec<f32>>)> = Vec::new();
+        for prompt in prompts {
+            let cur = *prompt.last().expect("prompt");
+            llm.reset();
+            llm.prefill(&prompt[..prompt.len() - 1], true);
+            let mut inputs: Vec<u32> = Vec::with_capacity(gen + 1);
+            let mut rows: Vec<Vec<f32>> = Vec::with_capacity(gen);
+            inputs.push(cur);
+            for i in 0..gen {
+                let l = llm.forward_logits(inputs[i]).to_vec();
+                inputs.push(argmax(&l));
+                rows.push(l);
+            }
+            chains.push((prompt.clone(), inputs, rows));
+            println!(
+                "fagate record: prompt len={} cumulative chains={}",
+                prompt.len(),
+                chains.len()
+            );
+        }
+        // Phases B.. — replay under each config, compare every row.
+        if idx3_gate {
+            // PHASE34 IDX3 arms: control (override off — the
+            // instrument check, must read exact 0) and candidate
+            // (override on), with the full per-stream
+            // distribution. Bars (Rene, flash terms): argmax
+            // agreement >= 99.9% AND mean KL(ref||cfg) <= 1e-4.
+            for (name, ov) in [("control (IDX3 off)", 0i32), ("candidate (IDX3 on)", 1i32)] {
+                crate::keel::set_q4k_idx3_override(ov);
+                llm.set_fa_decode(false);
+                llm.set_kv_fmt(KvFmt::F32);
+                let mut tot_pos = 0usize;
+                let mut tot_agree = 0usize;
+                let mut sum_kl_rc = 0f64;
+                let mut sum_kl_cr = 0f64;
+                let mut max_kl_rc = 0f64;
+                let mut max_dlogit = 0f32;
+                for (prompt, inputs, rows) in &chains {
+                    llm.reset();
+                    llm.prefill(&prompt[..prompt.len() - 1], true);
+                    let mut p_agree = 0usize;
+                    let mut p_kl_rc = 0f64;
+                    let mut p_kl_cr = 0f64;
+                    let mut p_max_kl = 0f64;
+                    for i in 0..gen {
+                        let l = llm.forward_logits(inputs[i]);
+                        let sr = &rows[i];
+                        if argmax(sr) == argmax(l) {
+                            p_agree += 1;
+                        }
+                        let k_rc = kl_psq(sr, l);
+                        let k_cr = kl_psq(l, sr);
+                        p_kl_rc += k_rc;
+                        p_kl_cr += k_cr;
+                        if k_rc > p_max_kl {
+                            p_max_kl = k_rc;
+                        }
+                        for t in 0..sr.len() {
+                            let d = (sr[t] - l[t]).abs();
+                            if d > max_dlogit {
+                                max_dlogit = d;
+                            }
+                        }
+                    }
+                    let pn = gen as f64;
+                    println!(
+                        "fagate IDX3 {name} stream prompt_len={}: positions={gen} agree={p_agree} ({:.4}%) meanKL(ref||cfg)={:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={:.3e}",
+                        prompt.len(),
+                        100.0 * p_agree as f64 / pn,
+                        p_kl_rc / pn,
+                        p_kl_cr / pn,
+                        p_max_kl,
+                    );
+                    tot_pos += gen;
+                    tot_agree += p_agree;
+                    sum_kl_rc += p_kl_rc;
+                    sum_kl_cr += p_kl_cr;
+                    if p_max_kl > max_kl_rc {
+                        max_kl_rc = p_max_kl;
+                    }
+                }
+                let n = tot_pos.max(1) as f64;
+                let agree_pct = 100.0 * tot_agree as f64 / n;
+                let mean_kl = sum_kl_rc / n;
+                let verdict = if agree_pct >= 99.9 && mean_kl <= 1e-4 {
+                    "GATE PASS"
+                } else {
+                    "GATE FAIL"
+                };
+                println!(
+                    "fagate IDX3 CONFIG {name}: positions={tot_pos} agree={tot_agree} ({agree_pct:.4}%) meanKL(ref||cfg)={mean_kl:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={max_kl_rc:.3e} max|dlogit|={max_dlogit:.6} -> {verdict}",
+                    sum_kl_cr / n
+                );
+            }
+            crate::keel::set_q4k_idx3_override(-1);
+        }
+        if gemm_gate {
+            // PHASE36 GEMM arms: control (override off — the
+            // instrument check, must read exact 0) and candidate
+            // (override on), full per-stream distribution, same
+            // bars as the IDX3 gate. Then a fresh-chain arm: the
+            // candidate generates its OWN greedy chain per prompt
+            // (not teacher-forced) and the first divergence from
+            // the recorded stock chain is reported — this answers
+            // the generation-identity question directly.
+            for (name, ov) in [("control (GEMM off)", 0i32), ("candidate (GEMM on)", 1i32)] {
+                crate::gguf_llm::set_prefill_gemm_override(ov);
+                llm.set_fa_decode(false);
+                llm.set_kv_fmt(KvFmt::F32);
+                let mut tot_pos = 0usize;
+                let mut tot_agree = 0usize;
+                let mut sum_kl_rc = 0f64;
+                let mut sum_kl_cr = 0f64;
+                let mut max_kl_rc = 0f64;
+                let mut max_dlogit = 0f32;
+                for (prompt, inputs, rows) in &chains {
+                    llm.reset();
+                    llm.prefill(&prompt[..prompt.len() - 1], true);
+                    let mut p_agree = 0usize;
+                    let mut p_kl_rc = 0f64;
+                    let mut p_kl_cr = 0f64;
+                    let mut p_max_kl = 0f64;
+                    for i in 0..gen {
+                        let l = llm.forward_logits(inputs[i]);
+                        let sr = &rows[i];
+                        if argmax(sr) == argmax(l) {
+                            p_agree += 1;
+                        }
+                        let k_rc = kl_psq(sr, l);
+                        let k_cr = kl_psq(l, sr);
+                        p_kl_rc += k_rc;
+                        p_kl_cr += k_cr;
+                        if k_rc > p_max_kl {
+                            p_max_kl = k_rc;
+                        }
+                        for t in 0..sr.len() {
+                            let d = (sr[t] - l[t]).abs();
+                            if d > max_dlogit {
+                                max_dlogit = d;
+                            }
+                        }
+                    }
+                    let pn = gen as f64;
+                    println!(
+                        "fagate GEMM {name} stream prompt_len={}: positions={gen} agree={p_agree} ({:.4}%) meanKL(ref||cfg)={:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={:.3e}",
+                        prompt.len(),
+                        100.0 * p_agree as f64 / pn,
+                        p_kl_rc / pn,
+                        p_kl_cr / pn,
+                        p_max_kl,
+                    );
+                    tot_pos += gen;
+                    tot_agree += p_agree;
+                    sum_kl_rc += p_kl_rc;
+                    sum_kl_cr += p_kl_cr;
+                    if p_max_kl > max_kl_rc {
+                        max_kl_rc = p_max_kl;
+                    }
+                }
+                let n = tot_pos.max(1) as f64;
+                let agree_pct = 100.0 * tot_agree as f64 / n;
+                let mean_kl = sum_kl_rc / n;
+                let verdict = if agree_pct >= 99.9 && mean_kl <= 1e-4 {
+                    "GATE PASS"
+                } else {
+                    "GATE FAIL"
+                };
+                println!(
+                    "fagate GEMM CONFIG {name}: positions={tot_pos} agree={tot_agree} ({agree_pct:.4}%) meanKL(ref||cfg)={mean_kl:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={max_kl_rc:.3e} max|dlogit|={max_dlogit:.6} -> {verdict}",
+                    sum_kl_cr / n
+                );
+            }
+            // Fresh-chain divergence under the candidate.
+            crate::gguf_llm::set_prefill_gemm_override(1);
+            llm.set_fa_decode(false);
+            llm.set_kv_fmt(KvFmt::F32);
+            for (prompt, inputs, _rows) in &chains {
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                let mut cur = *prompt.last().expect("prompt");
+                let mut first_div: Option<usize> = None;
+                for i in 0..gen {
+                    let l = llm.forward_logits(cur);
+                    let next = argmax(l);
+                    if next != inputs[i + 1] && first_div.is_none() {
+                        first_div = Some(i);
+                    }
+                    cur = next;
+                }
+                match first_div {
+                    None => println!(
+                        "fagate GEMM fresh-chain prompt_len={}: IDENTICAL over {gen} tokens",
+                        prompt.len()
+                    ),
+                    Some(d) => println!(
+                        "fagate GEMM fresh-chain prompt_len={}: first divergence at generated position {d} of {gen}",
+                        prompt.len()
+                    ),
+                }
+            }
+            crate::gguf_llm::set_prefill_gemm_override(-1);
+        }
+        if expert_gate {
+            // PHASE37 EXPERT arms: control (override off — the
+            // instrument check, must read exact 0) and candidate
+            // (override on), full per-stream distribution, same
+            // bars as the IDX3 gate. Then a fresh-chain arm: the
+            // candidate generates its OWN greedy chain per prompt
+            // (not teacher-forced) and the first divergence from
+            // the recorded stock chain is reported — this answers
+            // the generation-identity question directly.
+            for (name, ov) in [("control (EXPERT off)", 0i32), ("candidate (EXPERT on)", 1i32)] {
+                crate::gguf_llm::set_expert_gemm_override(ov);
+                llm.set_fa_decode(false);
+                llm.set_kv_fmt(KvFmt::F32);
+                let mut tot_pos = 0usize;
+                let mut tot_agree = 0usize;
+                let mut sum_kl_rc = 0f64;
+                let mut sum_kl_cr = 0f64;
+                let mut max_kl_rc = 0f64;
+                let mut max_dlogit = 0f32;
+                for (prompt, inputs, rows) in &chains {
+                    llm.reset();
+                    llm.prefill(&prompt[..prompt.len() - 1], true);
+                    let mut p_agree = 0usize;
+                    let mut p_kl_rc = 0f64;
+                    let mut p_kl_cr = 0f64;
+                    let mut p_max_kl = 0f64;
+                    for i in 0..gen {
+                        let l = llm.forward_logits(inputs[i]);
+                        let sr = &rows[i];
+                        if argmax(sr) == argmax(l) {
+                            p_agree += 1;
+                        }
+                        let k_rc = kl_psq(sr, l);
+                        let k_cr = kl_psq(l, sr);
+                        p_kl_rc += k_rc;
+                        p_kl_cr += k_cr;
+                        if k_rc > p_max_kl {
+                            p_max_kl = k_rc;
+                        }
+                        for t in 0..sr.len() {
+                            let d = (sr[t] - l[t]).abs();
+                            if d > max_dlogit {
+                                max_dlogit = d;
+                            }
+                        }
+                    }
+                    let pn = gen as f64;
+                    println!(
+                        "fagate EXPERT {name} stream prompt_len={}: positions={gen} agree={p_agree} ({:.4}%) meanKL(ref||cfg)={:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={:.3e}",
+                        prompt.len(),
+                        100.0 * p_agree as f64 / pn,
+                        p_kl_rc / pn,
+                        p_kl_cr / pn,
+                        p_max_kl,
+                    );
+                    tot_pos += gen;
+                    tot_agree += p_agree;
+                    sum_kl_rc += p_kl_rc;
+                    sum_kl_cr += p_kl_cr;
+                    if p_max_kl > max_kl_rc {
+                        max_kl_rc = p_max_kl;
+                    }
+                }
+                let n = tot_pos.max(1) as f64;
+                let agree_pct = 100.0 * tot_agree as f64 / n;
+                let mean_kl = sum_kl_rc / n;
+                let verdict = if agree_pct >= 99.9 && mean_kl <= 1e-4 {
+                    "GATE PASS"
+                } else {
+                    "GATE FAIL"
+                };
+                println!(
+                    "fagate EXPERT CONFIG {name}: positions={tot_pos} agree={tot_agree} ({agree_pct:.4}%) meanKL(ref||cfg)={mean_kl:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={max_kl_rc:.3e} max|dlogit|={max_dlogit:.6} -> {verdict}",
+                    sum_kl_cr / n
+                );
+            }
+            // Fresh-chain divergence under the candidate.
+            crate::gguf_llm::set_expert_gemm_override(1);
+            llm.set_fa_decode(false);
+            llm.set_kv_fmt(KvFmt::F32);
+            for (prompt, inputs, _rows) in &chains {
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                let mut cur = *prompt.last().expect("prompt");
+                let mut first_div: Option<usize> = None;
+                for i in 0..gen {
+                    let l = llm.forward_logits(cur);
+                    let next = argmax(l);
+                    if next != inputs[i + 1] && first_div.is_none() {
+                        first_div = Some(i);
+                    }
+                    cur = next;
+                }
+                match first_div {
+                    None => println!(
+                        "fagate EXPERT fresh-chain prompt_len={}: IDENTICAL over {gen} tokens",
+                        prompt.len()
+                    ),
+                    Some(d) => println!(
+                        "fagate EXPERT fresh-chain prompt_len={}: first divergence at generated position {d} of {gen}",
+                        prompt.len()
+                    ),
+                }
+            }
+            crate::gguf_llm::set_expert_gemm_override(-1);
+        }
+        let configs: [(&str, KvFmt, bool); 4] = [
+            ("control (f32, FA off)", KvFmt::F32, false),
+            ("f16 KV (Step 0)", KvFmt::F16, false),
+            ("FA decode (f32 KV)", KvFmt::F32, true),
+            ("FA decode (f16 KV)", KvFmt::F16, true),
+        ];
+        for (name, kv, fa) in configs {
+            if idx3_gate || gemm_gate || expert_gate {
+                break;
+            }
+            llm.set_fa_decode(fa);
+            llm.set_kv_fmt(kv);
+            let mut tot_pos = 0usize;
+            let mut tot_agree = 0usize;
+            let mut sum_kl_rc = 0f64;
+            let mut sum_kl_cr = 0f64;
+            let mut max_dlogit = 0f32;
+            for (prompt, inputs, rows) in &chains {
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                for i in 0..gen {
+                    let l = llm.forward_logits(inputs[i]);
+                    let sr = &rows[i];
+                    if argmax(sr) == argmax(l) {
+                        tot_agree += 1;
+                    }
+                    sum_kl_rc += kl_psq(sr, l);
+                    sum_kl_cr += kl_psq(l, sr);
+                    for t in 0..sr.len() {
+                        let d = (sr[t] - l[t]).abs();
+                        if d > max_dlogit {
+                            max_dlogit = d;
+                        }
+                    }
+                    tot_pos += 1;
+                }
+            }
+            let n = tot_pos.max(1) as f64;
+            let agree_pct = 100.0 * tot_agree as f64 / n;
+            let mean_kl = sum_kl_rc / n;
+            let verdict = if agree_pct >= 99.9 && mean_kl <= 1e-4 {
+                "GATE PASS"
+            } else {
+                "GATE FAIL"
+            };
+            println!(
+                "fagate CONFIG {name}: positions={tot_pos} agree={tot_agree} ({agree_pct:.4}%) meanKL(ref||cfg)={mean_kl:.3e} meanKL(cfg||ref)={:.3e} max|dlogit|={max_dlogit:.6} -> {verdict}",
+                sum_kl_cr / n
+            );
+        }
+        // Restore stock config for whatever runs next in-process.
+        llm.set_fa_decode(false);
+        llm.set_kv_fmt(KvFmt::F32);
+    }
+
     pub fn bench_n1(&mut self, prompt_ids: &[u32], gen: usize, ngram_k: Option<usize>) -> (f64, f64, usize) {
         self.reset();
         match &mut self.backend {
@@ -487,6 +1174,12 @@ impl UnderkeelEngine {
                     llm.generate_n1(prompt_ids, gen, true)
                 };
                 llm.prefix_cache = prev;
+                // PHASE17 (timing-only): wrongness probe for the dense
+                // ablation harness — env-gated token dump on the bench path.
+                if std::env::var("UNDERKEEL_BENCH_TOKENS").is_ok() {
+                    let n = st.tokens.len().min(32);
+                    eprintln!("[bench-tokens] {:?}", &st.tokens[..n]);
+                }
                 (st.prefill_s, st.decode_s, st.tokens.len())
             }
             Backend::Gemma4 { .. } => {
