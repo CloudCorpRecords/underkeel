@@ -2357,6 +2357,32 @@ impl GgufLlm {
         })
     }
 
+    /// PHASE29 (rung b): the WHOLE token — every layer's
+    /// attention segment + experts body — in ONE chained buffer,
+    /// behind the standing sync embed+attn0 head (layer 0's entry
+    /// carries an empty segment; its attention already ran in the
+    /// head). This is NOT a persistent kernel: the same one-shot
+    /// kernels, encoded once, in the same order — only the buffer
+    /// boundaries move. The caller pre-checks every segment.
+    fn encode_token_groute_multi(&mut self, layers: Vec<(Vec<Op>, GrouteLocals)>) -> Option<metal::CommandBuffer> {
+        let pos = self.pos;
+        let rt = &mut self.rt;
+        let kv = &self.kv;
+        rt.submit_chained_multi(|runtime, cmd| {
+            let enc = cmd.new_compute_command_encoder();
+            for (idx, (ops, l)) in layers.iter().enumerate() {
+                if idx > 0 {
+                    assert!(
+                        runtime.encode_segment_on(&enc, ops, kv, pos),
+                        "token-merged attention segment unsupported (admission pre-check missed it)"
+                    );
+                }
+                Self::encode_groute_body(runtime, &enc, kv, pos, l);
+            }
+            enc.end_encoding();
+        })
+    }
+
     /// PHASE28 (lever 1): forward_moe_async with the CPU removed
     /// from the token's critical path. Routing runs on the GPU at
     /// the head of each layer's experts buffer (see
@@ -2388,6 +2414,8 @@ impl GgufLlm {
         use std::sync::atomic::Ordering::Relaxed as P28O;
         static P29ONELAYER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let onelayer = *P29ONELAYER.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_ONELAYER").map(|v| v == "1").unwrap_or(false));
+        static P29ONETOKEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let onetoken = *P29ONETOKEN.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_ONETOKEN").map(|v| v == "1").unwrap_or(false));
         static P29S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static P29W: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static P29N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2400,7 +2428,7 @@ impl GgufLlm {
         // segment is unsupported by the segment encoder — the
         // unmerged path below keeps its per-segment sync fallback
         // for that case.
-        let merged = onelayer && !check && (0..n_layers).all(|li| {
+        let merged = (onelayer || onetoken) && !check && (0..n_layers).all(|li| {
             let layer = &self.moe.as_ref().unwrap().layers[li];
             self.rt.merged_segment_ok(&self.graph.ops[layer.ops_lo..layer.ops_hi], &self.kv)
         });
@@ -2419,7 +2447,23 @@ impl GgufLlm {
                 "MoE attention segment 0 failed"
             );
         }
-        if merged {
+        if merged && onetoken {
+            let mut layers: Vec<(Vec<Op>, GrouteLocals)> = Vec::with_capacity(n_layers);
+            for li in 0..n_layers {
+                let last = li + 1 == n_layers;
+                let ops = if li == 0 {
+                    Vec::new()
+                } else {
+                    let layer = &self.moe.as_ref().unwrap().layers[li];
+                    self.graph.ops[layer.ops_lo..layer.ops_hi].to_vec()
+                };
+                layers.push((ops, self.groute_locals(li, last)));
+            }
+            let tb = self
+                .encode_token_groute_multi(layers)
+                .expect("groute token-merged buffer failed");
+            bufs.push(tb);
+        } else if merged {
             let eb0 = self
                 .encode_experts_groute_async(0, n_layers == 1)
                 .expect("groute expert segment failed");
