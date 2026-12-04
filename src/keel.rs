@@ -6388,7 +6388,12 @@ pub fn dual_wide() -> usize {
 
 /// PHASE33: env gate for the repartitioned indexed Q4_K body
 /// (UNDERKEEL_Q4K_IDX3=1), live only at nb==3 (cols==768).
-/// Default off.
+///
+/// PHASE34 PROMOTION: default ON as of the Phase 34 gate
+/// (Rene's terms: full 2,688-position KL gate + bar-class
+/// formal above llama.cpp's 124.54 — both cleared; see
+/// ROUND38-PHASE34-IDX3-GATE-REPORT.md). The bit-exact stock
+/// body remains reachable by opt-out: UNDERKEEL_Q4K_IDX3=0.
 ///
 /// PHASE34: in-process override for the fagate harness, which
 /// must record under the true stock config and replay under
@@ -6409,7 +6414,11 @@ pub fn q4k_idx3_enabled() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("UNDERKEEL_Q4K_IDX3").is_ok_and(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var("UNDERKEEL_Q4K_IDX3")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
 }
 
 /// Grid for the wide dual: same per-slot groups/threads as
