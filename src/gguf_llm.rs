@@ -2934,14 +2934,26 @@ impl GgufLlm {
             }
             let p26t2 = std::time::Instant::now();
             if !p26_has("experts") {
-                let grouped_done = grouped
-                    && self.encode_experts_grouped(li, &selected, li + 1 == n_layers);
-                if !grouped_done {
-                    let expert_ops = self.expert_ops(li, &selected, li + 1 == n_layers);
-                    assert!(
-                        self.rt.encode_segment(&expert_ops, &self.kv, pos),
-                        "MoE expert segment {li} failed"
-                    );
+                #[cfg(target_os = "macos")]
+                {
+                    let grouped_done = grouped
+                        && self.encode_experts_grouped(li, &selected, li + 1 == n_layers);
+                    if !grouped_done {
+                        let expert_ops = self.expert_ops(li, &selected, li + 1 == n_layers);
+                        assert!(
+                            self.rt.encode_segment(&expert_ops, &self.kv, pos),
+                            "MoE expert segment {li} failed"
+                        );
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let last = li + 1 == n_layers;
+                    if !self.try_grouped_segment(li, &selected, last) {
+                        let expert_ops = self.expert_ops(li, &selected, last);
+                        let ok = self.rt.encode_segment(&expert_ops, &self.kv, pos);
+                        assert!(ok, "MoE expert segment {li} failed");
+                    }
                 }
             }
             if p26timing {
@@ -3065,12 +3077,23 @@ impl GgufLlm {
             }
             ops.push(Op::Fma { x: plan.bacc, f: plan.bo, n: hidden, s: weight });
         }
+        ops.extend(self.expert_tail_ops(li, last));
+        ops
+    }
+
+    /// The expert segment's tail (output ResNorm, plus the lm
+    /// head on the last layer), shared by expert_ops and the OPT1
+    /// grouped path so both encode the identical tail.
+    fn expert_tail_ops(&self, li: usize, last: bool) -> Vec<Op> {
+        let plan = self.moe.as_ref().unwrap();
+        let layer = &plan.layers[li];
+        let mut ops = Vec::with_capacity(2);
         ops.push(Op::ResNorm {
             bf: plan.bacc,
             bx: plan.bx,
             bh: plan.bh,
             wnext: layer.next_norm,
-            n: hidden,
+            n: self.cfg.hidden,
             eps: self.cfg.eps,
         });
         if last {
@@ -3083,6 +3106,78 @@ impl GgufLlm {
             }
         }
         ops
+    }
+
+    /// OPT1 admission (CUDA grouped/fused MXFP4 experts): the
+    /// layer runs grouped when every expert tensor is MXFP4, the
+    /// activation is SwigluOAI, and k <= 8.
+    /// UNDERKEEL_CUDA_GPTOSS_GROUPED=0 forces the generic path
+    /// (the correctness gate's control arm); unset or =1 admits.
+    #[cfg(not(target_os = "macos"))]
+    fn moe_grouped_admitted(&self, li: usize, k: usize) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            std::env::var("UNDERKEEL_CUDA_GPTOSS_GROUPED")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        });
+        if !on || k == 0 || k > 8 {
+            return false;
+        }
+        let plan = self.moe.as_ref().unwrap();
+        let layer = &plan.layers[li];
+        plan.swiglu_oai
+            && layer.gate.fmt == Fmt::Mxfp4
+            && layer.up.fmt == Fmt::Mxfp4
+            && layer.down.fmt == Fmt::Mxfp4
+    }
+
+    /// OPT1: attempt the grouped expert segment; true on
+    /// success, false to fall back to expert_ops.
+    #[cfg(not(target_os = "macos"))]
+    fn try_grouped_segment(
+        &mut self,
+        li: usize,
+        selected: &[(usize, f32)],
+        last: bool,
+    ) -> bool {
+        if !self.moe_grouped_admitted(li, selected.len()) {
+            return false;
+        }
+        let tail = self.expert_tail_ops(li, last);
+        let (gate, up, down, gb, ub, db, x, acc, ff, hidden) = {
+            let plan = self.moe.as_ref().unwrap();
+            let layer = &plan.layers[li];
+            (
+                layer.gate,
+                layer.up,
+                layer.down,
+                layer.gate_bias,
+                layer.up_bias,
+                layer.down_bias,
+                plan.bh,
+                plan.bacc,
+                plan.ff,
+                self.cfg.hidden,
+            )
+        };
+        let pos = self.pos;
+        self.rt.encode_moe_grouped(
+            &self.kv, pos, x, gate, up, down, gb, ub, db, selected, ff, hidden,
+            acc, &tail,
+        )
+    }
+
+    /// macOS keeps its own MoE paths; the grouped CUDA segment
+    /// never admits there.
+    #[cfg(target_os = "macos")]
+    fn try_grouped_segment(
+        &mut self,
+        _li: usize,
+        _selected: &[(usize, f32)],
+        _last: bool,
+    ) -> bool {
+        false
     }
 
     #[cfg(not(target_os = "macos"))]

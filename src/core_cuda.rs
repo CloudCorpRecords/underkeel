@@ -61,6 +61,9 @@ struct CudaKernels {
     silu_mul_oai_f32: CUfunction,
     matvec_mxfp4: CUfunction,
     attn_flash_sinks: CUfunction,
+    mxfp4_grouped_gateup: CUfunction,
+    mxfp4_grouped_down: CUfunction,
+    moe_combine_f32: CUfunction,
     silu_mul_to_f16: CUfunction,
     silu_mul_q8_1_f32: CUfunction,
     geglu_f32: CUfunction,
@@ -142,6 +145,9 @@ pub struct Runtime {
     pos_buf: CudaBuffer,
     attn_scratch: CudaBuffer,
     q8_1_buf: CudaBuffer,
+    grp_slot_m: Option<CudaBuffer>,
+    grp_slot_o: Option<CudaBuffer>,
+    grp_sel: Option<CudaBuffer>,
     f16_w_buf: std::cell::RefCell<Option<CudaBuffer>>,
     f16_x_buf: std::cell::RefCell<Option<CudaBuffer>>,
 
@@ -286,6 +292,9 @@ impl Runtime {
                     silu_mul_oai_f32: get_kernel(module, "silu_mul_oai_f32")?,
                     matvec_mxfp4: get_kernel(module, "matvec_mxfp4")?,
                     attn_flash_sinks: get_kernel(module, "attn_flash_sinks")?,
+                    mxfp4_grouped_gateup: get_kernel(module, "mxfp4_grouped_gateup")?,
+                    mxfp4_grouped_down: get_kernel(module, "mxfp4_grouped_down")?,
+                    moe_combine_f32: get_kernel(module, "moe_combine_f32")?,
                     silu_mul_to_f16: get_kernel(module, "silu_mul_to_f16")?,
                     silu_mul_q8_1_f32: get_kernel(module, "silu_mul_q8_1_f32")?,
                     geglu_f32: get_kernel(module, "geglu_f32")?,
@@ -383,6 +392,9 @@ impl Runtime {
                 pos_buf,
                 attn_scratch,
                 q8_1_buf,
+                grp_slot_m: None,
+                grp_slot_o: None,
+                grp_sel: None,
                 f16_w_buf: std::cell::RefCell::new(None),
                 f16_x_buf: std::cell::RefCell::new(None),
                 decode_graph: None,
@@ -635,6 +647,198 @@ impl Runtime {
         }
         let seg = Graph { ops: ops.to_vec(), x: g.x, logits: u64::MAX, vocab: 0 };
         if self.encode_ops_batch(&seg, kv, pos, 1, false).is_err() {
+            return false;
+        }
+        self.stat_enc += t0.elapsed().as_secs_f64();
+        self.sync_stream();
+        self.stat_wall += t0.elapsed().as_secs_f64();
+        self.stat_n += 1;
+        true
+    }
+
+    /// OPT1: grouped/fused MXFP4 expert segment (the CUDA analog
+    /// of Metal Milestone B1). Replaces the generic 34-op expert
+    /// segment with three direct kernel launches (grouped gate+up,
+    /// grouped down, combine) plus the caller's tail ops (ResNorm,
+    /// lm head) encoded into the same stream, under the
+    /// encode_segment sync contract (one submission, one wait).
+    /// The grouped kernels mirror matvec_mxfp4's per-row
+    /// accumulation exactly, so results are bit-identical to the
+    /// generic expert_ops path by construction. Returns false when
+    /// a prerequisite is missing; the caller then falls back to
+    /// expert_ops (which fully overwrites bacc/bh/logits, so even
+    /// a mid-encode failure stays correct).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe_grouped(
+        &mut self,
+        kv: &KvState,
+        pos: usize,
+        x: Act,
+        gate: TensorRef,
+        up: TensorRef,
+        down: TensorRef,
+        gate_bias: Option<TensorRef>,
+        up_bias: Option<TensorRef>,
+        down_bias: Option<TensorRef>,
+        sel: &[(usize, f32)],
+        ff: usize,
+        hidden: usize,
+        acc: Act,
+        tail: &[Op],
+    ) -> bool {
+        let k = sel.len();
+        if kv.buf.is_none() || k == 0 || k > 8 || !self.ops_supported(tail) {
+            return false;
+        }
+        self.bind_ctx();
+        let t0 = Instant::now();
+        // Runtime-owned slot scratch, (re)allocated lazily at the
+        // largest shape seen; admission caps k at 8.
+        let need_m = (8 * ff * 4) as u64;
+        let need_o = (8 * hidden * 4) as u64;
+        if self.grp_slot_m.as_ref().map(|b| b.len) < Some(need_m) {
+            match CudaBuffer::alloc(need_m) {
+                Ok(b) => self.grp_slot_m = Some(b),
+                Err(_) => return false,
+            }
+        }
+        if self.grp_slot_o.as_ref().map(|b| b.len) < Some(need_o) {
+            match CudaBuffer::alloc(need_o) {
+                Ok(b) => self.grp_slot_o = Some(b),
+                Err(_) => return false,
+            }
+        }
+        if self.grp_sel.is_none() {
+            match CudaBuffer::alloc(64) {
+                Ok(b) => self.grp_sel = Some(b),
+                Err(_) => return false,
+            }
+        }
+        let slot_m = self.grp_slot_m.as_ref().unwrap().ptr;
+        let slot_o = self.grp_slot_o.as_ref().unwrap().ptr;
+        let sel_ptr = self.grp_sel.as_ref().unwrap().ptr;
+        // Stage the selection: [u32 ids x8][f32 weights x8].
+        let mut host = [0u8; 64];
+        for (i, &(id, w)) in sel.iter().enumerate() {
+            host[i * 4..i * 4 + 4].copy_from_slice(&(id as u32).to_le_bytes());
+            host[32 + i * 4..32 + i * 4 + 4]
+                .copy_from_slice(&w.to_le_bytes());
+        }
+        unsafe {
+            let _ = (self.api.cuMemcpyHtoDAsync_v2)(
+                sel_ptr,
+                host.as_ptr() as *const c_void,
+                64,
+                self.stream,
+            );
+        }
+        let arena_ptr = match self.arena.as_ref() {
+            Some(a) => a.ptr,
+            None => return false,
+        };
+        let act_ptr = match self.act.as_ref() {
+            Some(a) => a.ptr,
+            None => return false,
+        };
+        let bias_ptr =
+            |b: Option<TensorRef>| b.map(|t| arena_ptr + t.off).unwrap_or(0);
+        unsafe {
+            // K1: grouped gate+up -> slot_m.
+            let mut p_wg = arena_ptr + gate.off;
+            let mut p_wu = arena_ptr + up.off;
+            let mut p_x = act_ptr + x;
+            let mut p_ym = slot_m;
+            let mut p_ids = sel_ptr;
+            let mut p_bg = bias_ptr(gate_bias);
+            let mut p_bu = bias_ptr(up_bias);
+            let mut p_inn = hidden as u32;
+            let mut p_out = ff as u32;
+            let mut params = [
+                &mut p_wg as *mut _ as *mut c_void,
+                &mut p_wu as *mut _ as *mut c_void,
+                &mut p_x as *mut _ as *mut c_void,
+                &mut p_ym as *mut _ as *mut c_void,
+                &mut p_ids as *mut _ as *mut c_void,
+                &mut p_bg as *mut _ as *mut c_void,
+                &mut p_bu as *mut _ as *mut c_void,
+                &mut p_inn as *mut _ as *mut c_void,
+                &mut p_out as *mut _ as *mut c_void,
+            ];
+            if launch_kernel(
+                self.kernels.mxfp4_grouped_gateup,
+                (((ff + 3) / 4) as u32, k as u32, 1),
+                (128, 1, 1),
+                0,
+                self.stream,
+                &mut params,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            // K2: grouped down -> slot_o.
+            let mut p_wd = arena_ptr + down.off;
+            let mut p_xm = slot_m;
+            let mut p_yo = slot_o;
+            let mut p_bd = bias_ptr(down_bias);
+            let mut p_inn2 = ff as u32;
+            let mut p_out2 = hidden as u32;
+            let mut params2 = [
+                &mut p_wd as *mut _ as *mut c_void,
+                &mut p_xm as *mut _ as *mut c_void,
+                &mut p_yo as *mut _ as *mut c_void,
+                &mut p_ids as *mut _ as *mut c_void,
+                &mut p_bd as *mut _ as *mut c_void,
+                &mut p_inn2 as *mut _ as *mut c_void,
+                &mut p_out2 as *mut _ as *mut c_void,
+            ];
+            if launch_kernel(
+                self.kernels.mxfp4_grouped_down,
+                (((hidden + 3) / 4) as u32, k as u32, 1),
+                (128, 1, 1),
+                0,
+                self.stream,
+                &mut params2,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            // K3: combine slots -> acc (bacc).
+            let mut p_o = slot_o;
+            let mut p_w = sel_ptr + 32;
+            let mut p_acc = act_ptr + acc;
+            let mut p_n = hidden as u32;
+            let mut p_k = k as u32;
+            let mut params3 = [
+                &mut p_o as *mut _ as *mut c_void,
+                &mut p_w as *mut _ as *mut c_void,
+                &mut p_acc as *mut _ as *mut c_void,
+                &mut p_n as *mut _ as *mut c_void,
+                &mut p_k as *mut _ as *mut c_void,
+            ];
+            if launch_kernel(
+                self.kernels.moe_combine_f32,
+                (((hidden + 255) / 256) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                self.stream,
+                &mut params3,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+        // Tail ops through the proven encoder, same stream, then
+        // the segment contract's single sync.
+        let g = Graph {
+            ops: tail.to_vec(),
+            x: 0,
+            logits: u64::MAX,
+            vocab: 0,
+        };
+        if self.encode_ops_batch(&g, kv, pos, 1, false).is_err() {
             return false;
         }
         self.stat_enc += t0.elapsed().as_secs_f64();
