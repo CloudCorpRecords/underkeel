@@ -761,6 +761,12 @@ struct MoePlan {
     bscales: Act,
     /// ROUND12: fused-route completion counter slot (see core.rs).
     bctr: Act,
+    /// PHASE26: grouped-MXFP4 slot scratch — slot_m [8, ff] (post-
+    /// activation expert intermediates) and slot_o [8, hidden] (down
+    /// outputs awaiting the weighted combine). Used only by the
+    /// env-gated grouped path in forward_moe.
+    bslotm: Act,
+    bsloto: Act,
     lm: Op,
     bqkv: Act,
     bk_sep: Act,
@@ -967,6 +973,9 @@ impl GgufLlm {
             act_bytes += align256(64);
             act_bytes += align256(64);
             act_bytes += align256(64);
+            // PHASE26: grouped-MXFP4 slot scratch (bslotm/bsloto).
+            act_bytes += align256((8 * cfg.ff * 4) as u64);
+            act_bytes += align256((8 * cfg.hidden * 4) as u64);
             // ROUND9 (copy-only): grouped/batched prefill arenas.
             act_bytes += align256((MOE_PREFILL_T * (q_dim + 2 * kv_dim) * 4) as u64);
             act_bytes += align256((MOE_PREFILL_ROWS * cfg.hidden * 4) as u64) * 2;
@@ -1192,6 +1201,9 @@ impl GgufLlm {
         let bids: Act = if moe_meta.is_some() { rt.act_alloc(64) } else { 0 };
         let bscales: Act = if moe_meta.is_some() { rt.act_alloc(64) } else { 0 };
         let bctr: Act = if moe_meta.is_some() { rt.act_alloc(64) } else { 0 };
+        // PHASE26: grouped-MXFP4 slot scratch (8 slots max, see MoePlan).
+        let bslotm: Act = if moe_meta.is_some() { rt.act_alloc((8 * cfg.ff * 4) as u64) } else { 0 };
+        let bsloto: Act = if moe_meta.is_some() { rt.act_alloc((8 * cfg.hidden * 4) as u64) } else { 0 };
         // ROUND9 (copy-only): grouped/batched prefill arenas.
         let pq: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_T * (q_dim + 2 * kv_dim) * 4) as u64) } else { 0 };
         let pgx: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_ROWS * cfg.hidden * 4) as u64) } else { 0 };
@@ -1558,6 +1570,8 @@ impl GgufLlm {
                 bids,
                 bscales,
                 bctr,
+                bslotm,
+                bsloto,
                 lm: lm_op,
                 bqkv,
                 bk_sep,
@@ -2012,6 +2026,89 @@ impl GgufLlm {
         });
     }
 
+    /// PHASE26 (Milestone B lever 1): admission for the grouped MXFP4
+    /// expert path. Env-gated (UNDERKEEL_GPTOSS_GROUPED=1, default off);
+    /// requires the gpt-oss class end to end — MXFP4 gate/up/down on
+    /// every layer, clamped SwigluOAI (the grouped gateup kernel fuses
+    /// that exact activation), top-k ≤ 8 (slot scratch capacity), and
+    /// shapes the grouped geometry divides. Anything else keeps the
+    /// generic per-expert op path.
+    fn moe_grouped_ok(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_GROUPED").map(|v| v == "1").unwrap_or(false)) {
+            return false;
+        }
+        let Some(plan) = self.moe.as_ref() else { return false };
+        if !plan.swiglu_oai || plan.n_used == 0 || plan.n_used > 8 {
+            return false;
+        }
+        let (nsg, nr) = crate::core::mxfp4_grp_geo();
+        if plan.ff % (nsg * nr) != 0 || self.cfg.hidden % (nsg * nr) != 0
+            || plan.ff % 32 != 0 || self.cfg.hidden % 32 != 0
+        {
+            return false;
+        }
+        plan.layers.iter().all(|layer| {
+            layer.gate.fmt == Fmt::Mxfp4 && layer.up.fmt == Fmt::Mxfp4 && layer.down.fmt == Fmt::Mxfp4
+        })
+    }
+
+    /// PHASE26: encode one layer's expert segment as 4 dispatches in a
+    /// single command buffer (grouped gateup -> grouped down -> fma0
+    /// combine -> stock ResNorm [+ lm head on the last layer]) instead
+    /// of the generic ~34-op list. Routing stays on the CPU (identical
+    /// selection); ids/weights are host-written into plan.bids /
+    /// plan.bscales before the commit. Per-row math is bit-identical
+    /// to the generic path (see core.rs mxfp4_grp_src).
+    fn encode_experts_grouped(&mut self, li: usize, selected: &[(usize, f32)], last: bool) -> bool {
+        let plan = self.moe.as_ref().expect("grouped MoE");
+        let layer = &plan.layers[li];
+        let k = selected.len();
+        if k == 0 || k > 8 {
+            return false;
+        }
+        let hidden = self.cfg.hidden;
+        let ff = plan.ff;
+        let eps = self.cfg.eps;
+        let (gate, up, down) = (layer.gate, layer.up, layer.down);
+        let (gb, ub, db) = (layer.gate_bias, layer.up_bias, layer.down_bias);
+        let (bids, bscales, bslotm, bsloto, bacc, bx, bh) =
+            (plan.bids, plan.bscales, plan.bslotm, plan.bsloto, plan.bacc, plan.bx, plan.bh);
+        let wnext = layer.next_norm;
+        let lm = if last { Some(plan.lm.clone()) } else { None };
+        let mut ids = [0f32; 8];
+        let mut ws = [0f32; 8];
+        for (i, &(id, w)) in selected.iter().enumerate() {
+            ids[i] = f32::from_bits(id as u32);
+            ws[i] = w;
+        }
+        self.rt.write_act(bids, &ids[..k]);
+        self.rt.write_act(bscales, &ws[..k]);
+        let pos = self.pos;
+        let rt = &mut self.rt;
+        let kv = &self.kv;
+        rt.submit_encoder(|runtime, enc| {
+            assert!(
+                runtime.encode_mxfp4_gateup(enc, &gate, &up, gb.as_ref(), ub.as_ref(), bids, bh, bslotm, ff, hidden, k),
+                "grouped gateup encode failed"
+            );
+            assert!(
+                runtime.encode_mxfp4_down(enc, &down, db.as_ref(), bids, bslotm, bsloto, hidden, ff, k),
+                "grouped down encode failed"
+            );
+            runtime.encode_moe_fma0(enc, bacc, bsloto, bscales, hidden, k);
+            runtime.encode_op(
+                enc,
+                &Op::ResNorm { bf: bacc, bx, bh, wnext, n: hidden, eps },
+                kv,
+                pos,
+            );
+            if let Some(lm) = &lm {
+                runtime.encode_op(enc, lm, kv, pos);
+            }
+        })
+    }
+
     /// Attention, then only the router's top-k experts. Leaves logits in `graph.logits`.
     #[cfg(not(target_os = "macos"))]
     fn forward_moe(&mut self, _tok: u32) {
@@ -2032,21 +2129,51 @@ impl GgufLlm {
             !crate::keel::q6k_repack_enabled(),
             "UNDERKEEL_Q6K_REPACK requires the fused MoE path (graph fallback reads stock layout)"
         );
+        // PHASE26: grouped MXFP4 expert path (env-gated; see
+        // moe_grouped_ok). Falls back per-layer if an encode declines.
+        let grouped = self.moe_grouped_ok();
         let n_layers = self.moe.as_ref().expect("MoE forward").layers.len();
         let pos = self.pos;
+        // PHASE26 (harness-only, default off): segment pricing for the
+        // generic MoE path. UNDERKEEL_GPTOSS_SKIP=experts|attn|route
+        // (comma list) drops a segment for timing bounds (output is
+        // garbage under any skip); UNDERKEEL_GPTOSS_TIMING=1 accumulates
+        // per-phase wall time (each encode_segment call includes its
+        // wait_until_completed) and prints per-token averages every 64
+        // tokens to stderr.
+        static P26SKIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static P26TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let p26skip = P26SKIP.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_SKIP").unwrap_or_default()).as_str();
+        let p26timing = *P26TIMING.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_TIMING").map(|v| v == "1").unwrap_or(false));
+        static P26A: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static P26R: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static P26E: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static P26N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        use std::sync::atomic::Ordering::Relaxed as P26O;
+        let p26_has = |name: &str| p26skip.split(',').any(|s| s == name);
         for li in 0..n_layers {
             let (lo, hi) = {
                 let layer = &self.moe.as_ref().unwrap().layers[li];
                 (layer.ops_lo, layer.ops_hi)
             };
             let seg = self.graph.ops[lo..hi].to_vec();
-            let ok = if li == 0 {
+            let p26t0 = std::time::Instant::now();
+            let ok = if p26_has("attn") {
+                true
+            } else if li == 0 {
                 self.rt.encode_embed_ops(&self.graph, &self.kv, pos, tok, &seg)
             } else {
                 self.rt.encode_segment(&seg, &self.kv, pos)
             };
             assert!(ok, "MoE attention segment {li} failed");
-            let selected = self.route_layer(li);
+            if p26timing { P26A.fetch_add(p26t0.elapsed().as_nanos() as u64, P26O); }
+            let p26t1 = std::time::Instant::now();
+            let selected = if p26_has("route") {
+                vec![(0usize, 0.25f32), (1, 0.25), (2, 0.25), (3, 0.25)]
+            } else {
+                self.route_layer(li)
+            };
+            if p26timing { P26R.fetch_add(p26t1.elapsed().as_nanos() as u64, P26O); }
             // GPT-OSS gate debugging (harness-only): UNDERKEEL_RESID_DUMP
             // writes the post-attention residual (== llama ffn_inp-{li})
             // for position 0, one 2880-f32 row per layer, in layer order.
@@ -2083,11 +2210,30 @@ impl GgufLlm {
                 let _ = writeln!(g, "{} {} {} {}", pos, li, ids.join(","), ws.join(" "));
                 let _ = g.flush();
             }
-            let expert_ops = self.expert_ops(li, &selected, li + 1 == n_layers);
-            assert!(
-                self.rt.encode_segment(&expert_ops, &self.kv, pos),
-                "MoE expert segment {li} failed"
-            );
+            let p26t2 = std::time::Instant::now();
+            if !p26_has("experts") {
+                let grouped_done = grouped
+                    && self.encode_experts_grouped(li, &selected, li + 1 == n_layers);
+                if !grouped_done {
+                    let expert_ops = self.expert_ops(li, &selected, li + 1 == n_layers);
+                    assert!(
+                        self.rt.encode_segment(&expert_ops, &self.kv, pos),
+                        "MoE expert segment {li} failed"
+                    );
+                }
+            }
+            if p26timing {
+                P26E.fetch_add(p26t2.elapsed().as_nanos() as u64, P26O);
+                let n = P26N.fetch_add(1, P26O) + 1;
+                if n % (64 * n_layers as u64) == 0 {
+                    let (a, r, e) = (P26A.load(P26O), P26R.load(P26O), P26E.load(P26O));
+                    eprintln!(
+                        "P26TIMING n={n} per-token ms: attn={:.3} route={:.3} experts={:.3} accounted={:.3}",
+                        a as f64 / 64e6, r as f64 / 64e6, e as f64 / 64e6, (a + r + e) as f64 / 64e6
+                    );
+                    P26A.store(0, P26O); P26R.store(0, P26O); P26E.store(0, P26O);
+                }
+            }
         }
     }
 
@@ -2206,7 +2352,13 @@ impl GgufLlm {
             eps: self.cfg.eps,
         });
         if last {
-            ops.push(plan.lm.clone());
+            // PHASE26 pricing arm: UNDERKEEL_GPTOSS_SKIP=head drops the
+            // lm_head matvec from the last layer's expert segment.
+            static P26SKIP2: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let sk = P26SKIP2.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_SKIP").unwrap_or_default()).as_str();
+            if !sk.split(',').any(|s| s == "head") {
+                ops.push(plan.lm.clone());
+            }
         }
         ops
     }

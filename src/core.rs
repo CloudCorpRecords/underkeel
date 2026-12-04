@@ -5767,6 +5767,7 @@ pub struct Runtime {
     keel_q5k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_q8_0_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_mxfp4_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_mxfp4_grp_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize, u8), ComputePipelineState>>, // PHASE26: grouped MXFP4 MoE (rows, cols, nsg, nr, kind 0=gateup 1=down)
     keel_q8_0_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_f16_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_f16_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
@@ -5961,6 +5962,193 @@ fn indexed_expert_msl_gsw(src: String, stride: u64, rows: u64, x_stride: u64, sl
     );
     src.replacen(needle, &insert, 1)
 }
+
+/// PHASE26: geometry for the grouped MXFP4 MoE kernels (simdgroups per
+/// threadgroup, rows per simdgroup). UNDERKEEL_MXFP4_GEO="nsg,nr"
+/// overrides the (4, 4) default for the lever-2 screen. Per-row math is
+/// independent of (nsg, nr) — see mxfp4_grp_src.
+pub(crate) fn mxfp4_grp_geo() -> (usize, usize) {
+    static G: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *G.get_or_init(|| {
+        let raw = std::env::var("UNDERKEEL_MXFP4_GEO").unwrap_or_default();
+        let mut it = raw.split(',').filter_map(|s| s.trim().parse::<usize>().ok());
+        match (it.next(), it.next()) {
+            (Some(a), Some(b)) if (1..=8).contains(&a) && (1..=16).contains(&b) => (a, b),
+            _ => (4, 4),
+        }
+    })
+}
+
+/// PHASE26: MSL for the grouped MXFP4 MoE kernels. kind 0 = gateup
+/// (dual matrix + biases + clamped SwigluOAI), kind 1 = down (single
+/// matrix + bias, slot-strided x/y). The accumulation body is a
+/// line-mirror of keel's msl_mxfp4: lane>>2 block stride 8, 4 lanes per
+/// block, per-row simd_sum — bit-identical per-row results.
+fn mxfp4_grp_src(rows: usize, cols: usize, nsg: usize, nr: usize, kind: u8) -> String {
+    let nb = cols / 32;
+    let row_bytes = nb * 17;
+    let tab = r#"inline float keel_mxfp4_tab(uint nib) {
+    uint m = nib & 7u;
+    float v = m <= 4u ? float(m) : (m == 5u ? 6.0f : (m == 6u ? 8.0f : 12.0f));
+    return (nib & 8u) != 0u ? -v : v;
+}
+"#;
+    // Per-row body for one matrix whose row-block base is `rows_v`
+    // (a device uchar* at first_row), accumulating into sum{sfx}{r}.
+    let row_body = |rows_v: &str, sfx: &str| -> String {
+        let mut s = String::new();
+        for r in 0..nr {
+            s.push_str(&format!(
+                r#"        {{
+            device const uchar* rb = {rows_v} + {r}ul * {row_bytes}ul + ulong(b) * 17ul;
+            uint e = rb[0];
+            float d = e < 2u ? as_type<float>(0x00200000u << e) : as_type<float>((e - 1u) << 23u);
+            packed_uchar4 q0 = *(device const packed_uchar4*)(rb + 1u + qoff);
+            packed_uchar4 q1 = *(device const packed_uchar4*)(rb + 5u + qoff);
+            float4 t0 = float4(keel_mxfp4_tab((uint(q0.x) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.y) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.z) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.w) >> qsh) & 0xFu));
+            float4 t1 = float4(keel_mxfp4_tab((uint(q1.x) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.y) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.z) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.w) >> qsh) & 0xFu));
+            sum{sfx}{r} += d * (dot(t0, x0) + dot(t1, x1));
+        }}
+"#
+            ));
+        }
+        s
+    };
+    let sums_decl = |sfx: &str| -> String {
+        let parts: Vec<String> = (0..nr).map(|r| format!("sum{sfx}{r} = 0.0f")).collect();
+        format!("    float {};\n", parts.join(", "))
+    };
+    let simd_sums = |sfx: &str| -> String {
+        (0..nr)
+            .map(|r| format!("    float t{sfx}{r} = simd_sum(sum{sfx}{r});\n"))
+            .collect()
+    };
+    if kind == 0 {
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+{tab}// Keel MXFP4 grouped gate+up (PHASE26): slot-major grid over the
+// selected experts; per-row accumulation identical to msl_mxfp4.
+// y[slot] = SwigluOAI(gate_e . x + gbias_e, up_e . x + ubias_e).
+struct GrpP {{ uint groups; uint has_gb; uint has_ub; }};
+kernel void keel_mxfp4_gateup(
+    device const uchar* wg [[buffer(0)]],
+    device const uchar* wu [[buffer(1)]],
+    device const float* x [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    device const uint* eid [[buffer(4)]],
+    device const float* gb [[buffer(5)]],
+    device const float* ub [[buffer(6)]],
+    constant GrpP& prm [[buffer(7)]],
+    uint tg_lin [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint slot = tg_lin / prm.groups;
+    const uint tg = tg_lin - slot * prm.groups;
+    const uint e = eid[slot];
+    device const uchar* wgs = wg + ulong(e) * {erows}ul;
+    device const uchar* wus = wu + ulong(e) * {erows}ul;
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 3u;
+    const uint qoff = il & 15u;
+    const uint qsh = il >= 16u ? 4u : 0u;
+    device const uchar* rows_g = wgs + ulong(first_row) * {row_bytes}ul;
+    device const uchar* rows_u = wus + ulong(first_row) * {row_bytes}ul;
+{sg_decl}{su_decl}    for (uint b = ix; b < {nb}u; b += 8u) {{
+        device const float* xb = x + b * 32u + il;
+        float4 x0 = *(device const float4*)(xb);
+        float4 x1 = *(device const float4*)(xb + 4u);
+{body_g}{body_u}    }}
+{simd_g}{simd_u}    if (lane == 0u) {{
+{writes}    }}
+}}
+"#,
+            tab = tab,
+            erows = rows * row_bytes,
+            nsg = nsg,
+            nr = nr,
+            row_bytes = row_bytes,
+            nb = nb,
+            sg_decl = sums_decl("g"),
+            su_decl = sums_decl("u"),
+            body_g = row_body("rows_g", "g"),
+            body_u = row_body("rows_u", "u"),
+            simd_g = simd_sums("g"),
+            simd_u = simd_sums("u"),
+            writes = (0..nr)
+                .map(|r| format!(
+                    "        {{ uint row = first_row + {r}u; float gv = tg{r} + (prm.has_gb ? gb[ulong(e) * {rows}u + row] : 0.0f); float uv = tu{r} + (prm.has_ub ? ub[ulong(e) * {rows}u + row] : 0.0f); float xx = min(gv, 7.0f); float yy = clamp(uv, -7.0f, 7.0f); y[ulong(slot) * {rows}u + row] = (xx / (1.0f + exp(-1.702f * xx))) * (yy + 1.0f); }}\n",
+                    rows = rows
+                ))
+                .collect::<String>()
+        )
+    } else {
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+{tab}// Keel MXFP4 grouped down (PHASE26): slot-major grid; x/y are
+// slot-strided (x = slot_m, y = slot_o). y[slot] = down_e . x[slot]
+// + dbias_e.
+struct GrpP {{ uint groups; uint has_b; uint pad; }};
+kernel void keel_mxfp4_down(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    device const uint* eid [[buffer(3)]],
+    device const float* db [[buffer(4)]],
+    constant GrpP& prm [[buffer(5)]],
+    uint tg_lin [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint slot = tg_lin / prm.groups;
+    const uint tg = tg_lin - slot * prm.groups;
+    const uint e = eid[slot];
+    device const uchar* ws = w + ulong(e) * {erows}ul;
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 3u;
+    const uint qoff = il & 15u;
+    const uint qsh = il >= 16u ? 4u : 0u;
+    device const uchar* rows_w = ws + ulong(first_row) * {row_bytes}ul;
+    device const float* xs = x + ulong(slot) * {cols}u;
+{s_decl}    for (uint b = ix; b < {nb}u; b += 8u) {{
+        device const float* xb = xs + b * 32u + il;
+        float4 x0 = *(device const float4*)(xb);
+        float4 x1 = *(device const float4*)(xb + 4u);
+{body}    }}
+{simd}    if (lane == 0u) {{
+{writes}    }}
+}}
+"#,
+            tab = tab,
+            erows = rows * row_bytes,
+            nsg = nsg,
+            nr = nr,
+            row_bytes = row_bytes,
+            nb = nb,
+            cols = cols,
+            s_decl = sums_decl(""),
+            body = row_body("rows_w", ""),
+            simd = simd_sums(""),
+            writes = (0..nr)
+                .map(|r| format!(
+                    "        {{ uint row = first_row + {r}u; y[ulong(slot) * {rows}u + row] = t{r} + (prm.has_b ? db[ulong(e) * {rows}u + row] : 0.0f); }}\n",
+                    rows = rows
+                ))
+                .collect::<String>()
+        )
+    }
+}
+
 
 #[cfg(target_os = "macos")]
 fn pipe(device: &Device, lib_src: &str, func: &str) -> Result<ComputePipelineState, String> {
@@ -7099,6 +7287,7 @@ impl Runtime {
             keel_q5k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q8_0_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_mxfp4_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_mxfp4_grp_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q8_0_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_f16_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_f16_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -10643,6 +10832,115 @@ impl Runtime {
             MTLSize { width: threads as u64, height: 1, depth: 1 },
         );
     }
+    // PHASE26: grouped MXFP4 MoE kernels (gpt-oss Milestone B lever 1).
+    // One dispatch covers all k selected experts of a layer: threadgroup
+    // tg_lin maps to (slot = tg_lin / groups, tg = tg_lin % groups) and
+    // the slot's expert row-block base is eid[slot] * rows * row_bytes
+    // into the stacked expert tensor. The per-row accumulation mirrors
+    // keel's msl_mxfp4 EXACTLY (same block stride-8 lane split, same
+    // simd_sum tree), so per-row results are bit-identical to the plain
+    // per-expert matvecs; geometry (nsg, nr) does not change per-row
+    // math. gateup fuses the gate/up bias adds and the clamped
+    // SwigluOAI activation (the exact silu_mul_oai_g formula); down
+    // fuses the down bias add. Bias adds happen at the same point as
+    // the generic path's separate AddBias ops (on the rounded matvec
+    // output, before activation / combine).
+    fn mxfp4_grp_pipe(&self, rows: usize, cols: usize, nsg: usize, nr: usize, kind: u8) -> ComputePipelineState {
+        let key = (rows, cols, nsg, nr, kind);
+        if let Some(p) = self.keel_mxfp4_grp_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = mxfp4_grp_src(rows, cols, nsg, nr, kind);
+        let name = if kind == 0 { "keel_mxfp4_gateup" } else { "keel_mxfp4_down" };
+        let p = pipe(&self.device, &src, name).expect("mxfp4 grouped pipeline");
+        self.keel_mxfp4_grp_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mxfp4_gateup(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate: &TensorRef,
+        up: &TensorRef,
+        gate_bias: Option<&TensorRef>,
+        up_bias: Option<&TensorRef>,
+        ids: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+    ) -> bool {
+        let (nsg, nr) = mxfp4_grp_geo();
+        if rows % (nsg * nr) != 0 || cols % 32 != 0 || k == 0 || k > 8 {
+            return false;
+        }
+        #[repr(C)]
+        struct GrpP { groups: u32, b0: u32, b1: u32 }
+        let groups = rows / (nsg * nr);
+        let prm = GrpP {
+            groups: groups as u32,
+            b0: gate_bias.is_some() as u32,
+            b1: up_bias.is_some() as u32,
+        };
+        let pipe = self.mxfp4_grp_pipe(rows, cols, nsg, nr, 0);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(arena), gate.off);
+        enc.set_buffer(1, Some(arena), up.off);
+        enc.set_buffer(2, Some(act), x);
+        enc.set_buffer(3, Some(act), y);
+        enc.set_buffer(4, Some(act), ids);
+        enc.set_buffer(5, Some(arena), gate_bias.map(|b| b.off).unwrap_or(0));
+        enc.set_buffer(6, Some(arena), up_bias.map(|b| b.off).unwrap_or(0));
+        enc.set_bytes(7, std::mem::size_of::<GrpP>() as u64, &prm as *const GrpP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: (nsg * 32) as u64, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mxfp4_down(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        down: &TensorRef,
+        down_bias: Option<&TensorRef>,
+        ids: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+    ) -> bool {
+        let (nsg, nr) = mxfp4_grp_geo();
+        if rows % (nsg * nr) != 0 || cols % 32 != 0 || k == 0 || k > 8 {
+            return false;
+        }
+        #[repr(C)]
+        struct GrpP { groups: u32, b0: u32, b1: u32 }
+        let groups = rows / (nsg * nr);
+        let prm = GrpP { groups: groups as u32, b0: down_bias.is_some() as u32, b1: 0 };
+        let pipe = self.mxfp4_grp_pipe(rows, cols, nsg, nr, 1);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(arena), down.off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids);
+        enc.set_buffer(4, Some(arena), down_bias.map(|b| b.off).unwrap_or(0));
+        enc.set_bytes(5, std::mem::size_of::<GrpP>() as u64, &prm as *const GrpP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: (nsg * 32) as u64, height: 1, depth: 1 },
+        );
+        true
+    }
+
     // ROUND7 (copy-only): indexed-expert variant of the gemma Q6_K v5
     // matvec (ggml geometry, float4 x loads), env UNDERKEEL_Q6V5_IDX=1.
     // Same slot semantics as indexed_expert_msl: slot = tg_lin / groups,
