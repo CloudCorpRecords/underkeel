@@ -804,6 +804,18 @@ impl UnderkeelEngine {
         if attn_gate {
             crate::gguf_llm::set_attn_fa2_override(0);
         }
+        // PHASE39: hybrid expert split gate mode (env
+        // UNDERKEEL_FAGATE_P39) - record and control under the
+        // fully bit-exact class (FA2 attention off, grouped expert
+        // GEMM off, hybrid off); arms then run the promoted
+        // defaults (ATTN on, EXPERT on) with the hybrid off
+        // (control) and on (candidate) against that reference.
+        let p39_gate = std::env::var("UNDERKEEL_FAGATE_P39").is_ok_and(|v| v != "0");
+        if p39_gate {
+            crate::gguf_llm::set_attn_fa2_override(0);
+            crate::gguf_llm::set_expert_gemm_override(0);
+            crate::gguf_llm::set_p39_hybrid_override(0);
+        }
         // Phase A — record under stock (f32 KV, FA off).
         llm.set_fa_decode(false);
         llm.set_kv_fmt(KvFmt::F32);
@@ -1220,6 +1232,118 @@ impl UnderkeelEngine {
                 }
             }
             crate::gguf_llm::set_attn_fa2_override(-1);
+        }
+        if p39_gate {
+            // PHASE39 P39 arms: control (override off — the
+            // instrument check, must read exact 0) and candidate
+            // (override on), full per-stream distribution, same
+            // bars as the IDX3 gate. Then a fresh-chain arm: the
+            // candidate generates its OWN greedy chain per prompt
+            // (not teacher-forced) and the first divergence from
+            // the recorded stock chain is reported — this answers
+            // the generation-identity question directly.
+            for (name, ov) in [("control (P39 off)", 0i32), ("candidate (P39 on)", 1i32)] {
+                crate::gguf_llm::set_attn_fa2_override(1);
+                crate::gguf_llm::set_expert_gemm_override(1);
+                crate::gguf_llm::set_p39_hybrid_override(ov);
+                llm.set_fa_decode(false);
+                llm.set_kv_fmt(KvFmt::F32);
+                let mut tot_pos = 0usize;
+                let mut tot_agree = 0usize;
+                let mut sum_kl_rc = 0f64;
+                let mut sum_kl_cr = 0f64;
+                let mut max_kl_rc = 0f64;
+                let mut max_dlogit = 0f32;
+                for (prompt, inputs, rows) in &chains {
+                    llm.reset();
+                    llm.prefill(&prompt[..prompt.len() - 1], true);
+                    let mut p_agree = 0usize;
+                    let mut p_kl_rc = 0f64;
+                    let mut p_kl_cr = 0f64;
+                    let mut p_max_kl = 0f64;
+                    for i in 0..gen {
+                        let l = llm.forward_logits(inputs[i]);
+                        let sr = &rows[i];
+                        if argmax(sr) == argmax(l) {
+                            p_agree += 1;
+                        }
+                        let k_rc = kl_psq(sr, l);
+                        let k_cr = kl_psq(l, sr);
+                        p_kl_rc += k_rc;
+                        p_kl_cr += k_cr;
+                        if k_rc > p_max_kl {
+                            p_max_kl = k_rc;
+                        }
+                        for t in 0..sr.len() {
+                            let d = (sr[t] - l[t]).abs();
+                            if d > max_dlogit {
+                                max_dlogit = d;
+                            }
+                        }
+                    }
+                    let pn = gen as f64;
+                    println!(
+                        "fagate P39 {name} stream prompt_len={}: positions={gen} agree={p_agree} ({:.4}%) meanKL(ref||cfg)={:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={:.3e}",
+                        prompt.len(),
+                        100.0 * p_agree as f64 / pn,
+                        p_kl_rc / pn,
+                        p_kl_cr / pn,
+                        p_max_kl,
+                    );
+                    tot_pos += gen;
+                    tot_agree += p_agree;
+                    sum_kl_rc += p_kl_rc;
+                    sum_kl_cr += p_kl_cr;
+                    if p_max_kl > max_kl_rc {
+                        max_kl_rc = p_max_kl;
+                    }
+                }
+                let n = tot_pos.max(1) as f64;
+                let agree_pct = 100.0 * tot_agree as f64 / n;
+                let mean_kl = sum_kl_rc / n;
+                let verdict = if agree_pct >= 99.9 && mean_kl <= 1e-4 {
+                    "GATE PASS"
+                } else {
+                    "GATE FAIL"
+                };
+                println!(
+                    "fagate P39 CONFIG {name}: positions={tot_pos} agree={tot_agree} ({agree_pct:.4}%) meanKL(ref||cfg)={mean_kl:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={max_kl_rc:.3e} max|dlogit|={max_dlogit:.6} -> {verdict}",
+                    sum_kl_cr / n
+                );
+            }
+            // Fresh-chain divergence under the candidate.
+            crate::gguf_llm::set_attn_fa2_override(1);
+            crate::gguf_llm::set_expert_gemm_override(1);
+            crate::gguf_llm::set_p39_hybrid_override(1);
+            llm.set_fa_decode(false);
+            llm.set_kv_fmt(KvFmt::F32);
+            for (prompt, inputs, _rows) in &chains {
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                let mut cur = *prompt.last().expect("prompt");
+                let mut first_div: Option<usize> = None;
+                for i in 0..gen {
+                    let l = llm.forward_logits(cur);
+                    let next = argmax(l);
+                    if next != inputs[i + 1] && first_div.is_none() {
+                        first_div = Some(i);
+                    }
+                    cur = next;
+                }
+                match first_div {
+                    None => println!(
+                        "fagate P39 fresh-chain prompt_len={}: IDENTICAL over {gen} tokens",
+                        prompt.len()
+                    ),
+                    Some(d) => println!(
+                        "fagate P39 fresh-chain prompt_len={}: first divergence at generated position {d} of {gen}",
+                        prompt.len()
+                    ),
+                }
+            }
+            crate::gguf_llm::set_attn_fa2_override(-1);
+            crate::gguf_llm::set_expert_gemm_override(-1);
+            crate::gguf_llm::set_p39_hybrid_override(-1);
         }
         let configs: [(&str, KvFmt, bool); 4] = [
             ("control (f32, FA off)", KvFmt::F32, false),

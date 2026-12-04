@@ -59,6 +59,19 @@ pub fn expert_gemm_override() -> i32 {
     EXPERT_GEMM_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// PHASE39: in-process override for the hybrid expert split gate
+/// (-1 = unset, 0 = forced off, 1 = forced on).
+static P39_HYBRID_OVERRIDE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_p39_hybrid_override(v: i32) {
+    P39_HYBRID_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn p39_hybrid_override() -> i32 {
+    P39_HYBRID_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// PHASE38: in-process override for the FA2-MMA prefill attention
 /// gate harness (-1 = env decides, 0 = forced off, 1 = forced on).
 static ATTN_FA2_OVERRIDE: std::sync::atomic::AtomicI32 =
@@ -399,6 +412,7 @@ fn moe_group_rows(
     peid: Act,
     rt: &Runtime,
     groups: &mut Vec<(usize, usize, usize)>,
+    split_t: usize,
 ) -> usize {
     let mut counts = vec![0usize; n_expert];
     for t in 0..t_n {
@@ -411,16 +425,29 @@ fn moe_group_rows(
     }
     let mut starts = vec![0usize; n_expert];
     let mut r = 0usize;
-    for e in 0..n_expert {
-        starts[e] = r;
-        let mut rem = counts[e];
-        while rem > 0 {
-            let (consume, rows) = moe_batch_chunk(rem);
-            r += rows;
-            rem -= consume;
-        }
-        if counts[e] > 0 {
-            groups.push((e, starts[e], counts[e]));
+    // PHASE39: with split_t > 0 the experts whose bucket count is
+    // below split_t are packed FIRST (pass 0), the rest in pass 1;
+    // the hybrid stage split keys off that order. split_t == 0
+    // makes every expert "big", so pass 0 is empty and the layout
+    // is the stock expert order, byte for byte.
+    for pass in 0..2usize {
+        for e in 0..n_expert {
+            let c = counts[e];
+            if c == 0 {
+                continue;
+            }
+            let small = c < split_t;
+            if (pass == 0) != small {
+                continue;
+            }
+            starts[e] = r;
+            let mut rem = c;
+            while rem > 0 {
+                let (consume, rows) = moe_batch_chunk(rem);
+                r += rows;
+                rem -= consume;
+            }
+            groups.push((e, starts[e], c));
         }
     }
     let rows_used = r;
@@ -2835,6 +2862,24 @@ impl GgufLlm {
             1 => true,
             _ => std::env::var("UNDERKEEL_EXPERT_GEMM").map(|v| v != "0").unwrap_or(true),
         };
+        // PHASE39: hybrid expert split — buckets below the
+        // threshold run the indexed stage instead of the grouped
+        // GEMM (their 64-wide token tiles are mostly pad: measured
+        // fill 0.52-0.57 steady, 0.29 on the cold chunk; the
+        // indexed stage's per-row cost crosses the grouped
+        // padded-row cost at bucket ~18). Off by default until
+        // gated + formal-proven; the fagate override wins over
+        // the env. Threshold: UNDERKEEL_P39_HYBRID_T.
+        let p39_hybrid = match p39_hybrid_override() {
+            0 => false,
+            1 => true,
+            _ => std::env::var("UNDERKEEL_P39_HYBRID").map(|v| v != "0").unwrap_or(false),
+        };
+        let p39_t: usize = std::env::var("UNDERKEEL_P39_HYBRID_T")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(24);
+        let split_t = if p39_hybrid { p39_t } else { 0 };
         // PHASE38 pricing arms (TIMING ONLY - outputs are garbage;
         // for submitA stage bounds in a pricing run, never a config):
         // skip the Attn dispatch / the StdPrep dispatch in submitA.
@@ -3100,7 +3145,7 @@ impl GgufLlm {
                 // CPU grouping (submit_encoder has waited, ids are final).
                 rt.read_act(plan.pbids, &mut ids_f);
                 groups.clear();
-                let rows_used = moe_group_rows(&ids_f, t_n, k, n_expert, plan.pidx, plan.pslotrow, plan.peid, rt, &mut groups);
+                let rows_used = moe_group_rows(&ids_f, t_n, k, n_expert, plan.pidx, plan.pslotrow, plan.peid, rt, &mut groups, split_t);
                 if p37_stats {
                     p37_counts.extend(groups.iter().map(|&(_, _, c)| c));
                 }
@@ -3118,6 +3163,27 @@ impl GgufLlm {
                 if dbg_t { t_g += t0.elapsed().as_secs_f64(); }
                 let t0 = std::time::Instant::now();
                 let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
+                // PHASE39: the small groups are the prefix of the
+                // (possibly reordered) groups vec; small_rows is
+                // the first big group's start (rows are packed
+                // small-first when split_t > 0).
+                let n_small = if split_t > 0 {
+                    groups.iter().take_while(|&&(_, _, c)| c < split_t).count()
+                } else {
+                    0
+                };
+                let small_rows = if n_small == 0 {
+                    0
+                } else if n_small < groups.len() {
+                    groups[n_small].1
+                } else {
+                    rows_used
+                };
+                let max_cnt_big = groups[n_small..]
+                    .iter()
+                    .map(|&(_, _, c)| c)
+                    .max()
+                    .unwrap_or(0);
                 let skip_exp = std::env::var("UNDERKEEL_R9_SKIP_EXPERTS").is_ok();
                 rt.submit_encoder(|runtime, enc| {
                     runtime.encode_gather_rows(enc, plan.bh, plan.pidx, plan.pgx, rows_used, hidden);
@@ -3158,10 +3224,30 @@ impl GgufLlm {
                         // stage that declines (format/shape/scratch)
                         // falls back to the indexed stage below for
                         // the whole projection set.
-                        let p37_gu = p37_expert_gemm
-                            && runtime.encode_expert_grouped_gemm_pair(enc, layer.gate, layer.up, plan.pgroups, plan.pgx, plan.pgg, plan.pgu, ff, hidden, groups.len(), rows_used, max_cnt);
+                        // PHASE39: hybrid split — the grouped GEMM
+                        // covers the big buckets only (descriptors
+                        // offset by n_small); small buckets take
+                        // the indexed stage below.
+                        let hyb = p39_hybrid && p37_expert_gemm && n_small > 0
+                            && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K;
+                        let p37_gu = if hyb {
+                            runtime.encode_expert_grouped_gemm_pair(enc, layer.gate, layer.up, plan.pgroups + (n_small * 12) as u64, plan.pgx, plan.pgg, plan.pgu, ff, hidden, groups.len() - n_small, rows_used, max_cnt_big)
+                        } else {
+                            p37_expert_gemm
+                                && runtime.encode_expert_grouped_gemm_pair(enc, layer.gate, layer.up, plan.pgroups, plan.pgx, plan.pgg, plan.pgu, ff, hidden, groups.len(), rows_used, max_cnt)
+                        };
                         if p37_gu {
-                            runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
+                            if hyb {
+                                // Big rows [small_rows, rows_used):
+                                // stock silu over that range only.
+                                runtime.encode_moe_silu(enc, plan.pgg + (small_rows * ff * 4) as u64, plan.pgu + (small_rows * ff * 4) as u64, plan.pgm + (small_rows * ff * 4) as u64, ff, rows_used - small_rows);
+                                // Small rows [0, small_rows): fused
+                                // indexed gate+up+SiLU (ROUND9c dual
+                                // kernel, the pre-Phase-37 stage).
+                                runtime.encode_q4k_dual_b(enc, layer.gate.off, layer.up.off, plan.peid, plan.pgx, plan.pgm, ff, hidden, small_rows, hidden as u64);
+                            } else {
+                                runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
+                            }
                         } else if r10_grouped && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K {
                             // ROUND10: grouped-tile gate and up (weight
                             // blocks dequantized once per 4 same-expert
@@ -3178,9 +3264,29 @@ impl GgufLlm {
                             // dispatch (dual kernel, strided x).
                             runtime.encode_q4k_dual_b(enc, layer.gate.off, layer.up.off, plan.peid, plan.pgx, plan.pgm, ff, hidden, rows_used, hidden as u64);
                         }
-                        let p37_down = p37_gu
-                            && runtime.encode_expert_grouped_gemm(enc, layer.down, plan.pgroups, plan.pgm, plan.pgo, hidden, ff, 0.0, groups.len(), rows_used, max_cnt);
-                        if !p37_down {
+                        let p37_down = if hyb {
+                            p37_gu && runtime.encode_expert_grouped_gemm(enc, layer.down, plan.pgroups + (n_small * 12) as u64, plan.pgm, plan.pgo, hidden, ff, 0.0, groups.len() - n_small, rows_used, max_cnt_big)
+                        } else {
+                            p37_gu && runtime.encode_expert_grouped_gemm(enc, layer.down, plan.pgroups, plan.pgm, plan.pgo, hidden, ff, 0.0, groups.len(), rows_used, max_cnt)
+                        };
+                        if p37_gu && hyb {
+                            // PHASE39: small rows always take the
+                            // indexed down in hybrid mode; if the
+                            // grouped down declined for the big
+                            // rows, they take it too (range-shifted).
+                            match layer.down.fmt {
+                                Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, small_rows, ff as u64),
+                                Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, small_rows, ff as u64, crate::keel::q6k_repack_enabled()),
+                                _ => unreachable!("down fmt escaped moe_fused_ok"),
+                            }
+                            if !p37_down {
+                                match layer.down.fmt {
+                                    Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid + (small_rows * 4) as u64, plan.pgm + (small_rows * ff * 4) as u64, plan.pgo + (small_rows * hidden * 4) as u64, hidden, ff, rows_used - small_rows, ff as u64),
+                                    Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid + (small_rows * 4) as u64, plan.pgm + (small_rows * ff * 4) as u64, plan.pgo + (small_rows * hidden * 4) as u64, hidden, ff, rows_used - small_rows, ff as u64, crate::keel::q6k_repack_enabled()),
+                                    _ => unreachable!("down fmt escaped moe_fused_ok"),
+                                }
+                            }
+                        } else if !p37_down {
                             match layer.down.fmt {
                                 Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64),
                                 Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64, crate::keel::q6k_repack_enabled()),
