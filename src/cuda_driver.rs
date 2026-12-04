@@ -18,6 +18,7 @@ pub type CUcontext = *mut c_void;
 pub type CUmodule = *mut c_void;
 pub type CUfunction = *mut c_void;
 pub type CUstream = *mut c_void;
+pub type CUevent = *mut c_void;
 pub type CUgraph = *mut c_void;
 pub type CUgraphExec = *mut c_void;
 
@@ -117,6 +118,7 @@ pub struct CudaApi {
     ) -> CUresult,
     pub cuModuleUnload: unsafe extern "C" fn(CUmodule) -> CUresult,
     pub cuModuleGetFunction: unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
+    pub cuFuncSetAttribute: unsafe extern "C" fn(CUfunction, c_int, c_int) -> CUresult,
     pub cuLaunchKernel: unsafe extern "C" fn(
         CUfunction,
         c_uint,
@@ -136,6 +138,10 @@ pub struct CudaApi {
     pub cuGraphLaunch: unsafe extern "C" fn(CUgraphExec, CUstream) -> CUresult,
     pub cuGraphExecDestroy: unsafe extern "C" fn(CUgraphExec) -> CUresult,
     pub cuGraphDestroy: unsafe extern "C" fn(CUgraph) -> CUresult,
+    pub cuEventCreate: unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult,
+    pub cuEventRecord: unsafe extern "C" fn(CUevent, CUstream) -> CUresult,
+    pub cuEventElapsedTime: unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> CUresult,
+    pub cuEventDestroy_v2: unsafe extern "C" fn(CUevent) -> CUresult,
 }
 
 unsafe impl Send for CudaApi {}
@@ -179,6 +185,7 @@ pub fn cuda_api() -> Option<&'static CudaApi> {
                 cuModuleLoadDataEx: load!(cuModuleLoadDataEx),
                 cuModuleUnload: load!(cuModuleUnload),
                 cuModuleGetFunction: load!(cuModuleGetFunction),
+                cuFuncSetAttribute: load!(cuFuncSetAttribute),
                 cuLaunchKernel: load!(cuLaunchKernel),
                 cuStreamBeginCapture_v2: load!(cuStreamBeginCapture_v2),
                 cuStreamEndCapture: load!(cuStreamEndCapture),
@@ -186,6 +193,10 @@ pub fn cuda_api() -> Option<&'static CudaApi> {
                 cuGraphLaunch: load!(cuGraphLaunch),
                 cuGraphExecDestroy: load!(cuGraphExecDestroy),
                 cuGraphDestroy: load!(cuGraphDestroy),
+                cuEventCreate: load!(cuEventCreate),
+                cuEventRecord: load!(cuEventRecord),
+                cuEventElapsedTime: load!(cuEventElapsedTime),
+                cuEventDestroy_v2: load!(cuEventDestroy_v2),
             };
             if (api.cuInit)(0) != CUDA_SUCCESS {
                 return None;

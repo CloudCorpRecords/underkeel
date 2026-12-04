@@ -4,3 +4,7 @@ npm/darwin-arm64/bin/underkeel
 desktop/dist/
 *.tgz
 .DS_Store
+
+# Local model weights (physical home in repo since 2026-12-02; never commit GGUFs)
+models/
+*.gguf

@@ -9,6 +9,12 @@ pub mod cuda_driver;
 pub mod cuda_ptx;
 #[cfg(not(target_os = "macos"))]
 pub mod cuda_ptx_mma;
+mod cuda_ptx_mma64;
+mod cuda_ptx_fa;
+mod cuda_ptx_mma64_q8;
+mod cuda_ptx_mma_fa;
+mod cuda_ptx_gemm_f16;
+mod cuda_ptx_gemm_f16_256;
 #[cfg(not(target_os = "macos"))]
 pub mod cuda_ptx_opt;
 pub mod engine;
