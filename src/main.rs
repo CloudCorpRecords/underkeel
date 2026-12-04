@@ -235,6 +235,80 @@ fn main() {
             }
             println!("Best decode throughput: {:.2} tok/s", best);
         }
+        "fagate" => {
+            // PHASE21 gate harness: decode-path KL gate (M2
+            // instrument). Records greedy chains under the stock
+            // config and replays them under the f16-KV and FA
+            // configs in-process. See engine.rs fa_gate_run.
+            if args.len() < 3 {
+                eprintln!("Usage: underkeel fagate <model> [--gen 448] [--short-len 128] [--short-n 4] [--long-lens 1024,2048]");
+                std::process::exit(1);
+            }
+            let model_spec = &args[2];
+            let mut gen = 448usize;
+            let mut short_len = 128usize;
+            let mut short_n = 4usize;
+            let mut long_lens: Vec<usize> = vec![1024, 2048];
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--gen" => { i += 1; gen = args[i].parse().expect("--gen"); }
+                    "--short-len" => { i += 1; short_len = args[i].parse().expect("--short-len"); }
+                    "--short-n" => { i += 1; short_n = args[i].parse().expect("--short-n"); }
+                    "--long-lens" => {
+                        i += 1;
+                        long_lens = args[i]
+                            .split(',')
+                            .map(|s| s.trim().parse().expect("--long-lens"))
+                            .collect();
+                    }
+                    other => { eprintln!("Unknown flag: {other}"); std::process::exit(1); }
+                }
+                i += 1;
+            }
+            let path = resolve_local(model_spec).unwrap_or_else(|| {
+                eprintln!("Model '{model_spec}' not found locally.");
+                std::process::exit(1);
+            });
+            let max_long = long_lens.iter().max().cloned().unwrap_or(short_len);
+            let max_ctx = (max_long + gen + 128).max(512);
+            let mut eng = UnderkeelEngine::load(&path, model_spec, max_ctx).expect("load model");
+            println!("Loaded {} (arch={})", eng.model_name, eng.arch);
+            let seeds = [
+                "The capital of France is",
+                "In a shocking turn of events, the committee announced",
+                "The history of the steam engine begins in the first century",
+                "The quick brown fox jumps over the lazy dog near the river bank",
+                "Scientists at the university published a study showing that",
+                "To make the sauce, first melt the butter in a large pan over medium heat",
+            ];
+            let mut prompts: Vec<Vec<u32>> = Vec::new();
+            let mut build = |seed_idx: usize, len: usize| {
+                let seed_ids = eng.tokenizer.encode(seeds[seed_idx % seeds.len()], true, true);
+                let mut ids = Vec::with_capacity(len);
+                while ids.len() < len {
+                    ids.push(seed_ids[ids.len() % seed_ids.len()]);
+                }
+                prompts.push(ids);
+            };
+            for s in 0..short_n {
+                build(s, short_len);
+            }
+            for (j, len) in long_lens.iter().enumerate() {
+                build(j + 2, *len);
+            }
+            let total = prompts.len() * gen;
+            println!(
+                "fagate: {} prompts x {} gen = {} positions (short {}x{}, long {:?})",
+                prompts.len(),
+                gen,
+                total,
+                short_n,
+                short_len,
+                long_lens
+            );
+            eng.fa_gate_run(&prompts, gen);
+        }
         "specverify" => {
             // SPEC-VERIFY M1 (prototype harness): env-gated end to end.
             if std::env::var("UNDERKEEL_SPEC_VERIFY").map(|v| v != "1").unwrap_or(true) {

@@ -1598,6 +1598,13 @@ impl GgufLlm {
         self.reset();
     }
 
+    /// PHASE21: toggle the KL-class flash-decode attention config
+    /// (UNDERKEEL_FA_DECODE). Default off; the stock path is
+    /// untouched when off.
+    pub fn set_fa_decode(&mut self, on: bool) {
+        self.rt.set_fa_decode(on);
+    }
+
     /// Ensure at least `needed` free KV slots remain by performing GPU RoPE-aware
     /// Attention-Sink KV shifting (preserving the first `n_keep` sink tokens).
     /// Returns the number of discarded tokens (`0` if no shift was needed).

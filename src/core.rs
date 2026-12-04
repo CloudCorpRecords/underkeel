@@ -2302,6 +2302,12 @@ struct Pipes {
     attn_splitk_p1: Option<ComputePipelineState>,
     attn_splitk_p1_f16: Option<ComputePipelineState>,
     attn_splitk_p1_q8: Option<ComputePipelineState>,
+    attn_fa_p1: Option<ComputePipelineState>,
+    attn_fa_p1_f16: Option<ComputePipelineState>,
+    attn_fa3_p1: Option<ComputePipelineState>,
+    attn_fa3_p1_f16: Option<ComputePipelineState>,
+    attn_fa3_direct: Option<ComputePipelineState>,
+    attn_fa3_direct_f16: Option<ComputePipelineState>,
     attn_splitk_p2: Option<ComputePipelineState>,
     attn_flash_b: Option<ComputePipelineState>,
     attn_flash_b_f16: Option<ComputePipelineState>,
@@ -3590,6 +3596,516 @@ kernel void attn_flash_b_f16(
     device float* os = out + ulong(bp) * prm.out_stride + ulong(head) * prm.hd;
     if (tid < prm.hd) os[tid] = acc0 * inv_l;
     if (tid + 256u < prm.hd) os[tid + 256u] = acc1 * inv_l;
+}
+
+
+// PHASE21: fused flash-style decode attention (KL-class config,
+// UNDERKEEL_FA_DECODE). One simdgroup per (head, split); each lane
+// owns hd/32 contiguous dims; K/V rows stream coalesced, one
+// position at a time, under an online (streaming) softmax — no
+// tile barriers, no score materialization, no per-position
+// threadgroup traffic. Writes the SAME partial contract as
+// attn_splitk_p1 (ml = (m, l); o = unnormalized acc per
+// (head, split) slot) so attn_splitk_p2 merges it unchanged.
+// Accumulation order differs from split-K by design: this path is
+// KL-class, never bit-exact, and exists only behind the Phase 21
+// gate (fagate). hd must be divisible by 32 (encoder-gated).
+kernel void attn_fa_p1(
+    device const float* q [[buffer(0)]],
+    device const float* kc [[buffer(1)]],
+    device const float* vc [[buffer(2)]],
+    device float2* ml_out [[buffer(3)]],
+    device float* o_out [[buffer(4)]],
+    constant SplitKP& prm [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, sp = tg.y;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint total_len = prm.npos - win_start;
+    uint chunk = (total_len + prm.n_splits - 1u) / prm.n_splits;
+    uint p_beg = win_start + sp * chunk;
+    uint p_end = min(p_beg + chunk, prm.npos);
+    uint slot = head * prm.n_splits + sp;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        // Fast path (the campaign models): 4 dims/lane, float4 rows.
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = p_beg; p < p_end; p++) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = *(device const float4*)(kc + ro);
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = *(device const float4*)(vc + ro);
+            acc = acc * alpha + w * v4;
+        }
+        if (lane == 0u) ml_out[slot] = float2(cur_m, cur_l);
+        *(device float4*)(o_out + ulong(slot) * prm.hd + lane * 4u) = acc;
+        return;
+    }
+    const uint D = prm.hd >> 5u;
+    const uint d0 = lane * D;
+    float qv[16];
+    float acc[16];
+    device const float* qs = q + ulong(head) * prm.hd + d0;
+    for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+    for (uint p = p_beg; p < p_end; p++) {
+        ulong ro = ulong(p) * qstride + kvh_off + d0;
+        device const float* kp = kc + ro;
+        float s = 0.0f;
+        for (uint j = 0u; j < D; j++) s += qv[j] * kp[j];
+        s = simd_sum(s) * prm.scale;
+        float nm = max(cur_m, s);
+        float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+        float w = exp(s - nm);
+        cur_l = cur_l * alpha + w;
+        cur_m = nm;
+        device const float* vp = vc + ro;
+        for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * vp[j];
+    }
+    if (lane == 0u) ml_out[slot] = float2(cur_m, cur_l);
+    device float* os = o_out + ulong(slot) * prm.hd + d0;
+    for (uint j = 0u; j < D; j++) os[j] = acc[j];
+}
+
+kernel void attn_fa_p1_f16(
+    device const float* q [[buffer(0)]],
+    device const half* kc [[buffer(1)]],
+    device const half* vc [[buffer(2)]],
+    device float2* ml_out [[buffer(3)]],
+    device float* o_out [[buffer(4)]],
+    constant SplitKP& prm [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, sp = tg.y;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint total_len = prm.npos - win_start;
+    uint chunk = (total_len + prm.n_splits - 1u) / prm.n_splits;
+    uint p_beg = win_start + sp * chunk;
+    uint p_end = min(p_beg + chunk, prm.npos);
+    uint slot = head * prm.n_splits + sp;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = p_beg; p < p_end; p++) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = float4(*(device const half4*)(kc + ro));
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = float4(*(device const half4*)(vc + ro));
+            acc = acc * alpha + w * v4;
+        }
+        if (lane == 0u) ml_out[slot] = float2(cur_m, cur_l);
+        *(device float4*)(o_out + ulong(slot) * prm.hd + lane * 4u) = acc;
+        return;
+    }
+    const uint D = prm.hd >> 5u;
+    const uint d0 = lane * D;
+    float qv[16];
+    float acc[16];
+    device const float* qs = q + ulong(head) * prm.hd + d0;
+    for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+    for (uint p = p_beg; p < p_end; p++) {
+        ulong ro = ulong(p) * qstride + kvh_off + d0;
+        device const half* kp = kc + ro;
+        float s = 0.0f;
+        for (uint j = 0u; j < D; j++) s += qv[j] * float(kp[j]);
+        s = simd_sum(s) * prm.scale;
+        float nm = max(cur_m, s);
+        float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+        float w = exp(s - nm);
+        cur_l = cur_l * alpha + w;
+        cur_m = nm;
+        device const half* vp = vc + ro;
+        for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * float(vp[j]);
+    }
+    if (lane == 0u) ml_out[slot] = float2(cur_m, cur_l);
+    device float* os = o_out + ulong(slot) * prm.hd + d0;
+    for (uint j = 0u; j < D; j++) os[j] = acc[j];
+}
+
+// PHASE22: FA decode v3 — stock split-K p1's parallel shape
+// (nsg simdgroups per (head, split) threadgroup) carrying
+// per-simdgroup ONLINE softmax state, no score materialization.
+// Simdgroup sg streams positions p_beg+sg, +nsg, ... of the
+// split chunk through the v1 online loop (chain = chunk/nsg;
+// nsg x v1's simdgroups in flight); at chunk end the nsg
+// per-simdgroup (m, l, acc) triples merge in threadgroup memory
+// with the same log-sum-exp reweighting attn_splitk_p2 performs
+// across splits, and the merged triple lands in the SAME
+// (head, split) partial slot, so p2 merges it unchanged.
+// KL-class (accumulation order), fagate-gated. Encoder-gated to
+// hd%32==0 && hd<=256; Q8 KV keeps split-K.
+kernel void attn_fa3_p1(
+    device const float* q [[buffer(0)]],
+    device const float* kc [[buffer(1)]],
+    device const float* vc [[buffer(2)]],
+    device float2* ml_out [[buffer(3)]],
+    device float* o_out [[buffer(4)]],
+    constant SplitKP& prm [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, sp = tg.y, tid = tid2.x;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint total_len = prm.npos - win_start;
+    uint chunk = (total_len + prm.n_splits - 1u) / prm.n_splits;
+    uint p_beg = win_start + sp * chunk;
+    uint p_end = min(p_beg + chunk, prm.npos);
+    uint slot = head * prm.n_splits + sp;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    const uint nsg = prm.nsg;
+    threadgroup float4 tg_acc[512]; // [sg][hd] partial O (hd <= 256)
+    threadgroup float2 tg_ml[8];
+    threadgroup float* ta = (threadgroup float*)tg_acc;
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = p_beg + sg; p < p_end; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = *(device const float4*)(kc + ro);
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = *(device const float4*)(vc + ro);
+            acc = acc * alpha + w * v4;
+        }
+        tg_acc[sg * 32u + lane] = acc;
+    } else {
+        const uint D = prm.hd >> 5u;
+        const uint d0 = lane * D;
+        float qv[8];
+        float acc[8];
+        device const float* qs = q + ulong(head) * prm.hd + d0;
+        for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+        for (uint p = p_beg + sg; p < p_end; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + d0;
+            device const float* kp = kc + ro;
+            float s = 0.0f;
+            for (uint j = 0u; j < D; j++) s += qv[j] * kp[j];
+            s = simd_sum(s) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            device const float* vp = vc + ro;
+            for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * vp[j];
+        }
+        for (uint j = 0u; j < D; j++) ta[sg * prm.hd + d0 + j] = acc[j];
+    }
+    if (lane == 0u) tg_ml[sg] = float2(cur_m, cur_l);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mg = -1e30f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        if (ml.y > 0.0f) mg = max(mg, ml.x);
+    }
+    float wgt[8];
+    float lg = 0.0f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        wgt[s2] = (ml.y > 0.0f) ? exp(ml.x - mg) : 0.0f;
+        lg += ml.y * wgt[s2];
+    }
+    const uint tdim = nsg << 5u;
+    for (uint d = tid; d < prm.hd; d += tdim) {
+        float a = 0.0f;
+        for (uint s2 = 0u; s2 < nsg; s2++) a += ta[s2 * prm.hd + d] * wgt[s2];
+        o_out[ulong(slot) * prm.hd + d] = a;
+    }
+    if (tid == 0u) ml_out[slot] = float2(mg, lg);
+}
+
+kernel void attn_fa3_p1_f16(
+    device const float* q [[buffer(0)]],
+    device const half* kc [[buffer(1)]],
+    device const half* vc [[buffer(2)]],
+    device float2* ml_out [[buffer(3)]],
+    device float* o_out [[buffer(4)]],
+    constant SplitKP& prm [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, sp = tg.y, tid = tid2.x;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint total_len = prm.npos - win_start;
+    uint chunk = (total_len + prm.n_splits - 1u) / prm.n_splits;
+    uint p_beg = win_start + sp * chunk;
+    uint p_end = min(p_beg + chunk, prm.npos);
+    uint slot = head * prm.n_splits + sp;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    const uint nsg = prm.nsg;
+    threadgroup float4 tg_acc[512]; // [sg][hd] partial O (hd <= 256)
+    threadgroup float2 tg_ml[8];
+    threadgroup float* ta = (threadgroup float*)tg_acc;
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = p_beg + sg; p < p_end; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = float4(*(device const half4*)(kc + ro));
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = float4(*(device const half4*)(vc + ro));
+            acc = acc * alpha + w * v4;
+        }
+        tg_acc[sg * 32u + lane] = acc;
+    } else {
+        const uint D = prm.hd >> 5u;
+        const uint d0 = lane * D;
+        float qv[8];
+        float acc[8];
+        device const float* qs = q + ulong(head) * prm.hd + d0;
+        for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+        for (uint p = p_beg + sg; p < p_end; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + d0;
+            device const half* kp = kc + ro;
+            float s = 0.0f;
+            for (uint j = 0u; j < D; j++) s += qv[j] * float(kp[j]);
+            s = simd_sum(s) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            device const half* vp = vc + ro;
+            for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * float(vp[j]);
+        }
+        for (uint j = 0u; j < D; j++) ta[sg * prm.hd + d0 + j] = acc[j];
+    }
+    if (lane == 0u) tg_ml[sg] = float2(cur_m, cur_l);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mg = -1e30f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        if (ml.y > 0.0f) mg = max(mg, ml.x);
+    }
+    float wgt[8];
+    float lg = 0.0f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        wgt[s2] = (ml.y > 0.0f) ? exp(ml.x - mg) : 0.0f;
+        lg += ml.y * wgt[s2];
+    }
+    const uint tdim = nsg << 5u;
+    for (uint d = tid; d < prm.hd; d += tdim) {
+        float a = 0.0f;
+        for (uint s2 = 0u; s2 < nsg; s2++) a += ta[s2 * prm.hd + d] * wgt[s2];
+        o_out[ulong(slot) * prm.hd + d] = a;
+    }
+    if (tid == 0u) ml_out[slot] = float2(mg, lg);
+}
+
+// PHASE23: FA decode v3 DIRECT-OUTPUT for short lengths
+// (UNDERKEEL_FA_DECODE=4, active_len <= cutoff). One threadgroup
+// per head runs the v3 shape over the FULL active range — no
+// split dimension, no partial buffer, no attn_splitk_p2 dispatch:
+// the threadgroup merge writes the NORMALIZED output directly
+// (p2's final operation internalized: out = merged_acc / l).
+// Removes the p2 dispatch and the splitk_buf round-trip at short
+// lengths, where Phase 22 priced p2 at ~0.14-0.16 ms/tok.
+// Accumulation order differs from the split path by design (one
+// merge level fewer): KL-class, fagate-gated under mode 4.
+// Encoder-gated to hd%32==0 && hd<=256, F32/F16 KV only.
+kernel void attn_fa3_direct(
+    device const float* q [[buffer(0)]],
+    device const float* kc [[buffer(1)]],
+    device const float* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant SplitKP& prm [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, tid = tid2.x;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    const uint nsg = prm.nsg;
+    threadgroup float4 tg_acc[512]; // [sg][hd] partial O (hd <= 256)
+    threadgroup float2 tg_ml[8];
+    threadgroup float* ta = (threadgroup float*)tg_acc;
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = win_start + sg; p < prm.npos; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = *(device const float4*)(kc + ro);
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = *(device const float4*)(vc + ro);
+            acc = acc * alpha + w * v4;
+        }
+        tg_acc[sg * 32u + lane] = acc;
+    } else {
+        const uint D = prm.hd >> 5u;
+        const uint d0 = lane * D;
+        float qv[8];
+        float acc[8];
+        device const float* qs = q + ulong(head) * prm.hd + d0;
+        for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+        for (uint p = win_start + sg; p < prm.npos; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + d0;
+            device const float* kp = kc + ro;
+            float s = 0.0f;
+            for (uint j = 0u; j < D; j++) s += qv[j] * kp[j];
+            s = simd_sum(s) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            device const float* vp = vc + ro;
+            for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * vp[j];
+        }
+        for (uint j = 0u; j < D; j++) ta[sg * prm.hd + d0 + j] = acc[j];
+    }
+    if (lane == 0u) tg_ml[sg] = float2(cur_m, cur_l);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mg = -1e30f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        if (ml.y > 0.0f) mg = max(mg, ml.x);
+    }
+    float wgt[8];
+    float lg = 0.0f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        wgt[s2] = (ml.y > 0.0f) ? exp(ml.x - mg) : 0.0f;
+        lg += ml.y * wgt[s2];
+    }
+    float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+    const uint tdim = nsg << 5u;
+    for (uint d = tid; d < prm.hd; d += tdim) {
+        float a = 0.0f;
+        for (uint s2 = 0u; s2 < nsg; s2++) a += ta[s2 * prm.hd + d] * wgt[s2];
+        out[ulong(head) * prm.hd + d] = a * inv_l;
+    }
+}
+
+kernel void attn_fa3_direct_f16(
+    device const float* q [[buffer(0)]],
+    device const half* kc [[buffer(1)]],
+    device const half* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant SplitKP& prm [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint head = tg.x, tid = tid2.x;
+    uint win_start = (prm.win != 0u && prm.pos + 1u > prm.win) ? (prm.pos + 1u - prm.win) : 0u;
+    uint kvh_i = head / prm.group;
+    const ulong kvh_off = ulong(kvh_i) * prm.hd;
+    const ulong qstride = ulong(prm.qkv_dim);
+    const uint nsg = prm.nsg;
+    threadgroup float4 tg_acc[512]; // [sg][hd] partial O (hd <= 256)
+    threadgroup float2 tg_ml[8];
+    threadgroup float* ta = (threadgroup float*)tg_acc;
+    float cur_m = -1e30f, cur_l = 0.0f;
+    if (prm.hd == 128u) {
+        float4 qv = *(device const float4*)(q + ulong(head) * prm.hd + lane * 4u);
+        float4 acc = float4(0.0f);
+        for (uint p = win_start + sg; p < prm.npos; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + lane * 4u;
+            float4 k4 = float4(*(device const half4*)(kc + ro));
+            float s = simd_sum(dot(qv, k4)) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            float4 v4 = float4(*(device const half4*)(vc + ro));
+            acc = acc * alpha + w * v4;
+        }
+        tg_acc[sg * 32u + lane] = acc;
+    } else {
+        const uint D = prm.hd >> 5u;
+        const uint d0 = lane * D;
+        float qv[8];
+        float acc[8];
+        device const float* qs = q + ulong(head) * prm.hd + d0;
+        for (uint j = 0u; j < D; j++) { qv[j] = qs[j]; acc[j] = 0.0f; }
+        for (uint p = win_start + sg; p < prm.npos; p += nsg) {
+            ulong ro = ulong(p) * qstride + kvh_off + d0;
+            device const half* kp = kc + ro;
+            float s = 0.0f;
+            for (uint j = 0u; j < D; j++) s += qv[j] * float(kp[j]);
+            s = simd_sum(s) * prm.scale;
+            float nm = max(cur_m, s);
+            float alpha = (cur_l > 0.0f) ? exp(cur_m - nm) : 0.0f;
+            float w = exp(s - nm);
+            cur_l = cur_l * alpha + w;
+            cur_m = nm;
+            device const half* vp = vc + ro;
+            for (uint j = 0u; j < D; j++) acc[j] = acc[j] * alpha + w * float(vp[j]);
+        }
+        for (uint j = 0u; j < D; j++) ta[sg * prm.hd + d0 + j] = acc[j];
+    }
+    if (lane == 0u) tg_ml[sg] = float2(cur_m, cur_l);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mg = -1e30f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        if (ml.y > 0.0f) mg = max(mg, ml.x);
+    }
+    float wgt[8];
+    float lg = 0.0f;
+    for (uint s2 = 0u; s2 < nsg; s2++) {
+        float2 ml = tg_ml[s2];
+        wgt[s2] = (ml.y > 0.0f) ? exp(ml.x - mg) : 0.0f;
+        lg += ml.y * wgt[s2];
+    }
+    float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+    const uint tdim = nsg << 5u;
+    for (uint d = tid; d < prm.hd; d += tdim) {
+        float a = 0.0f;
+        for (uint s2 = 0u; s2 < nsg; s2++) a += ta[s2 * prm.hd + d] * wgt[s2];
+        out[ulong(head) * prm.hd + d] = a * inv_l;
+    }
 }
 
 kernel void attn_splitk_p1_q8(
@@ -5066,6 +5582,8 @@ pub struct Runtime {
     x_ht_buf: Option<Buffer>, // lazy private scratch for DIRECT_B transposed-half activations x_ht[cols][k_pad]
     splitk_buf: Buffer, // 2 MiB scratch for Split-K FlashDecoding (ml + partial O)
     splitk_on: bool,    // LLM_SPLITK: Split-K FlashDecoding at npos >= 256 (default ON)
+    fa_mode: std::sync::atomic::AtomicU32, // PHASE21/22/23: UNDERKEEL_FA_DECODE mode (0=off, 1=v1 serial chain, 3=v3 parallel shape, 4=v3 + direct-output short lengths; KL-class config, default off)
+    fa_sel: u32, // PHASE22: env-selected FA version that set_fa_decode(true) restores
     untracked_on: bool,
     concurrent_on: bool,
     arena: Option<Buffer>,
@@ -6020,6 +6538,12 @@ impl Runtime {
                 attn_splitk_p1: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p1"),
                 attn_splitk_p1_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p1_f16"),
                 attn_splitk_p1_q8: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p1_q8"),
+                attn_fa_p1: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa_p1"),
+                attn_fa_p1_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa_p1_f16"),
+                attn_fa3_p1: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa3_p1"),
+                attn_fa3_p1_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa3_p1_f16"),
+                attn_fa3_direct: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa3_direct"),
+                attn_fa3_direct_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_fa3_direct_f16"),
                 attn_splitk_p2: pipe_opt(device, MSL_FLASH_ATTN, "attn_splitk_p2"),
                 attn_flash_b: pipe_opt(device, MSL_FLASH_ATTN, "attn_flash_b"),
                 attn_flash_b_f16: pipe_opt(device, MSL_FLASH_ATTN, "attn_flash_b_f16"),
@@ -6157,6 +6681,16 @@ impl Runtime {
             Ok(v) => v != "off" && v != "0",
             Err(_) => true,
         };
+        let fa_env = std::env::var("UNDERKEEL_FA_DECODE").ok();
+        let fa_sel: u32 = match fa_env.as_deref() {
+            Some("4") => 4,
+            Some("3") => 3,
+            _ => 1,
+        };
+        let fa_mode = std::sync::atomic::AtomicU32::new(match fa_env.as_deref() {
+            Some(v) if v != "0" => fa_sel,
+            _ => 0,
+        });
         let prefill_fp16_mma = match std::env::var("UNDERKEEL_PREFILL_FP32") {
             Ok(v) => v == "0" || v == "off" || v == "false",
             Err(_) => true,
@@ -6249,6 +6783,8 @@ impl Runtime {
             x_ht_buf: None,
             splitk_buf,
             splitk_on,
+            fa_mode,
+            fa_sel,
             untracked_on,
             concurrent_on,
             arena: None,
@@ -12750,6 +13286,31 @@ kernel void moe_route1(
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
+    /// PHASE21: runtime toggle for the KL-class flash-decode
+    /// config. CLI/server runs take the initial value from
+    /// UNDERKEEL_FA_DECODE; the fagate harness flips it between
+    /// record/replay phases in-process.
+    pub fn set_fa_decode(&self, on: bool) {
+        self.fa_mode.store(
+            if on { self.fa_sel } else { 0 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub fn fa_decode(&self) -> bool {
+        self.fa_version() != 0
+    }
+
+    /// PHASE22/23: active FA version (0 = off, 1 = v1 serial-chain,
+    /// 3 = v3 parallel shape, 4 = v3 + direct-output at short
+    /// lengths). The version is chosen once from
+    /// UNDERKEEL_FA_DECODE at startup; set_fa_decode only flips
+    /// between 0 and that version (the fagate harness relies on
+    /// this: its FA arms run the env-selected version).
+    pub fn fa_version(&self) -> u32 {
+        self.fa_mode.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn enc_attn(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -12859,6 +13420,23 @@ kernel void moe_route1(
             // PHASE14 (copy-only): UNDERKEEL_SPLITK_N overrides the split
             // count (screening); unset = the stock length table below.
             static SKN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+            // PHASE23: FA-specific split table. Phase 22/23 screens
+            // found v3's optimum BELOW the stock table in every band
+            // (v3's per-position work is cheaper; each split costs a
+            // partial slot plus a p2 merge share): [128,256) 6->4,
+            // [512,1024) 8->4, [1024,2048) 16->8, >=2048 16->12;
+            // [32,128) and [256,512) stay 4. Applies only when the
+            // v3 pipes will actually run (the use_fa predicate,
+            // hoisted); the stock table is untouched for the stock
+            // path and v1, and SPLITK_N still overrides both.
+            let fa3_shape = self.fa_version() >= 3
+                && hd % 32 == 0
+                && hd <= 256
+                && match kv.kv_fmt {
+                    KvFmt::F32 => self.pipes.attn_fa3_p1.is_some(),
+                    KvFmt::F16 => self.pipes.attn_fa3_p1_f16.is_some(),
+                    KvFmt::Q8_0 => false,
+                };
             let n_splits: u32 = match *SKN.get_or_init(|| {
                 std::env::var("UNDERKEEL_SPLITK_N")
                     .ok()
@@ -12866,7 +13444,17 @@ kernel void moe_route1(
             }) {
                 Some(n) => n.max(1),
                 None => {
-                    if active_len >= 1024 {
+                    if fa3_shape {
+                        if active_len >= 2048 {
+                            12
+                        } else if active_len >= 1024 {
+                            8
+                        } else if active_len >= 32 {
+                            4
+                        } else {
+                            1
+                        }
+                    } else if active_len >= 1024 {
                         16
                     } else if active_len >= 512 {
                         8
@@ -12922,13 +13510,88 @@ kernel void moe_route1(
                 nsg: (tw >> 5) as u32,
                 has_sink: sinks.is_some() as u32,
             };
-            let p1 = match kv.kv_fmt {
-                KvFmt::F32 => self.pipes.attn_splitk_p1.as_ref().unwrap(),
-                KvFmt::F16 => self.pipes.attn_splitk_p1_f16.as_ref().unwrap(),
-                KvFmt::Q8_0 => self.pipes.attn_splitk_p1_q8.as_ref().unwrap(),
+            // PHASE21: UNDERKEEL_FA_DECODE swaps split-K p1 for
+            // the fused flash-style kernel (same partial contract;
+            // p2 merge unchanged). KL-class config, default off.
+            // Q8 KV and hd not divisible by 32 keep split-K.
+            // PHASE22: mode 3 selects the v3 parallel-shape kernel
+            // (256-thread threadgroups, per-simdgroup online state,
+            // threadgroup merge); hd > 256 keeps stock under v3.
+            let fa_mode = self.fa_version();
+            let v3 = fa_mode >= 3;
+            let use_fa = fa_mode != 0
+                && hd % 32 == 0
+                && match kv.kv_fmt {
+                    KvFmt::F32 => {
+                        if v3 {
+                            hd <= 256 && self.pipes.attn_fa3_p1.is_some()
+                        } else {
+                            self.pipes.attn_fa_p1.is_some()
+                        }
+                    }
+                    KvFmt::F16 => {
+                        if v3 {
+                            hd <= 256 && self.pipes.attn_fa3_p1_f16.is_some()
+                        } else {
+                            self.pipes.attn_fa_p1_f16.is_some()
+                        }
+                    }
+                    KvFmt::Q8_0 => false,
+                };
+            let p1 = if use_fa {
+                match (v3, kv.kv_fmt) {
+                    (true, KvFmt::F32) => self.pipes.attn_fa3_p1.as_ref().unwrap(),
+                    (true, _) => self.pipes.attn_fa3_p1_f16.as_ref().unwrap(),
+                    (false, KvFmt::F32) => self.pipes.attn_fa_p1.as_ref().unwrap(),
+                    (false, _) => self.pipes.attn_fa_p1_f16.as_ref().unwrap(),
+                }
+            } else {
+                match kv.kv_fmt {
+                    KvFmt::F32 => self.pipes.attn_splitk_p1.as_ref().unwrap(),
+                    KvFmt::F16 => self.pipes.attn_splitk_p1_f16.as_ref().unwrap(),
+                    KvFmt::Q8_0 => self.pipes.attn_splitk_p1_q8.as_ref().unwrap(),
+                }
             };
+            let p1_tw: u64 = if use_fa && !v3 { 32 } else { tw };
             let p2 = self.pipes.attn_splitk_p2.as_ref().unwrap();
             let act = self.act.as_ref().expect("act arena");
+            // PHASE23: mode 4 (v3 + direct-output) — at short active
+            // lengths, dispatch the direct kernel and skip BOTH the
+            // partial-writing p1 and the p2 merge dispatch. Cutoff
+            // from the Phase 23 sweep (default 256; the p128 record
+            // regime's active range is 128..191);
+            // UNDERKEEL_FA_DIRECT_MAX overrides it for screening.
+            static DMAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let direct = fa_mode >= 4
+                && use_fa
+                && active_len <= *DMAX.get_or_init(|| {
+                    std::env::var("UNDERKEEL_FA_DIRECT_MAX")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(256)
+                })
+                && match kv.kv_fmt {
+                    KvFmt::F32 => self.pipes.attn_fa3_direct.is_some(),
+                    KvFmt::F16 => self.pipes.attn_fa3_direct_f16.is_some(),
+                    KvFmt::Q8_0 => false,
+                };
+            if direct {
+                let dp = match kv.kv_fmt {
+                    KvFmt::F32 => self.pipes.attn_fa3_direct.as_ref().unwrap(),
+                    _ => self.pipes.attn_fa3_direct_f16.as_ref().unwrap(),
+                };
+                enc.set_compute_pipeline_state(dp);
+                enc.set_buffer(0, Some(act), q);
+                enc.set_buffer(1, Some(kvbuf), kv.k_off[layer]);
+                enc.set_buffer(2, Some(kvbuf), kv.v_off[layer]);
+                enc.set_buffer(3, Some(act), out);
+                enc.set_bytes(4, std::mem::size_of::<SplitKP>() as u64, &sprm as *const _ as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: heads as u64, height: 1, depth: 1 },
+                    MTLSize { width: tw, height: 1, depth: 1 },
+                );
+                return;
+            }
             // UNDERKEEL_ATTN_ABLATE=nop1|nop2 skips one split-K phase
             // (timing-only; output garbage). tw comes from the hoisted
             // gate above (UNDERKEEL_SPLITK_T128, F32 KV + hd<=128).
@@ -12946,7 +13609,7 @@ kernel void moe_route1(
             enc.set_buffer(6, Some(self.arena.as_ref().expect("weight arena")), sinks.map(|s| s.off).unwrap_or(0));
             enc.dispatch_thread_groups(
                 MTLSize { width: heads as u64, height: n_splits as u64, depth: 1 },
-                MTLSize { width: tw, height: 1, depth: 1 },
+                MTLSize { width: p1_tw, height: 1, depth: 1 },
             );
             }
             if aabl != "nop2" {
