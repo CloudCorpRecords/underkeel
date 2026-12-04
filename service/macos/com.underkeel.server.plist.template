@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent template for the managed Underkeel server.
+  Rendered by install.sh — placeholders (__LABEL__, __BIN__, __PORT__,
+  __MODEL__, __WORKDIR__, __LOG__, __ERR__) are substituted at install time.
+  Do not load this file directly; run service/macos/install.sh.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>__LABEL__</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__BIN__</string>
+		<string>serve</string>
+		<string>--port</string>
+		<string>__PORT__</string>
+		<string>--model</string>
+		<string>__MODEL__</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>__WORKDIR__</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>__LOG__</string>
+	<key>StandardErrorPath</key>
+	<string>__ERR__</string>
+</dict>
+</plist>

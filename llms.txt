@@ -1,0 +1,54 @@
+# Underkeel
+
+> Underkeel is a single-binary local LLM inference engine written in Rust
+> (~2 MB, zero runtime dependencies). It runs stock GGUF model files —
+> never modified — on Apple Silicon (Metal), NVIDIA (CUDA), and (paused)
+> Vulkan, and serves them over OpenAI- and Ollama-compatible HTTP APIs.
+> Keel is its internal kernel layer (a shape/quant-specialized kernel
+> compiler); Keel is not yet a separately consumable library.
+
+## Start here
+
+- [README](README.md): the honest scoreboard (wins and losses, per
+  device, dated), install routes as they truly are, quickstart.
+- [AGENTS.md](AGENTS.md): architecture, build/run/serve, the correctness
+  anchors, the honesty rules that govern every reported number, and the
+  branch model. Read this before benchmarking or quoting a number.
+
+## Run it
+
+- Quickstart (macOS, from source): `cargo build --release`, then
+  `./target/release/underkeel pull phi4:mini`,
+  `./target/release/underkeel run phi4:mini "The capital of France is"`,
+  `./target/release/underkeel serve --port 11435 --model phi4:mini`.
+- Managed service (recommended for the server): one named supervisor
+  per machine owns the port — see [service/README.md](service/README.md)
+  (macOS LaunchAgent, Windows scheduled task, Linux systemd unit;
+  installers are idempotent).
+- Server surfaces on one port: OpenAI (`/v1/models`,
+  `/v1/chat/completions` with SSE streaming and `tool_calls`,
+  `/v1/completions`), Ollama-shaped (`/api/tags`, `/api/chat`,
+  `/api/generate`), native (`/api/status`, `/api/models`,
+  `/api/catalog`, `/api/pull`, `/api/logs`). `GET /api/status` returns
+  JSON including `"engine": "underkeel"` — identify the engine by that
+  field, not by port. There is no embeddings endpoint. One model is
+  resident at a time; the chat request's `model` field loads/switches it.
+
+## Verify the numbers
+
+- Anchors (Qwen3-30B-A3B, M4 Max): greedy generation md5
+  `c9d121b25bf79b07ff0bcce9cdd95b1f`; `underkeel eval kl` reference
+  perplexity exactly 10.6856.
+- In-repo receipts: `tests/BENCHMARK_RESULTS.md`,
+  `tests/benchmark_results.json`.
+- [tools/](tools/README.md): the campaign's measurement tools
+  (roofline, mixdesign, verdict, specsim) — CLI + MCP pairs over one
+  core each, with the calibration log that records every
+  tool-vs-device disagreement.
+
+## Consumers
+
+- Xod (the agent desktop app, github.com/CloudCorpRecords/xod) consumes
+  Underkeel over the OpenAI surface at `http://127.0.0.1:11435/v1`.
+  Engine rule: features live in Xod; the engine stays a lean inference
+  core.

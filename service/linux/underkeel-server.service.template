@@ -1,0 +1,18 @@
+# underkeel-server.service — systemd unit for the managed Underkeel server.
+# Rendered by install.sh — placeholders (__BIN__, __PORT__, __MODEL__,
+# __WORKDIR__, __USER__) are substituted at install time.
+# Do not copy this file into /etc/systemd/system directly; run
+# service/linux/install.sh.
+[Unit]
+Description=Underkeel inference server
+After=network.target
+
+[Service]
+ExecStart=__BIN__ serve --port __PORT__ --model __MODEL__
+WorkingDirectory=__WORKDIR__
+User=__USER__
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

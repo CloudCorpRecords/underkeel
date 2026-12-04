@@ -1,0 +1,306 @@
+{
+  "_comment": "Underkeel roofline calculator config. Every number carries its source. Shapes/formats marked RECORD come from campaign reports in ~/workspace/underkeel-benchmarks/; ASSUMED means not in the records and chosen from the model family's public config / the llama.cpp quant recipe class; CALIBRATED means fitted so the model reproduces a measured campaign census (the census is the source, the fit is noted). Units: bytes are decimal (1 GB = 1e9 B), matching campaign usage.",
+  "devices": {
+    "deck": {
+      "campaign_current": {
+        "gemma-4-12b": 5.45
+      },
+      "campaign_current_source": "DECK-FUSION-ROUND5-REPORT.md (5.45 tok/s best, finisher-verified; bar = llama.cpp Vulkan 10.37).",
+      "effective_gbs": 67,
+      "effective_label": "llama.cpp Vulkan sustained whole-model rate on this machine (the bar engine)",
+      "name": "Steam Deck (Van Gogh, LCD, 16 GB LPDDR5-5500)",
+      "observed": [
+        {
+          "gbs": 67,
+          "label": "llama.cpp Vulkan sustained",
+          "source": "OBSERVED: DECK-FUSION-ROUND5-REPORT.md / ROUND8 ('~67 GB/s sustained')"
+        },
+        {
+          "gbs": 35.7,
+          "label": "Underkeel whole-model in situ",
+          "source": "OBSERVED: DECK-FUSION-ROUND5-REPORT.md + CROSS-DEVICE-CONCEPTS.md C11"
+        },
+        {
+          "gbs": 57,
+          "label": "Underkeel Q4 kernel-only (burst diag)",
+          "source": "OBSERVED: DECK-FUSION-ROUND3-REPORT.md (~57 GB/s kernel-only; burst, not sustained whole-model)"
+        }
+      ],
+      "peak_gbs": 88,
+      "peak_source": "SPEC: LPDDR5-5500 quad-channel 128-bit = 88 GB/s (Valve spec; Wikipedia 'Steam Deck'); the Deck reports themselves use '~88 GB/s theoretical' (DECK-FUSION-ROUND8/9)."
+    },
+    "m1pro": {
+      "campaign_current": {
+        "llama-3.2-3b": 63.5,
+        "qwen3-8b": 28.0
+      },
+      "campaign_current_source": "ROUND-M1-MLX-R3.md (Llama ~63.5 tok/s steady; Qwen3 8B opt 28.0 tok/s).",
+      "effective_gbs": 140,
+      "effective_label": "sustained in-graph average, both engines (R2/R3 measured 125-150 GB/s; 140 is the mid, labelled)",
+      "name": "Apple M1 Pro (Rene's MacBook Pro, 16 GB)",
+      "observed": [
+        {
+          "gbs": 138,
+          "label": "Underkeel sustained in-graph (Llama/Qwen3)",
+          "source": "OBSERVED: ROUND-M1-MLX-R3.md (~137-140 GB/s)"
+        },
+        {
+          "gbs": 150,
+          "label": "MLX sustained in-graph",
+          "source": "OBSERVED: ROUND-M1-MLX-R2.md / R3 (~150 GB/s)"
+        },
+        {
+          "gbs": 168,
+          "label": "isolated single kernels (not in-graph)",
+          "source": "OBSERVED: ROUND-M1-MLX-R3.md (152-168 GB/s isolated; explicitly NOT a 268-dispatch average)"
+        }
+      ],
+      "peak_gbs": 200,
+      "peak_source": "SPEC: Apple newsroom 2021-10-18, M1 Pro 'up to 200 GB/s'; the M1 race reports also describe it as 'a ~200 GB/s machine' (ROUND-MLX-RACE.md)."
+    },
+    "m4max": {
+      "calibration_note": "CALIBRATION 2026-12-03 (see ../CALIBRATION.md): effective_gbs was 390 (Phase 3, ROUND7-PHASE3-REPORT.md, measured on a much older build). The current build has outgrown it: Phase 11's verified Qwen3 8B median implies 413.9 GB/s whole-model. Constant set to 414. The old value is NOT deleted - it remains in observed[] with its Phase 3 source. Predict ceilings for M4 models scale by 414/390.",
+      "campaign_current": {
+        "llama-3.1-8b": 90.11,
+        "qwen3-8b": 86.87,
+        "qwen3-moe-30b": 119.05
+      },
+      "campaign_current_source": "ROUND17-PHASE13-REPORT.md formal median 119.05 (MoE); ROUND15-PHASE11-REPORT.md dense spots 90.11 / 86.87.",
+      "effective_gbs": 414,
+      "effective_label": "best demonstrated whole-model in-graph rate (Qwen3 8B implied, Phase 11; calibrated 2026-12-03 - supersedes the Phase 3 390 GB/s figure, kept in observed below)",
+      "name": "Apple M4 Max (Aysha's MacBook Pro, 48 GB)",
+      "observed": [
+        {
+          "gbs": 414,
+          "label": "whole-model Qwen3 8B implied rate (current build)",
+          "source": "OBSERVED: ROUND15-PHASE11-REPORT.md dense spot, Qwen3 8B verified 86.87 tok/s x Tool #1 modelled 4.764 GB/token = 413.9 GB/s whole-model. Freshest whole-model demonstrated rate on the current build lineage; flagged by Tool #1's own validation (roofline README, 2026-12-03) as above the stale 390 constant. Llama 3.1 8B's implied ~423 GB/s (90.11 tok/s, same report) rests on the same assumed Q4_K_M recipe and corroborates the class; 414 is the conservative, validation-flagged figure."
+        },
+        {
+          "gbs": 354,
+          "label": "dual gate+up kernel in situ",
+          "source": "OBSERVED: ROUND7-PHASE3-REPORT.md (gate+up ~1.93 ms at ~354 GB/s)"
+        },
+        {
+          "gbs": 390,
+          "label": "whole-model dense 8B average",
+          "source": "OBSERVED: ROUND7-PHASE3-REPORT.md ('~390 GB/s whole-model on 8B')"
+        },
+        {
+          "gbs": 170,
+          "label": "Q6_K expert-down ceiling",
+          "source": "OBSERVED: ROUND7-PHASE3-REPORT.md + ROUND14-PHASE10-REPORT.md (six axes closed at ~170 GB/s)"
+        },
+        {
+          "gbs": 200,
+          "label": "plain Q4_K, 2048-4096 row shapes",
+          "source": "OBSERVED: ROUND7-PHASE3-REPORT.md (Q proj 200 GB/s)"
+        }
+      ],
+      "peak_gbs": 546,
+      "peak_source": "SPEC: Apple newsroom 2024-10-30, 'up to 546 GB/s of memory bandwidth' for M4 Max; also cited in COMPETITION-RESEARCH-2026-12-02.md."
+    }
+  },
+  "formats": {
+    "F16": {
+      "bytes_per_block": 2,
+      "weights_per_block": 1
+    },
+    "F32": {
+      "bytes_per_block": 4,
+      "weights_per_block": 1
+    },
+    "Q4_0": {
+      "bytes_per_block": 18,
+      "weights_per_block": 32
+    },
+    "Q4_K": {
+      "bytes_per_block": 144,
+      "weights_per_block": 256
+    },
+    "Q5_0": {
+      "bytes_per_block": 22,
+      "weights_per_block": 32
+    },
+    "Q5_K": {
+      "bytes_per_block": 176,
+      "weights_per_block": 256
+    },
+    "Q6_K": {
+      "bytes_per_block": 210,
+      "weights_per_block": 256
+    },
+    "Q8_0": {
+      "bytes_per_block": 34,
+      "weights_per_block": 32
+    },
+    "_comment": "GGUF block layouts (ggml-common.h): bytes per block / weights per block."
+  },
+  "models": {
+    "gemma-4-12b": {
+      "attn": {
+        "k_fmt": "Q4_0",
+        "kv_dim": 2048,
+        "o_fmt": "Q4_0",
+        "q_dim": 4096,
+        "q_fmt": "Q4_0",
+        "v_fmt": "Q4_0"
+      },
+      "embd_fmt": "Q6_K",
+      "ff": 15360,
+      "ff_down_layers": [
+        {
+          "fmt": "Q4_0",
+          "layers": 48
+        }
+      ],
+      "ff_fmt": "Q4_0",
+      "file_gb_recorded": 6.98,
+      "hidden": 3840,
+      "kv_format": "F16",
+      "kv_source": "ASSUMED f16 KV on the Deck path (not stated in the Deck records). Gemma sliding-window layers make the KV term an upper bound.",
+      "layers": 48,
+      "lm_head_fmt": "Q6_K",
+      "name": "Gemma 4 12B it QAT (Q4_0 GGUF), as raced on the Steam Deck",
+      "source": "Shapes RECORD: 48 layers, hidden 3840, FFN 15360 from GGUF metadata (DECK-FUSION-REPORT.md). lm_head Q6_K RECORD: DECK-FUSION-ROUND3 'LM head (Q6_K): 826 MB' -> 826 MB / 0.8203 B/w = 1007M weights = vocab 262208 x 3840, tied embeddings. Head counts (16 Q heads x 256, 8 KV heads x 256) ASSUMED from the Gemma 3 12B class - not in the Deck records. Weights Q4_0 RECORD (QAT Q4_0 file, 6.98 GB recorded; modelled 6.88 GB).",
+      "tied": true,
+      "vocab": 262208
+    },
+    "llama-3.1-8b": {
+      "attn": {
+        "k_fmt": "Q4_K",
+        "kv_dim": 1024,
+        "o_fmt": "Q4_K",
+        "q_dim": 4096,
+        "q_fmt": "Q4_K",
+        "v_fmt": "Q4_K"
+      },
+      "embd_fmt": "Q4_K",
+      "ff": 14336,
+      "ff_down_layers": [
+        {
+          "fmt": "Q6_K",
+          "layers": 16
+        },
+        {
+          "fmt": "Q4_K",
+          "layers": 16
+        }
+      ],
+      "ff_fmt": "Q4_K",
+      "file_gb_recorded": 4.92,
+      "hidden": 4096,
+      "kv_format": "F32",
+      "kv_source": "M4 campaign benches run --kv f32.",
+      "layers": 32,
+      "lm_head_fmt": "Q6_K",
+      "name": "Llama 3.1 8B Instruct (Q4_K_M GGUF), dense 8B class",
+      "source": "Shapes RECORD (model config): hidden 4096, 32 layers, ff 14336, 32 Q heads / 8 KV heads x 128, vocab 128256. Formats ASSUMED (llama.cpp Q4_K_M recipe class): q/k/v Q4_K, gate+up Q4_K, down 50% Q6_K / 50% Q4_K, lm_head Q6_K, untied. O-proj CORRECTED 2026-12-03 (CALIBRATION.md Entry 5): config assumed Q5_K; the Phase 17 op-graph census measured the file's O at 0.302 GB = Q4_K, so o_fmt is Q4_K (RECORD for this entry). Cross-check: modelled bytes x Phase 11's 90.11 tok/s = ~420 GB/s vs Phase 3's '~390 GB/s whole-model on 8B' - same class.",
+      "tied": false,
+      "vocab": 128256
+    },
+    "llama-3.2-3b": {
+      "attn": {
+        "k_fmt": "Q4_K",
+        "kv_dim": 1024,
+        "o_fmt": "Q4_K",
+        "q_dim": 3072,
+        "q_fmt": "Q4_K",
+        "v_fmt": "Q4_K"
+      },
+      "embd_fmt": "Q6_K",
+      "ff": 8192,
+      "ff_down_layers": [
+        {
+          "fmt": "Q6_K",
+          "layers": 14
+        },
+        {
+          "fmt": "Q4_K",
+          "layers": 14
+        }
+      ],
+      "ff_fmt": "Q4_K",
+      "file_gb_recorded": 2.02,
+      "hidden": 3072,
+      "kv_format": "F16",
+      "kv_source": "RECORD-ish: the M1 race analysis discusses the --kv f16 bench (ROUND-M1-MLX-R2); f16 used here.",
+      "layers": 28,
+      "lm_head_fmt": "Q6_K",
+      "name": "Llama 3.2 3B Instruct (Q4_K_M GGUF), as raced on the M1 Pro vs MLX",
+      "source": "Shapes RECORD (model config): hidden 3072, 28 layers, ff 8192, vocab 128256, tied embeddings. Format mix CALIBRATED to the ROUND-M1-MLX-R2 traffic census (the census is the source): census FFN 1,280 MB / attn proj 408 MB / head+emb 323 MB / Q6_K total 648 MB / total 2.01 GB per token. Fit: embd Q6_K (=323 MB exactly), gate+up Q4_K, down 50% of layers Q6_K + 50% Q4_K (=289 MB of Q6_K; modelled Q6_K total 612 MB vs census 648 MB, -5.6% - census rounding / an unattributed remainder), attn all Q4_K (modelled 396 MB vs census 408, -3%; the o-proj format is not separately resolvable from the census). The headline validates: modelled total 2.014 GB/token vs census 2.01 GB (+0.2%).",
+      "tied": true,
+      "vocab": 128256
+    },
+    "qwen3-8b": {
+      "attn": {
+        "k_fmt": "Q4_K",
+        "kv_dim": 1024,
+        "o_fmt": "Q4_K",
+        "q_dim": 4096,
+        "q_fmt": "Q4_K",
+        "v_fmt": "Q4_K"
+      },
+      "embd_fmt": "Q6_K",
+      "ff": 12288,
+      "ff_down_layers": [
+        {
+          "fmt": "Q6_K",
+          "layers": 18
+        },
+        {
+          "fmt": "Q4_K",
+          "layers": 18
+        }
+      ],
+      "ff_fmt": "Q4_K",
+      "file_gb_recorded": 5.03,
+      "hidden": 4096,
+      "kv_format": "F32",
+      "kv_source": "M4 campaign benches run --kv f32.",
+      "layers": 36,
+      "lm_head_fmt": "Q6_K",
+      "name": "Qwen3 8B (Q4_K_M GGUF), dense 8B class",
+      "source": "Shapes RECORD (model config): hidden 4096, 36 layers, ff 12288, 32 Q heads / 8 KV heads x 128, vocab 151936. Formats ASSUMED (same Q4_K_M recipe class as llama-3.1-8b), EXCEPT O-proj: CORRECTED 2026-12-03 (CALIBRATION.md Entry 5) — config assumed Q5_K (0.415 GB); the Phase 17 op-graph census measured the file's O at 0.340 GB = Q4_K, so o_fmt is Q4_K (RECORD for this entry). Known residual: the census's Q+KV is 0.529 vs the tool's 0.510 — 18 of the file's V tensors are Q6_K (the split-parity layers) and the schema's single v_fmt cannot express the parity split. Tied embeddings ASSUMED (Qwen3 8B ties in the public config). M1 cross-check: modelled ~4.73 GB/token vs ROUND-M1-MLX-R3's '~5.0 GB/token' GGUF traffic - same class (R3's figure includes KV/activation traffic at its race point).",
+      "tied": true,
+      "vocab": 151936
+    },
+    "qwen3-moe-30b": {
+      "attn": {
+        "k_fmt": "Q4_K",
+        "kv_dim": 512,
+        "o_fmt": "Q5_K",
+        "q_dim": 4096,
+        "q_fmt": "Q4_K",
+        "v_fmt": "Q4_K"
+      },
+      "embd_fmt": "Q4_K",
+      "file_gb_recorded": 18.63,
+      "hidden": 2048,
+      "kv_format": "F32",
+      "kv_source": "RECORD: campaign benches run --kv f32.",
+      "layers": 48,
+      "lm_head_fmt": "Q6_K",
+      "moe": {
+        "down_layers": [
+          {
+            "fmt": "Q6_K",
+            "layers": 24
+          },
+          {
+            "fmt": "Q4_K",
+            "layers": 24
+          }
+        ],
+        "experts": 128,
+        "ff": 768,
+        "gate_up_fmt": "Q4_K",
+        "router_fmt": "F32",
+        "topk": 8
+      },
+      "name": "Qwen3-30B-A3B (Q4_K_M GGUF), as raced on the M4 Max",
+      "source": "Shapes RECORD: Phase 13 harness used hidden 2048, ff 768, 128 experts, k=8 (round17 PROGRESS); 48 layers (model config). Formats RECORD/CALIBRATED: O-proj Q5_K and Q-proj Q4_K from ROUND7-PHASE3 implied-GB/s pairs; expert-down split 24 of 48 layers Q6_K / rest Q4_K from ROUND14-PHASE10; lm_head Q6_K + token_embd Q4_K is the llama.cpp Q4_K_M recipe and reproduces the recorded 18.63 GB loaded size (modelled 18.54 GB) - CALIBRATED to file size.",
+      "tied": false,
+      "vocab": 151936
+    }
+  }
+}
