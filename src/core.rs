@@ -5613,7 +5613,6 @@ pub struct Runtime {
     pub stat_n: u64,
 }
 
-#[cfg(target_os = "macos")]
 /// Point a Keel matvec at every selected expert in one launch. Grid depth
 /// is the expert count: threadgroup z selects `eid[z]`, and that expert's
 /// rows land at `y[z * rows + row]`. One small expert cannot fill the GPU,
@@ -5729,6 +5728,7 @@ fn indexed_expert_msl_gsw(src: String, stride: u64, rows: u64, x_stride: u64, sl
     src.replacen(needle, &insert, 1)
 }
 
+#[cfg(target_os = "macos")]
 fn pipe(device: &Device, lib_src: &str, func: &str) -> Result<ComputePipelineState, String> {
     let lib = device
         .new_library_with_source(lib_src, &CompileOptions::new())

@@ -446,6 +446,10 @@ impl Runtime {
     pub fn prewarm_n1_pipes(&self, _g: &Graph) {}
     pub fn prewarm_batch_pipes(&self, _g: &Graph, _ks: &[usize]) {}
     pub fn q6k_v2_active(&self, _out: usize) -> bool { false }
+    /// FA-decode is a Metal-side attention config; the CUDA path has no
+    /// equivalent toggle, so the shared setter is a no-op here (same
+    /// pattern as the prewarm stubs above).
+    pub fn set_fa_decode(&mut self, _on: bool) {}
 
     pub fn ops_supported(&self, ops: &[Op]) -> bool {
         for op in ops {
