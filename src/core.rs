@@ -6012,9 +6012,39 @@ fn mxfp4_grp_src(rows: usize, cols: usize, nsg: usize, nr: usize, kind: u8) -> S
     // every block load to block 0 (prices the DRAM weight-traffic
     // share). Never set outside a pricing run.
     let ablate = std::env::var("UNDERKEEL_MXFP4_ABLATE").unwrap_or_default();
+    // PHASE28 candidate C2: UNDERKEEL_MXFP4_TAB=lut stages the 16
+    // unscaled table constants in threadgroup memory once per
+    // threadgroup; keel_mxfp4_tab becomes a single TG load. The
+    // per-block scale d stays outside the dot, so values and
+    // accumulation order are unchanged (bit-identical by
+    // construction). (A simd_shuffle register table was rejected
+    // at design time: the b-loop trip count is per-lane, and a
+    // shuffle sourcing an exited lane is undefined.)
+    // PHASE28: the LUT decode is the grouped kernels' DEFAULT
+    // (paired screen: +11.2 tok/s median over the select chain,
+    // 15/15 runs separated; bit-identical per-row math, greedy
+    // md5 unchanged). UNDERKEEL_MXFP4_TAB=stock restores the
+    // select-chain tab for A/B purposes.
+    let lut_tab = ablate != "decode"
+        && std::env::var("UNDERKEEL_MXFP4_TAB").map(|v| v != "stock").unwrap_or(true);
+    let lut_fill = if lut_tab {
+        "    threadgroup float mxfp4_lut[16];\n    { uint tid_tg = sg * 32u + lane; if (tid_tg < 16u) { mxfp4_lut[tid_tg] = keel_mxfp4_tab_scalar(tid_tg); } threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+    } else {
+        ""
+    };
     let tab = if ablate == "decode" {
         r#"inline float keel_mxfp4_tab(uint nib) {
     return float(nib);
+}
+"#
+    } else if lut_tab {
+        r#"inline float keel_mxfp4_tab_scalar(uint nib) {
+    uint m = nib & 7u;
+    float v = m <= 4u ? float(m) : (m == 5u ? 6.0f : (m == 6u ? 8.0f : 12.0f));
+    return (nib & 8u) != 0u ? -v : v;
+}
+inline float keel_mxfp4_tab(uint nib, threadgroup float* lut) {
+    return lut[nib];
 }
 "#
     } else {
@@ -6050,6 +6080,9 @@ fn mxfp4_grp_src(rows: usize, cols: usize, nsg: usize, nr: usize, kind: u8) -> S
         }}
 "#
             ));
+        }
+        if lut_tab {
+            s = s.replace("& 0xFu)", "& 0xFu, mxfp4_lut)");
         }
         s
     };
@@ -6093,7 +6126,7 @@ kernel void keel_mxfp4_gateup(
     const uint il = (lane & 3u) << 3u;
     const uint qoff = il & 15u;
     const uint qsh = il >= 16u ? 4u : 0u;
-    device const uchar* rows_g = wgs + ulong(first_row) * {row_bytes}ul;
+{lut_fill}    device const uchar* rows_g = wgs + ulong(first_row) * {row_bytes}ul;
     device const uchar* rows_u = wus + ulong(first_row) * {row_bytes}ul;
 {sg_decl}{su_decl}    for (uint b = ix; b < {nb}u; b += 8u) {{
         device const float* xb = x + b * 32u + il;
@@ -6105,6 +6138,7 @@ kernel void keel_mxfp4_gateup(
 }}
 "#,
             tab = tab,
+            lut_fill = lut_fill,
             erows = rows * row_bytes,
             nsg = nsg,
             nr = nr,
@@ -6151,7 +6185,7 @@ kernel void keel_mxfp4_down(
     const uint il = (lane & 3u) << 3u;
     const uint qoff = il & 15u;
     const uint qsh = il >= 16u ? 4u : 0u;
-    device const uchar* rows_w = ws + ulong(first_row) * {row_bytes}ul;
+{lut_fill}    device const uchar* rows_w = ws + ulong(first_row) * {row_bytes}ul;
     device const float* xs = x + ulong(slot) * {cols}u;
 {s_decl}    for (uint b = ix; b < {nb}u; b += 8u) {{
         device const float* xb = xs + b * 32u + il;
@@ -6163,6 +6197,7 @@ kernel void keel_mxfp4_down(
 }}
 "#,
             tab = tab,
+            lut_fill = lut_fill,
             erows = rows * row_bytes,
             nsg = nsg,
             nr = nr,
