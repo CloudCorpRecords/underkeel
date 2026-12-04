@@ -3089,6 +3089,7 @@ struct SplitKP {
     uint win;
     float scale;
     uint n_splits;
+    uint nsg;
 };
 
 struct AttnFlashBP {
@@ -3148,7 +3149,7 @@ kernel void attn_splitk_p1(
 
     for (uint base = p_beg; base < p_end; base += 64u) {
         uint tlen = min(64u, p_end - base);
-        for (uint t = sg; t < tlen; t += 8u) {
+        for (uint t = sg; t < tlen; t += prm.nsg) {
             device const float4* ks4 = (device const float4*)(kc + ulong(base + t) * qstride + kvh_off);
             threadgroup const float4* qs4 = (threadgroup const float4*)qsh;
             float s = 0.0f;
@@ -12503,6 +12504,16 @@ kernel void moe_route1(
                     }
                 }
             };
+            // PHASE19 (copy-only): attention-core decomposition arms +
+            // 128-thread split-K screening gate (see the dispatch block
+            // below). Hoisted here because sprm carries nsg.
+            static AABL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let aabl = AABL.get_or_init(|| std::env::var("UNDERKEEL_ATTN_ABLATE").unwrap_or_default()).as_str();
+            static T128: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let t128 = *T128.get_or_init(|| std::env::var("UNDERKEEL_SPLITK_T128").map(|v| v != "0").unwrap_or(false))
+                && hd <= 128
+                && matches!(kv.kv_fmt, KvFmt::F32);
+            let tw: u64 = if t128 { 128 } else { 256 };
             #[repr(C)]
             struct SplitKP {
                 hd: u32,
@@ -12513,6 +12524,7 @@ kernel void moe_route1(
                 win: u32,
                 scale: f32,
                 n_splits: u32,
+                nsg: u32,
             }
             let sprm = SplitKP {
                 hd: hd as u32,
@@ -12523,6 +12535,7 @@ kernel void moe_route1(
                 win: win as u32,
                 scale,
                 n_splits,
+                nsg: (tw >> 5) as u32,
             };
             let p1 = match kv.kv_fmt {
                 KvFmt::F32 => self.pipes.attn_splitk_p1.as_ref().unwrap(),
@@ -12531,6 +12544,10 @@ kernel void moe_route1(
             };
             let p2 = self.pipes.attn_splitk_p2.as_ref().unwrap();
             let act = self.act.as_ref().expect("act arena");
+            // UNDERKEEL_ATTN_ABLATE=nop1|nop2 skips one split-K phase
+            // (timing-only; output garbage). tw comes from the hoisted
+            // gate above (UNDERKEEL_SPLITK_T128, F32 KV + hd<=128).
+            if aabl != "nop1" {
             enc.set_compute_pipeline_state(p1);
             enc.set_buffer(0, Some(act), q);
             enc.set_buffer(1, Some(kvbuf), kv.k_off[layer]);
@@ -12540,8 +12557,10 @@ kernel void moe_route1(
             enc.set_bytes(5, std::mem::size_of::<SplitKP>() as u64, &sprm as *const _ as *const _);
             enc.dispatch_thread_groups(
                 MTLSize { width: heads as u64, height: n_splits as u64, depth: 1 },
-                MTLSize { width: 256, height: 1, depth: 1 },
+                MTLSize { width: tw, height: 1, depth: 1 },
             );
+            }
+            if aabl != "nop2" {
             enc.set_compute_pipeline_state(p2);
             enc.set_buffer(0, Some(&self.splitk_buf), 0);
             enc.set_buffer(1, Some(&self.splitk_buf), 8192);
@@ -12549,8 +12568,9 @@ kernel void moe_route1(
             enc.set_bytes(3, std::mem::size_of::<SplitKP>() as u64, &sprm as *const _ as *const _);
             enc.dispatch_thread_groups(
                 MTLSize { width: heads as u64, height: 1, depth: 1 },
-                MTLSize { width: 256, height: 1, depth: 1 },
+                MTLSize { width: tw, height: 1, depth: 1 },
             );
+            }
             return;
         }
         if kv.is_f16() {
