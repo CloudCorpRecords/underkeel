@@ -2771,6 +2771,11 @@ impl GgufLlm {
             1 => true,
             _ => std::env::var("UNDERKEEL_EXPERT_GEMM").map(|v| v != "0").unwrap_or(true),
         };
+        // PHASE38 pricing arms (TIMING ONLY - outputs are garbage;
+        // for submitA stage bounds in a pricing run, never a config):
+        // skip the Attn dispatch / the StdPrep dispatch in submitA.
+        let p38_skip_attn = std::env::var("UNDERKEEL_P38_SKIP_ATTN").is_ok();
+        let p38_skip_prep = std::env::var("UNDERKEEL_P38_SKIP_PREP").is_ok();
         let (mut t_a, mut t_g, mut t_b) = (0.0f64, 0.0f64, 0.0f64);
         // PHASE37 pricing harness (env-gated, read-only): per-layer
         // expert bucket counts for this chunk, printed once below.
@@ -2912,7 +2917,7 @@ impl GgufLlm {
                                 // ROUND10: one batched std_prep_g_b dispatch
                                 // for all T rows (strides derived from the
                                 // offset map); fallback = per-token loop.
-                                let batched = r10_prep_b && runtime.encode_std_prep_b(
+                                let batched = !p38_skip_prep && r10_prep_b && runtime.encode_std_prep_b(
                                     enc, kv,
                                     map_off(*q, 0), map_off(*kk, 0), map_off(*v, 0),
                                     *layer, *nq, *nk, *fr, *heads, *kvh, *hd,
@@ -2921,7 +2926,9 @@ impl GgufLlm {
                                     ((map_off(*kk, 1) - map_off(*kk, 0)) / 4) as usize,
                                     ((map_off(*v, 1) - map_off(*v, 0)) / 4) as usize,
                                 );
-                                if !batched {
+                                if p38_skip_prep {
+                                    // PHASE38 pricing skip (timing bound only).
+                                } else if !batched {
                                     for t in 0..t_n {
                                         let mut o2 = op.clone();
                                         if let Op::StdPrep { q, k: kk, v, .. } = &mut o2 {
@@ -2938,13 +2945,15 @@ impl GgufLlm {
                                 // for all T rows (only when the op carries
                                 // no fused prep of its own); fallback =
                                 // per-token loop.
-                                let batched = r10_attn_b && prep.is_none() && runtime.encode_attn_flash_b(
+                                let batched = !p38_skip_attn && r10_attn_b && prep.is_none() && runtime.encode_attn_flash_b(
                                     enc, map_off(*q, 0), kv, *layer, map_off(*out, 0),
                                     *heads, *hd, *kvh, *win, *scale, start_pos, t_n,
                                     ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
                                     ((map_off(*out, 1) - map_off(*out, 0)) / 4) as usize,
                                 );
-                                if !batched {
+                                if p38_skip_attn {
+                                    // PHASE38 pricing skip (timing bound only).
+                                } else if !batched {
                                     for t in 0..t_n {
                                         let mut o2 = op.clone();
                                         if let Op::Attn { q, k: kk, v, out, .. } = &mut o2 {
