@@ -690,6 +690,131 @@ impl UnderkeelEngine {
 
 
     /// Run an isolated pure `n=1` decode benchmark (no streaming overhead) matching `llama-bench`.
+
+    /// PHASE21 gate harness — the M2 checkbig instrument pointed at
+    /// the DECODE path. Records a sequential greedy chain with full
+    /// logit rows under the STOCK config (f32 KV, FA off), then
+    /// teacher-forced replays of the same recorded inputs under:
+    /// (a) stock again — the control, which must read exact zero;
+    /// (b) f16 KV (Step 0 config); (c) FA decode on f32 KV;
+    /// (d) FA decode on f16 KV. Every generated position is
+    /// compared: argmax agreement + mean KL both directions +
+    /// max |dlogit|. The gate (fixed in advance): a config passes
+    /// at >=99.9% argmax agreement AND mean KL(ref||cfg) <= 1e-4.
+    /// Prompts are expected to include long-context arms (>=1024);
+    /// the position set is whatever the caller built.
+    pub fn fa_gate_run(&mut self, prompts: &[Vec<u32>], gen: usize) {
+        fn argmax(l: &[f32]) -> u32 {
+            let mut bi = 0u32;
+            let mut bv = f32::NEG_INFINITY;
+            for (i, &v) in l.iter().enumerate() {
+                if v > bv {
+                    bv = v;
+                    bi = i as u32;
+                }
+            }
+            bi
+        }
+        fn kl_psq(p: &[f32], q: &[f32]) -> f64 {
+            let mxp = p.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mxq = q.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sp = 0f64;
+            let mut sq = 0f64;
+            for i in 0..p.len() {
+                sp += (p[i] - mxp).exp() as f64;
+                sq += (q[i] - mxq).exp() as f64;
+            }
+            let mut kl = 0f64;
+            for i in 0..p.len() {
+                let pi = ((p[i] - mxp).exp() as f64 / sp).max(1e-12);
+                let qi = ((q[i] - mxq).exp() as f64 / sq).max(1e-12);
+                kl += pi * (pi.ln() - qi.ln());
+            }
+            kl
+        }
+        let llm = match &mut self.backend {
+            Backend::Standard(llm) => llm,
+            _ => {
+                eprintln!("fagate: standard (GGUF) backend only");
+                return;
+            }
+        };
+        // Phase A — record under stock (f32 KV, FA off).
+        llm.set_fa_decode(false);
+        llm.set_kv_fmt(KvFmt::F32);
+        let mut chains: Vec<(Vec<u32>, Vec<u32>, Vec<Vec<f32>>)> = Vec::new();
+        for prompt in prompts {
+            let cur = *prompt.last().expect("prompt");
+            llm.reset();
+            llm.prefill(&prompt[..prompt.len() - 1], true);
+            let mut inputs: Vec<u32> = Vec::with_capacity(gen + 1);
+            let mut rows: Vec<Vec<f32>> = Vec::with_capacity(gen);
+            inputs.push(cur);
+            for i in 0..gen {
+                let l = llm.forward_logits(inputs[i]).to_vec();
+                inputs.push(argmax(&l));
+                rows.push(l);
+            }
+            chains.push((prompt.clone(), inputs, rows));
+            println!(
+                "fagate record: prompt len={} cumulative chains={}",
+                prompt.len(),
+                chains.len()
+            );
+        }
+        // Phases B.. — replay under each config, compare every row.
+        let configs: [(&str, KvFmt, bool); 4] = [
+            ("control (f32, FA off)", KvFmt::F32, false),
+            ("f16 KV (Step 0)", KvFmt::F16, false),
+            ("FA decode (f32 KV)", KvFmt::F32, true),
+            ("FA decode (f16 KV)", KvFmt::F16, true),
+        ];
+        for (name, kv, fa) in configs {
+            llm.set_fa_decode(fa);
+            llm.set_kv_fmt(kv);
+            let mut tot_pos = 0usize;
+            let mut tot_agree = 0usize;
+            let mut sum_kl_rc = 0f64;
+            let mut sum_kl_cr = 0f64;
+            let mut max_dlogit = 0f32;
+            for (prompt, inputs, rows) in &chains {
+                llm.reset();
+                llm.prefill(&prompt[..prompt.len() - 1], true);
+                for i in 0..gen {
+                    let l = llm.forward_logits(inputs[i]);
+                    let sr = &rows[i];
+                    if argmax(sr) == argmax(l) {
+                        tot_agree += 1;
+                    }
+                    sum_kl_rc += kl_psq(sr, l);
+                    sum_kl_cr += kl_psq(l, sr);
+                    for t in 0..sr.len() {
+                        let d = (sr[t] - l[t]).abs();
+                        if d > max_dlogit {
+                            max_dlogit = d;
+                        }
+                    }
+                    tot_pos += 1;
+                }
+            }
+            let n = tot_pos.max(1) as f64;
+            let agree_pct = 100.0 * tot_agree as f64 / n;
+            let mean_kl = sum_kl_rc / n;
+            let verdict = if agree_pct >= 99.9 && mean_kl <= 1e-4 {
+                "GATE PASS"
+            } else {
+                "GATE FAIL"
+            };
+            println!(
+                "fagate CONFIG {name}: positions={tot_pos} agree={tot_agree} ({agree_pct:.4}%) meanKL(ref||cfg)={mean_kl:.3e} meanKL(cfg||ref)={:.3e} max|dlogit|={max_dlogit:.6} -> {verdict}",
+                sum_kl_cr / n
+            );
+        }
+        // Restore stock config for whatever runs next in-process.
+        llm.set_fa_decode(false);
+        llm.set_kv_fmt(KvFmt::F32);
+    }
+
     pub fn bench_n1(&mut self, prompt_ids: &[u32], gen: usize, ngram_k: Option<usize>) -> (f64, f64, usize) {
         self.reset();
         match &mut self.backend {
