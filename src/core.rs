@@ -5787,6 +5787,13 @@ pub struct Runtime {
     fa_sel: u32, // PHASE22: env-selected FA version that set_fa_decode(true) restores
     untracked_on: bool,
     concurrent_on: bool,
+    /// PHASE27: shared-event chain for async submission — the core
+    /// buffers are hazard-untracked, so command buffers on the queue
+    /// do NOT serialize against each other; chained buffers wait /
+    /// signal this event to restore exact ordering (see
+    /// chain_cmd_begin). chain_val = last signaled value (0 = none).
+    chain_event: Option<SharedEvent>,
+    chain_val: u64,
     arena: Option<Buffer>,
     arena_cap: u64,
     arena_cur: u64,
@@ -7307,6 +7314,8 @@ impl Runtime {
             fa_sel,
             untracked_on,
             concurrent_on,
+            chain_event: None,
+            chain_val: 0,
             arena: None,
             arena_cap: 0,
             arena_cur: 0,
@@ -9736,20 +9745,26 @@ impl Runtime {
         true
     }
 
-    /// Encode and run one SEGMENT of ops as its own command buffer
-    /// (commit + wait). Whole-token graphs use this once per token;
-    /// the Qwen3.5-122B driver uses it per layer phase because its
-    /// expert staging is data-dependent on router logits that only
-    /// exist after the dense segment completes (scheduler delta,
-    /// logged in the experiment log 2026-11-29). Returns false —
-    /// encoding nothing — when the segment is unsupported.
-    pub fn encode_segment(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> bool {
+    /// PHASE27: encode one SEGMENT of ops into a fresh command buffer
+    /// WITHOUT committing it. Returns None — encoding nothing — when
+    /// the segment is unsupported. The caller owns commit/wait policy:
+    /// encode_segment (commit+wait, the standing behavior) and
+    /// encode_segment_async (commit, no wait) are both built on this.
+    fn build_segment_buffer(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> Option<CommandBuffer> {
+        use metal::foreign_types::ForeignTypeRef as _;
         self.arena_stage = None;
         if kv.buf.is_none() || !self.ops_supported(ops) {
-            return false;
+            return None;
         }
+        let cmd = self.queue.new_command_buffer().to_owned();
+        self.encode_ops_into(&cmd, ops, kv, pos);
+        Some(cmd)
+    }
+
+    /// PHASE27: the encode half of build_segment_buffer, against a
+    /// caller-provided command buffer (used by the chained submit).
+    fn encode_ops_into(&mut self, cmd: &CommandBufferRef, ops: &[Op], kv: &KvState, pos: usize) {
         let t_enc0 = std::time::Instant::now();
-        let cmd = self.queue.new_command_buffer();
         if self.concurrent_on {
             // Concurrent dispatch (diagnostic sequence): encode the
             // segment grouped by dependency level (op_levels), with
@@ -9795,12 +9810,107 @@ impl Runtime {
             enc.end_encoding();
         }
         self.stat_enc += t_enc0.elapsed().as_secs_f64();
+    }
+
+    /// Encode and run one SEGMENT of ops as its own command buffer
+    /// (commit + wait). Whole-token graphs use this once per token;
+    /// the Qwen3.5-122B driver uses it per layer phase because its
+    /// expert staging is data-dependent on router logits that only
+    /// exist after the dense segment completes (scheduler delta,
+    /// logged in the experiment log 2026-11-29). Returns false —
+    /// encoding nothing — when the segment is unsupported.
+    pub fn encode_segment(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> bool {
+        let Some(cmd) = self.build_segment_buffer(ops, kv, pos) else {
+            return false;
+        };
         let t0 = std::time::Instant::now();
         cmd.commit();
         cmd.wait_until_completed();
         self.stat_wall += t0.elapsed().as_secs_f64();
         self.stat_n += 1;
         true
+    }
+
+    /// PHASE27: encode a segment and commit it WITHOUT waiting.
+    /// Returns the owned command buffer so the caller can wait on
+    /// it later. NOTE: with hazard-untracked core buffers this
+    /// provides NO ordering against other in-flight buffers — a
+    /// later buffer's GPU work may start before this one finishes.
+    /// Callers that need ordering must use the chained variants
+    /// (encode_segment_chained / submit_encoder_chained). Returns
+    /// None — encoding nothing — when the segment is unsupported.
+    pub fn encode_segment_async(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> Option<CommandBuffer> {
+        let cmd = self.build_segment_buffer(ops, kv, pos)?;
+        cmd.commit();
+        self.stat_n += 1;
+        Some(cmd)
+    }
+
+    /// PHASE27: begin a chained command buffer — it waits on the
+    /// chain event's last signaled value, so its GPU work cannot
+    /// start until the previous chained buffer's GPU work has
+    /// finished. Measured necessity (Phase 27 bisect): with
+    /// hazard-untracked core buffers, an unchained later buffer
+    /// starts on the GPU while the previous one is still running
+    /// (23/23 layers overlapped), corrupting every buffer handoff.
+    /// Pair with chain_cmd_commit.
+    fn chain_cmd_begin(&mut self) -> CommandBuffer {
+        use metal::foreign_types::ForeignTypeRef as _;
+        if self.chain_event.is_none() {
+            self.chain_event = Some(self.device.new_shared_event());
+        }
+        let cmd = self.queue.new_command_buffer().to_owned();
+        if self.chain_val > 0 {
+            let ev = self.chain_event.as_ref().unwrap();
+            cmd.encode_wait_for_event(ev, self.chain_val);
+        }
+        cmd
+    }
+
+    /// PHASE27: signal the chain event at the end of a chained
+    /// buffer, commit it, and return it for later CPU waits.
+    fn chain_cmd_commit(&mut self, cmd: CommandBuffer) -> CommandBuffer {
+        let val = self.chain_val + 1;
+        {
+            let ev = self.chain_event.as_ref().expect("chain event");
+            cmd.encode_signal_event(ev, val);
+        }
+        cmd.commit();
+        self.chain_val = val;
+        self.stat_n += 1;
+        cmd
+    }
+
+    /// PHASE27: encode_segment on the shared-event chain — commit
+    /// without waiting, GPU-ordered against the previous chained
+    /// buffer by the event. Returns None — encoding nothing and
+    /// leaving the chain untouched — when the segment is
+    /// unsupported (the caller's sync fallback is then responsible
+    /// for draining ordering itself, which its wait does).
+    pub fn encode_segment_chained(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> Option<CommandBuffer> {
+        self.arena_stage = None;
+        if kv.buf.is_none() || !self.ops_supported(ops) {
+            return None;
+        }
+        let cmd = self.chain_cmd_begin();
+        self.encode_ops_into(&cmd, ops, kv, pos);
+        Some(self.chain_cmd_commit(cmd))
+    }
+
+    /// PHASE27: wait for a previously committed async buffer and
+    /// apply the standing error policy (a failed MoE command buffer
+    /// is fatal, same message as submit_encoder).
+    pub fn wait_cmd(&self, cmd: &CommandBufferRef) {
+        cmd.wait_until_completed();
+        if cmd.status() == MTLCommandBufferStatus::Error {
+            panic!("MoE command buffer failed");
+        }
+    }
+
+    /// PHASE27: non-blocking error check for an async buffer whose
+    /// completion is already implied by a later buffer's wait.
+    pub fn cmd_errored(cmd: &CommandBufferRef) -> bool {
+        cmd.status() == MTLCommandBufferStatus::Error
     }
 
 
@@ -9888,6 +9998,88 @@ impl Runtime {
         }
         self.stat_n += 1;
         true
+    }
+
+    /// PHASE27: submit_encoder without the wait — encode via the
+    /// closure, commit, and return the owned command buffer so the
+    /// caller can overlap further CPU encode with this buffer's GPU
+    /// execution and wait later (see wait_cmd). Error status is the
+    /// caller's responsibility at its wait point.
+    pub fn submit_encoder_async<F>(&mut self, f: F) -> Option<CommandBuffer>
+    where
+        F: FnOnce(&Runtime, &ComputeCommandEncoderRef),
+    {
+        self.arena_stage = None;
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer().to_owned();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            f(self, &enc);
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        cmd.commit();
+        self.stat_n += 1;
+        Some(cmd)
+    }
+
+    /// PHASE27: submit_encoder on the shared-event chain — encode
+    /// via the closure into a chained buffer (waits on the previous
+    /// chained buffer's signal, signals its own at the end), commit
+    /// without a CPU wait, and return the buffer.
+    pub fn submit_encoder_chained<F>(&mut self, f: F) -> Option<CommandBuffer>
+    where
+        F: FnOnce(&Runtime, &ComputeCommandEncoderRef),
+    {
+        self.arena_stage = None;
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.chain_cmd_begin();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            f(self, &enc);
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        Some(self.chain_cmd_commit(cmd))
+    }
+
+    /// PHASE27 (harness-only): absolute GPU (start, end) timestamps
+    /// of a completed command buffer. (0, -1) when unavailable.
+    pub fn cmd_gpu_times(cmd: &CommandBufferRef) -> (f64, f64) {
+        unsafe {
+            #[allow(unused_imports)]
+            use metal::foreign_types::{ForeignType as _, ForeignTypeRef as _};
+            use metal::objc::{msg_send, sel, sel_impl};
+            let p = cmd.as_ptr() as *mut metal::objc::runtime::Object;
+            let ok: bool = msg_send![p, respondsToSelector: sel!(GPUStartTime)];
+            if ok {
+                let gs: f64 = msg_send![p, GPUStartTime];
+                let ge: f64 = msg_send![p, GPUEndTime];
+                (gs, ge)
+            } else {
+                (0.0, -1.0)
+            }
+        }
+    }
+
+    /// PHASE27 (harness-only): GPU execution span (seconds) of a
+    /// completed command buffer, via the same GPUStartTime/GPUEndTime
+    /// properties the BARE probe reads. -1.0 when unavailable.
+    pub fn cmd_gpu_span(cmd: &CommandBufferRef) -> f64 {
+        unsafe {
+            #[allow(unused_imports)]
+            use metal::foreign_types::{ForeignType as _, ForeignTypeRef as _};
+            use metal::objc::{msg_send, sel, sel_impl};
+            let p = cmd.as_ptr() as *mut metal::objc::runtime::Object;
+            let ok: bool = msg_send![p, respondsToSelector: sel!(GPUStartTime)];
+            if ok {
+                let gs: f64 = msg_send![p, GPUStartTime];
+                let ge: f64 = msg_send![p, GPUEndTime];
+                if ge > gs { ge - gs } else { -1.0 }
+            } else {
+                -1.0
+            }
+        }
     }
 
 

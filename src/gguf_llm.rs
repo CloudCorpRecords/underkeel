@@ -2109,6 +2109,281 @@ impl GgufLlm {
         })
     }
 
+    /// PHASE27 (Milestone B phase 2, lever 1): admission for the
+    /// async submission structure. Env-gated
+    /// (UNDERKEEL_GPTOSS_ASYNC=1, default off) and only ever entered
+    /// when the grouped MXFP4 admission already holds, so the stock
+    /// and generic paths are structurally untouched.
+    fn moe_async_enabled(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_ASYNC").map(|v| v == "1").unwrap_or(false))
+    }
+
+    /// PHASE27: encode_experts_grouped with the wait removed — same
+    /// bids/weights host write, same 4 dispatches, committed via
+    /// submit_encoder_chained (shared-event ordered against the
+    /// previous chained buffer). This body MUST stay in lockstep
+    /// with encode_experts_grouped; the only difference is
+    /// commit/wait policy.
+    fn encode_experts_grouped_async(&mut self, li: usize, selected: &[(usize, f32)], last: bool) -> Option<metal::CommandBuffer> {
+        let plan = self.moe.as_ref().expect("grouped MoE");
+        let layer = &plan.layers[li];
+        let k = selected.len();
+        if k == 0 || k > 8 {
+            return None;
+        }
+        let hidden = self.cfg.hidden;
+        let ff = plan.ff;
+        let eps = self.cfg.eps;
+        let (gate, up, down) = (layer.gate, layer.up, layer.down);
+        let (gb, ub, db) = (layer.gate_bias, layer.up_bias, layer.down_bias);
+        let (bids, bscales, bslotm, bsloto, bacc, bx, bh) =
+            (plan.bids, plan.bscales, plan.bslotm, plan.bsloto, plan.bacc, plan.bx, plan.bh);
+        let wnext = layer.next_norm;
+        let lm = if last { Some(plan.lm.clone()) } else { None };
+        let mut ids = [0f32; 8];
+        let mut ws = [0f32; 8];
+        for (i, &(id, w)) in selected.iter().enumerate() {
+            ids[i] = f32::from_bits(id as u32);
+            ws[i] = w;
+        }
+        self.rt.write_act(bids, &ids[..k]);
+        self.rt.write_act(bscales, &ws[..k]);
+        let pos = self.pos;
+        let rt = &mut self.rt;
+        let kv = &self.kv;
+        rt.submit_encoder_chained(|runtime, enc| {
+            assert!(
+                runtime.encode_mxfp4_gateup(enc, &gate, &up, gb.as_ref(), ub.as_ref(), bids, bh, bslotm, ff, hidden, k),
+                "grouped gateup encode failed"
+            );
+            assert!(
+                runtime.encode_mxfp4_down(enc, &down, db.as_ref(), bids, bslotm, bsloto, hidden, ff, k),
+                "grouped down encode failed"
+            );
+            runtime.encode_moe_fma0(enc, bacc, bsloto, bscales, hidden, k);
+            runtime.encode_op(
+                enc,
+                &Op::ResNorm { bf: bacc, bx, bh, wnext, n: hidden, eps },
+                kv,
+                pos,
+            );
+            if let Some(lm) = &lm {
+                runtime.encode_op(enc, lm, kv, pos);
+            }
+        })
+    }
+
+    /// PHASE27 (lever 1): forward_moe with the synchronous submission
+    /// structure removed. The only CPU waits left are the ones the
+    /// data dependency forces: per layer, experts(li) is committed
+    /// WITHOUT a wait and attn(li+1) is encoded + committed right
+    /// behind it (its CPU encode overlaps experts(li) executing on
+    /// the GPU); the single wait on the attn(li+1) buffer gates
+    /// route(li+1), the first consumer of attn(li+1)'s output.
+    /// GPU-side ordering between the buffers is NOT free: the core
+    /// buffers are hazard-untracked, so an unchained later buffer
+    /// starts while the previous one still runs (measured: 23/23
+    /// layers overlapped, output corrupt). Every async submit here
+    /// therefore rides the Runtime's shared-event chain — each
+    /// buffer waits on the previous buffer's signal before its GPU
+    /// work starts and signals its own completion at the end.
+    /// The final experts buffer (carrying the lm head) is waited
+    /// before return so the logits readback sees completed work.
+    /// Same ops, same order, same accumulation as the sync grouped
+    /// path — buffer boundaries are the only change, so output is
+    /// bit-identical by construction. plan.bids reuse is
+    /// hazard-safe: the bids write for layer li+1 happens after the
+    /// attn(li+1) wait, hence after experts(li) completed.
+    /// UNDERKEEL_GPTOSS_TIMING=1 prints P27TIMING lines (GPU spans
+    /// per segment + CPU route/encode/wait split) every 64 tokens.
+    fn forward_moe_async(&mut self, tok: u32) {
+        let n_layers = self.moe.as_ref().expect("MoE forward").layers.len();
+        let pos = self.pos;
+        static P27TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let p27timing = *P27TIMING.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_TIMING").map(|v| v == "1").unwrap_or(false));
+        static P27A: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static P27E: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static P27R: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static P27C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static P27W: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static P27N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static P27OVL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        use std::sync::atomic::Ordering::Relaxed as P27O;
+        let mut pending_attn: Option<metal::CommandBuffer> = None;
+        let mut prev_experts: Option<metal::CommandBuffer> = None;
+        // Fallback state: attn for the current layer was already run
+        // synchronously (async segment build declined).
+        let mut attn_ready = false;
+        for li in 0..n_layers {
+            // --- attention(li): the completion point ---
+            if li == 0 {
+                let (lo, hi) = {
+                    let layer = &self.moe.as_ref().unwrap().layers[li];
+                    (layer.ops_lo, layer.ops_hi)
+                };
+                let seg = self.graph.ops[lo..hi].to_vec();
+                assert!(
+                    self.rt.encode_embed_ops(&self.graph, &self.kv, pos, tok, &seg),
+                    "MoE attention segment {li} failed"
+                );
+            } else if attn_ready {
+                attn_ready = false;
+            } else {
+                let t0 = std::time::Instant::now();
+                let buf = pending_attn.take().expect("async attn buffer");
+                self.rt.wait_cmd(&buf);
+                if p27timing {
+                    P27W.fetch_add(t0.elapsed().as_nanos() as u64, P27O);
+                    let s = Runtime::cmd_gpu_span(&buf);
+                    if s > 0.0 {
+                        P27A.fetch_add((s * 1e9) as u64, P27O);
+                    }
+                    if let Some(eb) = &prev_experts {
+                        let s = Runtime::cmd_gpu_span(eb);
+                        if s > 0.0 {
+                            P27E.fetch_add((s * 1e9) as u64, P27O);
+                        }
+                        // PHASE27 BISECT: did attn(li) start before
+                        // experts(li-1) ended on the GPU?
+                        let (es, ee) = Runtime::cmd_gpu_times(eb);
+                        let (as_, _ae) = Runtime::cmd_gpu_times(&buf);
+                        if ee > 0.0 && as_ > 0.0 && as_ < ee {
+                            P27OVL.fetch_add(1, P27O);
+                        }
+                    }
+                }
+                if let Some(eb) = prev_experts.take() {
+                    assert!(!Runtime::cmd_errored(&eb), "MoE command buffer failed");
+                }
+            }
+            // --- route(li) on CPU: needs attn(li)'s output ---
+            let t1 = std::time::Instant::now();
+            let selected = self.route_layer(li);
+            if p27timing {
+                P27R.fetch_add(t1.elapsed().as_nanos() as u64, P27O);
+            }
+            // GPT-OSS gate debugging hooks, same position as the
+            // sync path (post-attention residual / routing record).
+            if pos == 0 {
+                if let Ok(path) = std::env::var("UNDERKEEL_RESID_DUMP") {
+                    use std::io::Write as _;
+                    let hidden = self.cfg.hidden;
+                    let mut row = vec![0f32; hidden];
+                    self.rt.read_act(self.graph.x, &mut row);
+                    let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let mut f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .expect("resid dump file");
+                    let _ = f.write_all(&bytes);
+                }
+            }
+            if let Ok(path) = std::env::var("UNDERKEEL_ROUTE_DUMP") {
+                use std::io::Write as _;
+                static RF: std::sync::OnceLock<std::sync::Mutex<std::io::BufWriter<std::fs::File>>> =
+                    std::sync::OnceLock::new();
+                let f = RF.get_or_init(|| {
+                    std::sync::Mutex::new(std::io::BufWriter::new(
+                        std::fs::File::create(&path).expect("route dump file"),
+                    ))
+                });
+                let ids: Vec<String> = selected.iter().map(|(i, _)| i.to_string()).collect();
+                let ws: Vec<String> = selected.iter().map(|(_, w)| format!("{w:.9}")).collect();
+                let mut g = f.lock().unwrap();
+                let _ = writeln!(g, "{} {} {} {}", pos, li, ids.join(","), ws.join(" "));
+                let _ = g.flush();
+            }
+            // --- experts(li) async; attn(li+1) async behind it ---
+            let t2 = std::time::Instant::now();
+            if li + 1 < n_layers {
+                let eb = self.encode_experts_grouped_async(li, &selected, false);
+                assert!(eb.is_some(), "MoE expert segment {li} failed");
+                prev_experts = eb;
+                // PHASE27 BISECT KNOBS (harness-only, default off):
+                // WEXP waits the experts buffer immediately (kills
+                // experts-GPU || attn-encode overlap); WATT waits the
+                // attn buffer immediately after its commit.
+                static P27WEXP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                static P27WATT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let wexp = *P27WEXP.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_ASYNC_WEXP").map(|v| v == "1").unwrap_or(false));
+                let watt = *P27WATT.get_or_init(|| std::env::var("UNDERKEEL_GPTOSS_ASYNC_WATT").map(|v| v == "1").unwrap_or(false));
+                if wexp {
+                    let b = prev_experts.as_ref().expect("experts buffer");
+                    self.rt.wait_cmd(b);
+                }
+                let (lo, hi) = {
+                    let layer = &self.moe.as_ref().unwrap().layers[li + 1];
+                    (layer.ops_lo, layer.ops_hi)
+                };
+                let seg = self.graph.ops[lo..hi].to_vec();
+                match self.rt.encode_segment_chained(&seg, &self.kv, pos) {
+                    Some(b) => {
+                        if watt {
+                            self.rt.wait_cmd(&b);
+                        }
+                        pending_attn = Some(b);
+                    }
+                    None => {
+                        // Segment unsupported on the async build:
+                        // fall back to the sync segment (queued
+                        // after the experts buffer, so ordering is
+                        // preserved; its wait also completes the
+                        // experts buffer, whose error we check here).
+                        assert!(
+                            self.rt.encode_segment(&seg, &self.kv, pos),
+                            "MoE attention segment {} failed",
+                            li + 1
+                        );
+                        if let Some(eb) = prev_experts.take() {
+                            assert!(!Runtime::cmd_errored(&eb), "MoE command buffer failed");
+                        }
+                        attn_ready = true;
+                    }
+                }
+            } else {
+                let eb = self.encode_experts_grouped_async(li, &selected, true);
+                let b = eb.expect("MoE expert segment (last) failed");
+                self.rt.wait_cmd(&b);
+                if p27timing {
+                    let s = Runtime::cmd_gpu_span(&b);
+                    if s > 0.0 {
+                        P27E.fetch_add((s * 1e9) as u64, P27O);
+                    }
+                }
+            }
+            if p27timing {
+                P27C.fetch_add(t2.elapsed().as_nanos() as u64, P27O);
+                let n = P27N.fetch_add(1, P27O) + 1;
+                if n % (64 * n_layers as u64) == 0 {
+                    let (a, e, r, c, w) = (
+                        P27A.load(P27O),
+                        P27E.load(P27O),
+                        P27R.load(P27O),
+                        P27C.load(P27O),
+                        P27W.load(P27O),
+                    );
+                    eprintln!(
+                        "P27TIMING n={n} per-token ms: attn_gpu={:.3} exp_gpu={:.3} route={:.3} enc_cpu={:.3} wait={:.3} accounted_wall={:.3} buf_overlaps={}",
+                        a as f64 / 64e6,
+                        e as f64 / 64e6,
+                        r as f64 / 64e6,
+                        c as f64 / 64e6,
+                        w as f64 / 64e6,
+                        (r + c + w) as f64 / 64e6,
+                        P27OVL.swap(0, P27O)
+                    );
+                    P27A.store(0, P27O);
+                    P27E.store(0, P27O);
+                    P27R.store(0, P27O);
+                    P27C.store(0, P27O);
+                    P27W.store(0, P27O);
+                }
+            }
+        }
+    }
+
     /// Attention, then only the router's top-k experts. Leaves logits in `graph.logits`.
     #[cfg(not(target_os = "macos"))]
     fn forward_moe(&mut self, _tok: u32) {
@@ -2132,6 +2407,12 @@ impl GgufLlm {
         // PHASE26: grouped MXFP4 expert path (env-gated; see
         // moe_grouped_ok). Falls back per-layer if an encode declines.
         let grouped = self.moe_grouped_ok();
+        // PHASE27: async submission structure (env-gated; grouped
+        // admission required) — see forward_moe_async.
+        if grouped && self.moe_async_enabled() {
+            self.forward_moe_async(tok);
+            return;
+        }
         let n_layers = self.moe.as_ref().expect("MoE forward").layers.len();
         let pos = self.pos;
         // PHASE26 (harness-only, default off): segment pricing for the
