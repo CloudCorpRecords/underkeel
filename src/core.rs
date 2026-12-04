@@ -4813,6 +4813,202 @@ DEFINE_ATTN_FA2_MMA_128(attn_fa2_mma_q8_128,  uchar, FA2_LOAD_KV_Q8(kc, 4ul),   
 DEFINE_ATTN_FA2_MMA_64(attn_fa2_mma_f32_64,   float, FA2_LOAD_KV_F32(kc, 64ul),  FA2_LOAD_KV_F32(vc, 64ul))
 DEFINE_ATTN_FA2_MMA_64(attn_fa2_mma_f16_64,   half,  FA2_LOAD_KV_F16(kc, 64ul),  FA2_LOAD_KV_F16(vc, 64ul))
 DEFINE_ATTN_FA2_MMA_64(attn_fa2_mma_q8_64,    uchar, FA2_LOAD_KV_Q8(kc, 2ul),    FA2_LOAD_KV_Q8(vc, 2ul))
+
+#define FA2_LOAD_NONE(BUF, HD_UL)
+DEFINE_ATTN_FA2_MMA_128(attn_fa2_mma_f32_128_nl, float, FA2_LOAD_NONE(kc, 128ul), FA2_LOAD_NONE(vc, 128ul))
+
+// PHASE39 pricing arms (TIMING ONLY - outputs are garbage; selected
+// by UNDERKEEL_P39_ARM in encode_attn_fa2_mma; never a config).
+kernel void attn_fa2_mma_f32_128_nr(
+    device const float* q [[buffer(0)]],
+    device const float* kc [[buffer(1)]],
+    device const float* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AttnFlashBP& prm [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 ntg [[threadgroups_per_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    const uint tid = tid2.x;
+    const uint head = tg.x;
+    const uint q_blk = (ntg.y - 1u) - tg.y;
+    const uint q_base = q_blk * 32u;
+    const uint k_batch = prm.k_batch;
+    if (q_base >= k_batch) return;
+    const uint kvh_i = head / prm.group;
+    const uint q_sg_base = q_base + sg * 8u;
+    const bool sg_active = q_sg_base < k_batch;
+    const uint min_pos_tg = prm.start_pos + q_base;
+    const uint max_pos_tg = prm.start_pos + min(q_base + 31u, k_batch - 1u);
+    const uint win_start_tg = (prm.win != 0u && min_pos_tg + 1u > prm.win) ? (min_pos_tg + 1u - prm.win) : 0u;
+    const uint k_lim = max_pos_tg + 1u;
+    threadgroup half sq[32 * 128];
+    threadgroup float4 shared4k[256];
+    threadgroup half s_p[4 * 256];
+    threadgroup half* skv = (threadgroup half*)shared4k;
+    threadgroup float* ss_sg = ((threadgroup float*)shared4k) + sg * 256u;
+    threadgroup float* so_sg = ss_sg;
+    threadgroup half* sp_sg = s_p + sg * 256u;
+    for (uint it = 0u; it < 8u; it++) {
+        uint idx = tid + it * 128u;
+        uint qr = idx >> 5u, d4 = (idx & 31u) << 2u;
+        uint qp = q_base + qr;
+        *(threadgroup half4*)(sq + qr * 128u + d4) = (qp < k_batch)
+            ? half4(*(device const float4*)(q + ulong(qp) * prm.q_stride + ulong(head) * 128ul + d4))
+            : half4(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float row_m[8], row_l[8];
+    for (uint r = 0u; r < 8u; r++) { row_m[r] = -1e30f; row_l[r] = 0.0f; }
+    simdgroup_float8x8 o0(0.0f), o1(0.0f), o2(0.0f), o3(0.0f);
+    simdgroup_float8x8 o4(0.0f), o5(0.0f), o6(0.0f), o7(0.0f);
+    simdgroup_float8x8 o8(0.0f), o9(0.0f), o10(0.0f), o11(0.0f);
+    simdgroup_float8x8 o12(0.0f), o13(0.0f), o14(0.0f), o15(0.0f);
+    for (uint k_tile = win_start_tg; k_tile < k_lim; k_tile += 32u) {
+        bool tile_active = k_tile <= (prm.start_pos + q_sg_base + 7u);
+        simdgroup_float8x8 s0(0.0f), s1(0.0f), s2(0.0f), s3(0.0f);
+        { const uint d_base = 0u; FA2_LOAD_KV_F32(kc, 128ul); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FA2_MMA_QK_CHUNK(128u, 0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        { const uint d_base = 64u; FA2_LOAD_KV_F32(kc, 128ul); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FA2_MMA_QK_CHUNK(128u, 64u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_active && tile_active) {
+            simdgroup_store(s0, ss_sg + 0u,  32u);
+            simdgroup_store(s1, ss_sg + 8u,  32u);
+            simdgroup_store(s2, ss_sg + 16u, 32u);
+            simdgroup_store(s3, ss_sg + 24u, 32u);
+            simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            bool full_unmasked = (prm.win == 0u) && ((k_tile + 31u) <= (prm.start_pos + q_sg_base));
+            float alpha[8];
+            bool need_rescale = false;
+            for (uint r = 0u; r < 8u; r++) {
+                uint q_abs = prm.start_pos + q_sg_base + r;
+                uint ws_r = (prm.win != 0u && q_abs + 1u > prm.win) ? (q_abs + 1u - prm.win) : 0u;
+                uint kp = k_tile + lane;
+                bool valid = full_unmasked || (kp >= ws_r && kp <= q_abs);
+                float s = valid ? (ss_sg[r * 32u + lane] * prm.scale) : -1e30f;
+                float m_tile = simd_max(s);
+                float m_old = row_m[r];
+                if (m_tile > -1e29f) {
+                    float m_new = max(m_old, m_tile);
+                    float a = (m_new > m_old) ? exp(m_old - m_new) : 1.0f;
+                    if (m_new > m_old && m_old > -1e29f) need_rescale = true;
+                    alpha[r] = a;
+                    float p = valid ? exp(s - m_new) : 0.0f;
+                    float l_tile = simd_sum(p);
+                    row_m[r] = m_new;
+                    row_l[r] = row_l[r] * a + l_tile;
+                    sp_sg[r * 32u + lane] = half(p);
+                } else {
+                    alpha[r] = 1.0f;
+                    sp_sg[r * 32u + lane] = 0.0h;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            // P39 ARM-NR: rescale round-trip removed (timing only)
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        { const uint d_base = 0u; FA2_LOAD_KV_F32(vc, 128ul); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FA2_MMA_PV_CHUNK(o0, o1, o2, o3, o4, o5, o6, o7);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        { const uint d_base = 64u; FA2_LOAD_KV_F32(vc, 128ul); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FA2_MMA_PV_CHUNK(o8, o9, o10, o11, o12, o13, o14, o15);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg_active) {
+        for (uint r = 0u; r < 8u; r++) { row_l[r] = (row_l[r] > 0.0f) ? (1.0f / row_l[r]) : 0.0f; }
+        FA2_MMA_FINALIZE_4(o0, o1, o2, o3, 128ul, 0u);
+        FA2_MMA_FINALIZE_4(o4, o5, o6, o7, 128ul, 32u);
+        FA2_MMA_FINALIZE_4(o8, o9, o10, o11, 128ul, 64u);
+        FA2_MMA_FINALIZE_4(o12, o13, o14, o15, 128ul, 96u);
+    }
+}
+
+kernel void attn_fa2_mma_f32_128_ns(
+    device const float* q [[buffer(0)]],
+    device const float* kc [[buffer(1)]],
+    device const float* vc [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AttnFlashBP& prm [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 ntg [[threadgroups_per_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    const uint tid = tid2.x;
+    const uint head = tg.x;
+    const uint q_blk = (ntg.y - 1u) - tg.y;
+    const uint q_base = q_blk * 32u;
+    const uint k_batch = prm.k_batch;
+    if (q_base >= k_batch) return;
+    const uint kvh_i = head / prm.group;
+    const uint q_sg_base = q_base + sg * 8u;
+    const bool sg_active = q_sg_base < k_batch;
+    const uint min_pos_tg = prm.start_pos + q_base;
+    const uint max_pos_tg = prm.start_pos + min(q_base + 31u, k_batch - 1u);
+    const uint win_start_tg = (prm.win != 0u && min_pos_tg + 1u > prm.win) ? (min_pos_tg + 1u - prm.win) : 0u;
+    const uint k_lim = max_pos_tg + 1u;
+    threadgroup half sq[32 * 128];
+    threadgroup float4 shared4k[256];
+    threadgroup half s_p[4 * 256];
+    threadgroup half* skv = (threadgroup half*)shared4k;
+    threadgroup float* ss_sg = ((threadgroup float*)shared4k) + sg * 256u;
+    threadgroup float* so_sg = ss_sg;
+    threadgroup half* sp_sg = s_p + sg * 256u;
+    for (uint it = 0u; it < 8u; it++) {
+        uint idx = tid + it * 128u;
+        uint qr = idx >> 5u, d4 = (idx & 31u) << 2u;
+        uint qp = q_base + qr;
+        *(threadgroup half4*)(sq + qr * 128u + d4) = (qp < k_batch)
+            ? half4(*(device const float4*)(q + ulong(qp) * prm.q_stride + ulong(head) * 128ul + d4))
+            : half4(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float row_m[8], row_l[8];
+    for (uint r = 0u; r < 8u; r++) { row_m[r] = -1e30f; row_l[r] = 0.0f; }
+    simdgroup_float8x8 o0(0.0f), o1(0.0f), o2(0.0f), o3(0.0f);
+    simdgroup_float8x8 o4(0.0f), o5(0.0f), o6(0.0f), o7(0.0f);
+    simdgroup_float8x8 o8(0.0f), o9(0.0f), o10(0.0f), o11(0.0f);
+    simdgroup_float8x8 o12(0.0f), o13(0.0f), o14(0.0f), o15(0.0f);
+    for (uint k_tile = win_start_tg; k_tile < k_lim; k_tile += 32u) {
+        bool tile_active = k_tile <= (prm.start_pos + q_sg_base + 7u);
+        simdgroup_float8x8 s0(0.0f), s1(0.0f), s2(0.0f), s3(0.0f);
+        { const uint d_base = 0u; FA2_LOAD_KV_F32(kc, 128ul); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FA2_MMA_QK_CHUNK(128u, 0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        { const uint d_base = 64u; FA2_LOAD_KV_F32(kc, 128ul); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FA2_MMA_QK_CHUNK(128u, 64u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // P39 ARM-NS: scalar softmax block removed (timing only)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        { const uint d_base = 0u; FA2_LOAD_KV_F32(vc, 128ul); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FA2_MMA_PV_CHUNK(o0, o1, o2, o3, o4, o5, o6, o7);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        { const uint d_base = 64u; FA2_LOAD_KV_F32(vc, 128ul); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FA2_MMA_PV_CHUNK(o8, o9, o10, o11, o12, o13, o14, o15);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg_active) {
+        for (uint r = 0u; r < 8u; r++) { row_l[r] = (row_l[r] > 0.0f) ? (1.0f / row_l[r]) : 0.0f; }
+        FA2_MMA_FINALIZE_4(o0, o1, o2, o3, 128ul, 0u);
+        FA2_MMA_FINALIZE_4(o4, o5, o6, o7, 128ul, 32u);
+        FA2_MMA_FINALIZE_4(o8, o9, o10, o11, 128ul, 64u);
+        FA2_MMA_FINALIZE_4(o12, o13, o14, o15, 128ul, 96u);
+    }
+}
+
 "#;
 
 const MSL_KV_SHIFT: &str = r#"
@@ -5550,6 +5746,7 @@ pub struct Runtime {
     moe_route_pipe: std::cell::RefCell<Option<(ComputePipelineState, ComputePipelineState)>>,
     moe_fma_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
     moe_silu_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
+    p39_arm_pipes: std::cell::RefCell<Vec<Option<ComputePipelineState>>>,
     moe_gather_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
     moe_bcombine_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
     moe_combine_pipe: std::cell::RefCell<Option<ComputePipelineState>>,
@@ -6844,6 +7041,7 @@ impl Runtime {
             moe_route_pipe: std::cell::RefCell::new(None),
             moe_fma_pipe: std::cell::RefCell::new(None),
             moe_silu_pipe: std::cell::RefCell::new(None),
+            p39_arm_pipes: std::cell::RefCell::new(vec![None, None, None]),
             moe_gather_pipe: std::cell::RefCell::new(None),
             moe_bcombine_pipe: std::cell::RefCell::new(None),
             moe_combine_pipe: std::cell::RefCell::new(None),
@@ -11634,14 +11832,21 @@ kernel void moe_route_topk3_b(
         q_stride: usize,
         out_stride: usize,
     ) -> bool {
-        let pipe = match (kv.kv_fmt, hd) {
-            (KvFmt::F32, 128) => self.pipes.attn_fa2_mma_f32_128.as_ref(),
-            (KvFmt::F16, 128) => self.pipes.attn_fa2_mma_f16_128.as_ref(),
-            (KvFmt::Q8_0, 128) => self.pipes.attn_fa2_mma_q8_128.as_ref(),
-            (KvFmt::F32, 64) => self.pipes.attn_fa2_mma_f32_64.as_ref(),
-            (KvFmt::F16, 64) => self.pipes.attn_fa2_mma_f16_64.as_ref(),
-            (KvFmt::Q8_0, 64) => self.pipes.attn_fa2_mma_q8_64.as_ref(),
-            _ => None,
+        // PHASE39 pricing arms (TIMING ONLY - outputs are garbage;
+        // never a config): UNDERKEEL_P39_ARM swaps in a gutted
+        // clone of the f32/128 FA2 kernel.
+        let arm_pipe = if kv.kv_fmt == KvFmt::F32 && hd == 128 { self.p39_arm_pipe() } else { None };
+        let pipe = match &arm_pipe {
+            Some(p) => Some(p),
+            None => match (kv.kv_fmt, hd) {
+                (KvFmt::F32, 128) => self.pipes.attn_fa2_mma_f32_128.as_ref(),
+                (KvFmt::F16, 128) => self.pipes.attn_fa2_mma_f16_128.as_ref(),
+                (KvFmt::Q8_0, 128) => self.pipes.attn_fa2_mma_q8_128.as_ref(),
+                (KvFmt::F32, 64) => self.pipes.attn_fa2_mma_f32_64.as_ref(),
+                (KvFmt::F16, 64) => self.pipes.attn_fa2_mma_f16_64.as_ref(),
+                (KvFmt::Q8_0, 64) => self.pipes.attn_fa2_mma_q8_64.as_ref(),
+                _ => None,
+            },
         };
         let Some(pipe) = pipe else { return false };
         let act = self.act.as_ref().expect("act arena");
@@ -11677,6 +11882,24 @@ kernel void moe_route_topk3_b(
             MTLSize { width: 128, height: 1, depth: 1 },
         );
         true
+    }
+
+    /// PHASE39 pricing arms: lazily built pipes for the gutted
+    /// attn_fa2_mma_f32_128 clones (env UNDERKEEL_P39_ARM =
+    /// nr|ns|nl). TIMING ONLY - the arm kernels produce garbage.
+    fn p39_arm_pipe(&self) -> Option<ComputePipelineState> {
+        let arm = match std::env::var("UNDERKEEL_P39_ARM").as_deref() {
+            Ok("nr") => 0usize,
+            Ok("ns") => 1usize,
+            Ok("nl") => 2usize,
+            _ => return None,
+        };
+        let mut cache = self.p39_arm_pipes.borrow_mut();
+        if cache[arm].is_none() {
+            let name = ["attn_fa2_mma_f32_128_nr", "attn_fa2_mma_f32_128_ns", "attn_fa2_mma_f32_128_nl"][arm];
+            cache[arm] = pipe_opt(&self.device, MSL_FLASH_ATTN, name);
+        }
+        cache[arm].clone()
     }
 
     fn moe_silu_pipeline(&self) -> ComputePipelineState {
