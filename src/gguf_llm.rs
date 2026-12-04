@@ -2910,6 +2910,15 @@ impl GgufLlm {
         // expert bucket counts for this chunk, printed once below.
         let p37_stats = std::env::var("UNDERKEEL_P37_ROUTE_STATS").is_ok();
         let mut p37_counts: Vec<usize> = Vec::new();
+        // PHASE40 pricing harness (env-gated, read-only): per-chunk
+        // grouped-stage tile accounting, printed once below.
+        // tilemax = every big group pays ceil(max_cnt/64) tiles (the
+        // dispatch grid height is set by the largest bucket);
+        // tileper = each group pays only its own ceil(cnt/64) tiles.
+        let p40_stats = std::env::var("UNDERKEEL_P40_STATS").is_ok();
+        let (mut p40_grp, mut p40_real, mut p40_tilemax, mut p40_tileper, mut p40_tileper32) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
+        let time_t = dbg_t || p40_stats;
         let mut pred: Option<u32> = None;
         let mut lm_logits: Vec<f32> = Vec::new();
         {
@@ -3146,7 +3155,7 @@ impl GgufLlm {
                         }
                     }
                 });
-                if dbg_t { t_a += t0.elapsed().as_secs_f64(); }
+                if time_t { t_a += t0.elapsed().as_secs_f64(); }
                 let t0 = std::time::Instant::now();
                 // CPU grouping (submit_encoder has waited, ids are final).
                 rt.read_act(plan.pbids, &mut ids_f);
@@ -3166,7 +3175,7 @@ impl GgufLlm {
                     }
                     rt.write_act(plan.pgroups, &gf);
                 }
-                if dbg_t { t_g += t0.elapsed().as_secs_f64(); }
+                if time_t { t_g += t0.elapsed().as_secs_f64(); }
                 let t0 = std::time::Instant::now();
                 let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
                 // PHASE39: the small groups are the prefix of the
@@ -3190,6 +3199,20 @@ impl GgufLlm {
                     .map(|&(_, _, c)| c)
                     .max()
                     .unwrap_or(0);
+                if p40_stats && p37_expert_gemm {
+                    let big = &groups[n_small..];
+                    p40_grp += big.len();
+                    let mut per = 0usize;
+                    let mut per32 = 0usize;
+                    for &(_, _, c) in big {
+                        p40_real += c;
+                        per += 64 * c.div_ceil(64);
+                        per32 += 32 * c.div_ceil(32);
+                    }
+                    p40_tileper += per;
+                    p40_tileper32 += per32;
+                    p40_tilemax += big.len() * 64 * max_cnt_big.div_ceil(64);
+                }
                 let skip_exp = std::env::var("UNDERKEEL_R9_SKIP_EXPERTS").is_ok();
                 rt.submit_encoder(|runtime, enc| {
                     runtime.encode_gather_rows(enc, plan.bh, plan.pidx, plan.pgx, rows_used, hidden);
@@ -3306,10 +3329,17 @@ impl GgufLlm {
                         "batch expert resnorm failed"
                     );
                 });
-                if dbg_t { t_b += t0.elapsed().as_secs_f64(); }
+                if time_t { t_b += t0.elapsed().as_secs_f64(); }
             }
             if dbg_t {
                 eprintln!("[r9] chunk t={t_n} submitA={:.1}ms group={:.1}ms submitB={:.1}ms", t_a * 1e3, t_g * 1e3, t_b * 1e3);
+            }
+            if p40_stats {
+                eprintln!(
+                    "[p40] chunk start={} submitB={:.1} grp={} real={} tilemax={} tileper={} tileper32={} tail={} maxw={}",
+                    start_pos, t_b * 1e3, p40_grp, p40_real, p40_tilemax, p40_tileper, p40_tileper32,
+                    p40_tileper - p40_real, p40_tilemax - p40_tileper
+                );
             }
             if p37_stats && !p37_counts.is_empty() {
                 let mut sorted = p37_counts.clone();

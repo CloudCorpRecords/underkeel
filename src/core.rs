@@ -5740,7 +5740,7 @@ pub struct Runtime {
     keel_q4k_dual_v_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
     keel_q4k_dual_sel_v_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, usize), ComputePipelineState>>,
     keel_q4k_grp_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
-    keel_grp_b_pipes: std::cell::RefCell<std::collections::HashMap<(u8, usize, usize, u32), ComputePipelineState>>, // PHASE37: grouped-expert DIRECT_B MMA pipes, per (fmt tag, out, inn, cap bits)
+    keel_grp_b_pipes: std::cell::RefCell<std::collections::HashMap<(u8, usize, usize, u32, bool), ComputePipelineState>>, // PHASE37: grouped-expert DIRECT_B MMA pipes, per (fmt tag, out, inn, cap bits, PHASE40 exit flag)
     keel_q4k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_q6k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
     moe_route_pipe: std::cell::RefCell<Option<(ComputePipelineState, ComputePipelineState)>>,
@@ -5856,7 +5856,37 @@ fn indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64, groups
 /// expert projections; the only new arithmetic is index arithmetic.
 /// Reduction order per output is the DIRECT_B order (KL-class, the
 /// Phase 36 class), not the indexed kernel's.
+/// PHASE40: fagate override for the grouped-body early exit
+/// (-1 = env, 0 = off, 1 = on). Mirrors the Phase 39 hybrid
+/// override pattern, but lives here: the flag is consumed at
+/// grouped-pipe build time in this module.
+static P40_EXIT_OVERRIDE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_p40_exit_override(v: i32) {
+    P40_EXIT_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn p40_exit_override() -> i32 {
+    P40_EXIT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// PHASE40 candidate gate: override wins; otherwise the env
+/// (UNDERKEEL_P40_EXIT, opt-in until promoted).
+fn p40_exit_enabled() -> bool {
+    match p40_exit_override() {
+        0 => false,
+        1 => true,
+        _ => std::env::var("UNDERKEEL_P40_EXIT").is_ok_and(|v| v != "0"),
+    }
+}
+
 fn grouped_expert_mma_msl(src: String, stride: u64) -> String {
+    // PHASE40: when enabled, add an early return for threadgroups
+    // whose token tile starts beyond the group count (they would
+    // otherwise run the full dequant+MMA loop and write nothing;
+    // n_lim == 0 in the epilogue, so this is bit-identical).
+    let p40_exit = p40_exit_enabled();
     let needle = "    constant uint2& kp [[buffer(3)]],";
     assert!(src.contains(needle), "grouped MMA: kp buffer needle");
     let src = src.replacen(
@@ -5872,9 +5902,14 @@ fn grouped_expert_mma_msl(src: String, stride: u64) -> String {
     let src = src.replacen(needle, "    uint3 tid2 [[thread_position_in_threadgroup]])", 1);
     let needle = "    const uint k_len = kp.x;";
     assert!(src.contains(needle), "grouped MMA: k_len needle");
+    let exit_line = if p40_exit {
+        "\n    if (tg.y * 64u >= k_len) return;"
+    } else {
+        ""
+    };
     let src = src.replacen(
         needle,
-        "    const uint grp = tg.z;\n    const uint eid = groups[grp * 3u];\n    const uint tok_base = groups[grp * 3u + 1u];\n    const uint k_len = groups[grp * 3u + 2u];",
+        &format!("    const uint grp = tg.z;\n    const uint eid = groups[grp * 3u];\n    const uint tok_base = groups[grp * 3u + 1u];\n    const uint k_len = groups[grp * 3u + 2u];{exit_line}"),
         1,
     );
     let needle = "    device const uchar* row_p = w + ulong(min(tg_row + r_loc,";
@@ -12463,7 +12498,7 @@ kernel void moe_bcombine_k(
             Fmt::Q6_K if cols % 256 == 0 => (6, (rows * (cols / 256) * 210) as u64),
             _ => return None,
         };
-        let key = (tag, rows, cols, cap.to_bits());
+        let key = (tag, rows, cols, cap.to_bits(), p40_exit_enabled());
         if let Some(p) = self.keel_grp_b_pipes.borrow().get(&key) {
             return Some(p.clone());
         }
