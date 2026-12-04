@@ -13430,6 +13430,7 @@ kernel void moe_route1(
             // hoisted); the stock table is untouched for the stock
             // path and v1, and SPLITK_N still overrides both.
             let fa3_shape = self.fa_version() >= 3
+                && sinks.is_none()
                 && hd % 32 == 0
                 && hd <= 256
                 && match kv.kv_fmt {
@@ -13519,7 +13520,18 @@ kernel void moe_route1(
             // threadgroup merge); hd > 256 keeps stock under v3.
             let fa_mode = self.fa_version();
             let v3 = fa_mode >= 3;
+            // PHASE25 (merge adaptation): sinks-bearing layers
+            // (gpt-oss) NEVER take an FA p1 - the FA kernels carry
+            // no sink seeding; the sink-seeded split-K p1 is the
+            // only correct path when sinks are present. (On the
+            // phase21 line no loadable arch had sinks, so the
+            // predicate did not need the clause; the mainline
+            // SplitKP has_sink field is layout-compatible -
+            // appended last in both the Rust and MSL structs -
+            // so the FA kernels read their 9-field prefix
+            // unchanged.)
             let use_fa = fa_mode != 0
+                && sinks.is_none()
                 && hd % 32 == 0
                 && match kv.kv_fmt {
                     KvFmt::F32 => {
