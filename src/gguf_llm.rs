@@ -2735,10 +2735,15 @@ impl GgufLlm {
         // opt-in until gated + formal-proven. KL-class by
         // construction (f16 activation transpose + tiled MMA
         // reduction order) — see ROUND40-PHASE36 report.
+        // PHASE36 PROMOTED (ROUND40): the segment GEMM is the
+        // default for MoE prefill (KL-class, fagate PASS
+        // 2688/2688 mean KL 2.9e-6, formals +31–38%).
+        // UNDERKEEL_PREFILL_GEMM=0 restores the bit-exact
+        // indexed dispatch; the fagate override still wins.
         let p36_gemm = match prefill_gemm_override() {
             0 => false,
             1 => true,
-            _ => std::env::var("UNDERKEEL_PREFILL_GEMM").map(|v| v == "1").unwrap_or(false),
+            _ => std::env::var("UNDERKEEL_PREFILL_GEMM").map(|v| v != "0").unwrap_or(true),
         };
         let (mut t_a, mut t_g, mut t_b) = (0.0f64, 0.0f64, 0.0f64);
         let mut pred: Option<u32> = None;
