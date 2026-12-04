@@ -137,7 +137,7 @@ impl UnderkeelEngine {
                 gfmt,
             )
         } else {
-            let mut llm = GgufLlm::load_with_kv(p, max_ctx, kv_fmt);
+            let mut llm = GgufLlm::load_with_kv(p, max_ctx, kv_fmt)?;
             llm.prefix_cache = true;
             let wb = llm.cfg.weight_bytes;
             let fmt = llm.kv_fmt();

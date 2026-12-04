@@ -7407,7 +7407,33 @@ impl Runtime {
     /// (Re)allocate the weight and activation arenas for a model build.
     /// Called once per model per process in practice; a rebuild (after
     /// a failed build, or a different model) starts from clean buffers.
-    pub fn begin_model(&mut self, weight_bytes: u64, act_bytes: u64) {
+    pub fn begin_model(&mut self, weight_bytes: u64, act_bytes: u64) -> Result<(), String> {
+        // Metal refuses any single buffer larger than the device's
+        // max_buffer_length, and the metal crate surfaces that refusal
+        // silently: the arena slot comes back None, or holding a buffer
+        // that reports length 0. Before this check, the first stage()
+        // then panicked with the misleading "stage before begin_model".
+        // The limit is a fixed per-device property (9,534,832,640 bytes
+        // on a 16 GB M1 Pro), not a free-RAM threshold: a 12.2 GB weight
+        // arena can never be a single buffer there, however much memory
+        // is free. Refuse up front, in plain words, instead.
+        let max_buffer = self.device.max_buffer_length();
+        let gb = |b: u64| b as f64 / 1_000_000_000.0;
+        if weight_bytes > max_buffer || act_bytes > max_buffer {
+            let (what, need) = if weight_bytes > max_buffer {
+                ("weights", weight_bytes)
+            } else {
+                ("activations", act_bytes)
+            };
+            return Err(format!(
+                "model too large for this GPU: its {what} need a single {:.2} GB Metal buffer \
+                 ({need} bytes), but {} allows at most {:.2} GB per buffer ({max_buffer} bytes). \
+                 This model cannot be loaded on this device.",
+                gb(need),
+                self.device.name(),
+                gb(max_buffer),
+            ));
+        }
         let arena_opts = if self.arena_private_on {
             let mut o = MTLResourceOptions::StorageModePrivate;
             if self.untracked_on {
@@ -7429,6 +7455,30 @@ impl Runtime {
         self.act = Some(self.device.new_buffer(act_bytes.max(1), self.buf_opts()));
         self.act_cap = act_bytes;
         self.act_cur = 0;
+        // At or under the limit an allocation can still come back
+        // unusable (see above). Verify the arenas really hold what was
+        // requested instead of letting a later stage() trip over it.
+        let usable = |slot: &Option<Buffer>, need: u64| {
+            slot.as_ref().map(|b| b.length() >= need.max(1)).unwrap_or(false)
+        };
+        if !usable(&self.arena, weight_bytes) || !usable(&self.act, act_bytes) {
+            let (what, need) = if !usable(&self.arena, weight_bytes) {
+                ("weights", weight_bytes)
+            } else {
+                ("activations", act_bytes)
+            };
+            self.arena = None;
+            self.act = None;
+            return Err(format!(
+                "GPU buffer allocation failed: Metal could not provide a usable {:.2} GB buffer \
+                 for the model's {what} on {} (device per-buffer limit {:.2} GB). \
+                 This model cannot be loaded on this device.",
+                gb(need),
+                self.device.name(),
+                gb(max_buffer),
+            ));
+        }
+        Ok(())
     }
 
     /// Free the temporary blit-staging buffer after model weight staging completes.
@@ -15466,7 +15516,7 @@ mod kv_tests {
         let fr_bytes = unsafe {
             std::slice::from_raw_parts(fr_vec.as_ptr() as *const u8, fr_vec.len() * 4)
         };
-        rt.begin_model(align256(fr_bytes.len() as u64) + 1024, 65536);
+        rt.begin_model(align256(fr_bytes.len() as u64) + 1024, 65536).unwrap();
         let fr_ref = rt.stage(fr_bytes, Fmt::F32, 1, hf as u64);
         rt.finish_staging();
 

@@ -216,7 +216,13 @@ fn main() {
             });
             let max_ctx = (prompt_len + gen + 128).max(512);
             let t_load = std::time::Instant::now();
-            let mut eng = UnderkeelEngine::load(&path, model_spec, max_ctx).expect("load model");
+            let mut eng = match UnderkeelEngine::load(&path, model_spec, max_ctx) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            };
             println!(
                 "Loaded {} (arch={}, {:.2} GB) in {:.2}s",
                 eng.model_name,
@@ -280,7 +286,13 @@ fn main() {
             });
             let max_long = long_lens.iter().max().cloned().unwrap_or(short_len);
             let max_ctx = (max_long + gen + 128).max(512);
-            let mut eng = UnderkeelEngine::load(&path, model_spec, max_ctx).expect("load model");
+            let mut eng = match UnderkeelEngine::load(&path, model_spec, max_ctx) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            };
             println!("Loaded {} (arch={})", eng.model_name, eng.arch);
             let seeds = [
                 "The capital of France is",
@@ -351,7 +363,13 @@ fn main() {
                 std::process::exit(1);
             });
             let max_ctx = (prompt_len + gen + 128).max(512);
-            let mut eng = UnderkeelEngine::load(&path, model_spec, max_ctx).expect("load model");
+            let mut eng = match UnderkeelEngine::load(&path, model_spec, max_ctx) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            };
             println!("Loaded {} (arch={})", eng.model_name, eng.arch);
             let seeds = [
                 "The capital of France is",
@@ -392,7 +410,13 @@ fn main() {
                 .map(|s| s.parse().expect("token id"))
                 .collect();
             let max_ctx = (tokens.len() + 128).max(512);
-            let mut eng = UnderkeelEngine::load(&path, &args[2], max_ctx).expect("load model");
+            let mut eng = match UnderkeelEngine::load(&path, &args[2], max_ctx) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            };
             println!("Loaded {} (arch={})", eng.model_name, eng.arch);
             eng.logit_dump(&tokens, &args[4]);
         }
@@ -563,7 +587,13 @@ fn main() {
                 }
             };
             let t_load = std::time::Instant::now();
-            let mut eng = UnderkeelEngine::load(&path, model_spec, max_ctx).expect("load model");
+            let mut eng = match UnderkeelEngine::load(&path, model_spec, max_ctx) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            };
             eprintln!(
                 "[underkeel] ready: {} ({}, {:.2} GB) in {:.2}s",
                 eng.model_name,

@@ -887,11 +887,11 @@ pub struct GgufLlm {
 impl GgufLlm {
     /// Load any standard GGUF Transformer (`qwen3`, `qwen2`, `llama`, `mistral`, ...)
     /// directly into a `StorageModePrivate` Metal weight arena and build its fused `core::Graph`.
-    pub fn load<P: AsRef<Path>>(path: P, max_ctx: usize) -> Self {
+    pub fn load<P: AsRef<Path>>(path: P, max_ctx: usize) -> std::io::Result<Self> {
         Self::load_with_kv(path, max_ctx, KvFmt::from_env())
     }
 
-    pub fn load_with_kv<P: AsRef<Path>>(path: P, max_ctx: usize, kv_fmt: KvFmt) -> Self {
+    pub fn load_with_kv<P: AsRef<Path>>(path: P, max_ctx: usize, kv_fmt: KvFmt) -> std::io::Result<Self> {
         let mut f = File::open(path.as_ref()).expect("open gguf");
         let hdr = parse_typed(&mut f).expect("parse gguf header");
         let vocab_strs = parse_vocab(&mut f).unwrap_or_default();
@@ -1024,7 +1024,8 @@ impl GgufLlm {
         }
 
         let mut rt = Runtime::new().expect("Metal CORE runtime init failed");
-        rt.begin_model(weight_bytes, act_bytes);
+        rt.begin_model(weight_bytes, act_bytes)
+            .map_err(std::io::Error::other)?;
 
         let stacked_on = std::env::var("LLM_STACKED")
             .map(|v| v != "0" && v != "off")
@@ -1658,7 +1659,7 @@ impl GgufLlm {
             rt.prewarm_batch_pipes(&graph, &[64]);
         }
 
-        Self {
+        Ok(Self {
             cfg,
             vocab_strs,
             rt,
@@ -1673,7 +1674,7 @@ impl GgufLlm {
             n_keep: 4,
             kv_shifts: 0,
             moe_skip_lm: false,
-        }
+        })
     }
 
     fn alloc_kv_state(rt: &Runtime, layers: usize, kv_dim: usize, cap: usize, kv_fmt: KvFmt) -> KvState {
