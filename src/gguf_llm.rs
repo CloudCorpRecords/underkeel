@@ -1038,7 +1038,13 @@ impl GgufLlm {
         // attn_scale below (rotation is orthogonal, so the net effect
         // on q.k is mscale^2 * scale; llama.cpp's context compensation
         // cancels back to exactly this mscale).
-        let yarn: Option<(f64, f64, f64, f64)> = if hdr
+        // GPT-OSS gate debugging (harness-only, default off):
+        // UNDERKEEL_GPTOSS_ABLATE=sinks|window|yarn drops one gpt-oss
+        // feature at a time so a KL-gate failure can be attributed.
+        let gptoss_ablate = std::env::var("UNDERKEEL_GPTOSS_ABLATE").unwrap_or_default();
+        let yarn: Option<(f64, f64, f64, f64)> = if gptoss_ablate.contains("yarn") {
+            None
+        } else if hdr
             .get(&format!("{}.rope.scaling.type", cfg.arch))
             .and_then(|v| v.as_str())
             == Some("yarn")
@@ -1261,9 +1267,12 @@ impl GgufLlm {
             } else {
                 stage_vec(&mut rt, &format!("blk.{l}.ffn_norm.weight"))
             };
-            let w_sinks = hdr
-                .tensor(&format!("blk.{l}.attn_sinks.weight"))
-                .map(|_| stage_vec(&mut rt, &format!("blk.{l}.attn_sinks.weight")));
+            let w_sinks = if gptoss_ablate.contains("sinks") {
+                None
+            } else {
+                hdr.tensor(&format!("blk.{l}.attn_sinks.weight"))
+                    .map(|_| stage_vec(&mut rt, &format!("blk.{l}.attn_sinks.weight")))
+            };
 
             let is_local_layer = match cfg.arch.as_str() {
                 "gemma3" => (l + 1) % 6 != 0,
@@ -1272,7 +1281,7 @@ impl GgufLlm {
                 "gpt-oss" => l % 2 == 0,
                 _ => cfg.sliding_window > 0,
             };
-            let layer_win = if is_local_layer && cfg.sliding_window > 0 && cfg.sliding_window < max_ctx {
+            let layer_win = if is_local_layer && cfg.sliding_window > 0 && cfg.sliding_window < max_ctx && !gptoss_ablate.contains("window") {
                 cfg.sliding_window
             } else {
                 0
@@ -1934,6 +1943,42 @@ impl GgufLlm {
             };
             assert!(ok, "MoE attention segment {li} failed");
             let selected = self.route_layer(li);
+            // GPT-OSS gate debugging (harness-only): UNDERKEEL_RESID_DUMP
+            // writes the post-attention residual (== llama ffn_inp-{li})
+            // for position 0, one 2880-f32 row per layer, in layer order.
+            if pos == 0 {
+                if let Ok(path) = std::env::var("UNDERKEEL_RESID_DUMP") {
+                    use std::io::Write as _;
+                    let hidden = self.cfg.hidden;
+                    let mut row = vec![0f32; hidden];
+                    self.rt.read_act(self.graph.x, &mut row);
+                    let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let mut f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .expect("resid dump file");
+                    let _ = f.write_all(&bytes);
+                }
+            }
+            // GPT-OSS gate debugging (harness-only): UNDERKEEL_ROUTE_DUMP
+            // appends "pos layer ids weights" lines for comparison
+            // against llama.cpp's captured ffn_moe_topk / probs.
+            if let Ok(path) = std::env::var("UNDERKEEL_ROUTE_DUMP") {
+                use std::io::Write as _;
+                static RF: std::sync::OnceLock<std::sync::Mutex<std::io::BufWriter<std::fs::File>>> =
+                    std::sync::OnceLock::new();
+                let f = RF.get_or_init(|| {
+                    std::sync::Mutex::new(std::io::BufWriter::new(
+                        std::fs::File::create(&path).expect("route dump file"),
+                    ))
+                });
+                let ids: Vec<String> = selected.iter().map(|(i, _)| i.to_string()).collect();
+                let ws: Vec<String> = selected.iter().map(|(_, w)| format!("{w:.9}")).collect();
+                let mut g = f.lock().unwrap();
+                let _ = writeln!(g, "{} {} {} {}", pos, li, ids.join(","), ws.join(" "));
+                let _ = g.flush();
+            }
             let expert_ops = self.expert_ops(li, &selected, li + 1 == n_layers);
             assert!(
                 self.rt.encode_segment(&expert_ops, &self.kv, pos),

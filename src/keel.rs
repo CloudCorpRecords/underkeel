@@ -3884,7 +3884,7 @@ kernel void {fn_name}(
                 r#"        {{
             {rb_expr}
             uint e = rb[0];
-            float d = e == 0u ? as_type<float>(0x00200000u) : as_type<float>((e - 1u) << 23u);
+            float d = e < 2u ? as_type<float>(0x00200000u << e) : as_type<float>((e - 1u) << 23u);
             packed_uchar4 q0 = *(device const packed_uchar4*)(rb + 1u + qoff);
             packed_uchar4 q1 = *(device const packed_uchar4*)(rb + 5u + qoff);
             float4 t0 = float4(keel_mxfp4_tab((uint(q0.x) >> qsh) & 0xFu),
@@ -6060,8 +6060,10 @@ pub fn dequant_mxfp4_row(row: &[u8], dst: &mut [f32]) {
     for b in 0..nb {
         let blk = &row[b * 17..(b + 1) * 17];
         let e = blk[0];
-        let d = if e == 0 {
-            f32::from_bits(0x0020_0000)
+        // ggml_e8m0_to_fp32_half: e<2 uses subnormal patterns
+        // (0x00200000 << e); e>=2 -> (e-1)<<23.
+        let d = if e < 2 {
+            f32::from_bits(0x0020_0000u32 << e)
         } else {
             f32::from_bits(((e as u32 - 1) << 23))
         };
@@ -6840,6 +6842,35 @@ mod tests {
         assert!(src.contains("120u")); // 3840/32 blocks, baked in
         assert!(src.contains("2160ul")); // row stride bytes, baked in
         assert!(src.contains("simd_sum"));
+    }
+
+    /// Cross-check the CPU MXFP4 matvec against ggml's own mul_mat on a
+    /// REAL expert slab (harness: ref/mxfp4_mm.c writes slab.bin +
+    /// mm.bin = [input | ggml output]). Runs only when GPTOSS_MM_DIR
+    /// points at the directory holding those files.
+    #[test]
+    fn mxfp4_ggml_crosscheck() {
+        let Ok(dir) = std::env::var("GPTOSS_MM_DIR") else { return };
+        let slab = std::fs::read(format!("{dir}/slab.bin")).unwrap();
+        let mm = std::fs::read(format!("{dir}/mm.bin")).unwrap();
+        let f32s: Vec<f32> = mm
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let (input, want) = f32s.split_at(2880);
+        let p = mxfp4_matvec_program();
+        let out = p.run_cpu_mxfp4(input, None, &slab, 2880, 2880).unwrap();
+        let mut max_abs = 0f32;
+        let mut max_rel = 0f32;
+        for i in 0..2880 {
+            let d = (out[i] - want[i]).abs();
+            max_abs = max_abs.max(d);
+            if want[i].abs() > 0.05 {
+                max_rel = max_rel.max(d / want[i].abs());
+            }
+        }
+        println!("mxfp4 ggml crosscheck: max_abs={max_abs:.3e} max_rel={max_rel:.3e}");
+        assert!(max_rel < 1e-4, "mxfp4 matvec disagrees with ggml: {max_rel}");
     }
 
     #[test]
