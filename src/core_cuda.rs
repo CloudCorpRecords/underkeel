@@ -63,6 +63,8 @@ struct CudaKernels {
     attn_flash_sinks: CUfunction,
     mxfp4_grouped_gateup: CUfunction,
     mxfp4_grouped_down: CUfunction,
+    mxfp4_grouped_gateup_lut: CUfunction,
+    mxfp4_grouped_down_lut: CUfunction,
     moe_combine_f32: CUfunction,
     silu_mul_to_f16: CUfunction,
     silu_mul_q8_1_f32: CUfunction,
@@ -294,6 +296,8 @@ impl Runtime {
                     attn_flash_sinks: get_kernel(module, "attn_flash_sinks")?,
                     mxfp4_grouped_gateup: get_kernel(module, "mxfp4_grouped_gateup")?,
                     mxfp4_grouped_down: get_kernel(module, "mxfp4_grouped_down")?,
+                    mxfp4_grouped_gateup_lut: get_kernel(module, "mxfp4_grouped_gateup_lut")?,
+                    mxfp4_grouped_down_lut: get_kernel(module, "mxfp4_grouped_down_lut")?,
                     moe_combine_f32: get_kernel(module, "moe_combine_f32")?,
                     silu_mul_to_f16: get_kernel(module, "silu_mul_to_f16")?,
                     silu_mul_q8_1_f32: get_kernel(module, "silu_mul_q8_1_f32")?,
@@ -690,6 +694,23 @@ impl Runtime {
         if kv.buf.is_none() || k == 0 || k > 8 || !self.ops_supported(tail) {
             return false;
         }
+        // OPT2 (shipped): the grouped expert kernels decode MXFP4
+        // through a shared-memory E2M1 LUT instead of the arithmetic
+        // decode chain. The LUT values are the exact pre-doubled
+        // table entries and the accumulation order is unchanged, so
+        // the variant is numerics-identical by construction.
+        // UNDERKEEL_CUDA_GPTOSS_LUT=0 restores the OPT1 kernels.
+        let lut_on = std::env::var("UNDERKEEL_CUDA_GPTOSS_LUT").as_deref() != Ok("0");
+        let k_gateup = if lut_on {
+            self.kernels.mxfp4_grouped_gateup_lut
+        } else {
+            self.kernels.mxfp4_grouped_gateup
+        };
+        let k_down = if lut_on {
+            self.kernels.mxfp4_grouped_down_lut
+        } else {
+            self.kernels.mxfp4_grouped_down
+        };
         self.bind_ctx();
         let t0 = Instant::now();
         // Runtime-owned slot scratch, (re)allocated lazily at the
@@ -765,7 +786,7 @@ impl Runtime {
                 &mut p_out as *mut _ as *mut c_void,
             ];
             if launch_kernel(
-                self.kernels.mxfp4_grouped_gateup,
+                k_gateup,
                 (((ff + 3) / 4) as u32, k as u32, 1),
                 (128, 1, 1),
                 0,
@@ -793,7 +814,7 @@ impl Runtime {
                 &mut p_out2 as *mut _ as *mut c_void,
             ];
             if launch_kernel(
-                self.kernels.mxfp4_grouped_down,
+                k_down,
                 (((hidden + 3) / 4) as u32, k as u32, 1),
                 (128, 1, 1),
                 0,
