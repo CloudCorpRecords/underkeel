@@ -2758,16 +2758,18 @@ impl GgufLlm {
             1 => true,
             _ => std::env::var("UNDERKEEL_PREFILL_GEMM").map(|v| v != "0").unwrap_or(true),
         };
-        // PHASE37: grouped expert GEMM (DIRECT_B MMA over expert
-        // buckets) in place of the indexed expert stage; opt-in
-        // until gated + formal-proven. KL-class by construction
-        // (same f16-transpose + tiled-MMA reduction class as
-        // Phase 36). UNDERKEEL_EXPERT_GEMM=1 enables; the fagate
-        // override wins over the env.
+        // PHASE37 PROMOTED (ROUND41): grouped expert GEMM (DIRECT_B
+        // MMA over expert buckets) is the scoped default for MoE
+        // prefill experts. Gate: fagate EXPERT mode PASS (argmax
+        // 2688/2688, mean KL 2.25e-6, fresh chains identical);
+        // formals 539.0/507.7/429.7 vs Phase 36 380.8/346.1/299.9.
+        // KL-class, NOT bit-exact; UNDERKEEL_EXPERT_GEMM=0 restores
+        // the indexed expert stage exactly; the fagate override
+        // wins over the env.
         let p37_expert_gemm = match expert_gemm_override() {
             0 => false,
             1 => true,
-            _ => std::env::var("UNDERKEEL_EXPERT_GEMM").map(|v| v == "1").unwrap_or(false),
+            _ => std::env::var("UNDERKEEL_EXPERT_GEMM").map(|v| v != "0").unwrap_or(true),
         };
         let (mut t_a, mut t_g, mut t_b) = (0.0f64, 0.0f64, 0.0f64);
         // PHASE37 pricing harness (env-gated, read-only): per-layer
