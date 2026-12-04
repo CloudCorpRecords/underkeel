@@ -680,7 +680,6 @@ fn parse_config(hdr: &TypedHeader) -> LlmConfig {
     }
 }
 
-#[cfg(target_os = "macos")]
 struct MoeLayer {
     ops_lo: usize,
     ops_hi: usize,
@@ -701,7 +700,6 @@ struct MoeLayer {
     next_norm: TensorRef,
 }
 
-#[cfg(target_os = "macos")]
 struct MoePlan {
     layers: Vec<MoeLayer>,
     n_expert: usize,
@@ -746,7 +744,6 @@ struct MoePlan {
     score_buf: Vec<f32>,
 }
 
-#[cfg(target_os = "macos")]
 /// ROUND16 (harness-only): BARE-probe sample store, filled by
 /// Runtime::submit_encoder under UNDERKEEL_BARE_PROBE.
 pub static PROBE_SAMPLES: std::sync::Mutex<Vec<(f64, f64, f64)>> =
@@ -1673,6 +1670,21 @@ impl GgufLlm {
         n_discard
     }
 
+    /// Owned copy of an activation slot's first `n` f32s. macOS views the
+    /// unified-memory arena in place (Runtime::act_slice); other platforms
+    /// copy out through Runtime::read_act, which carries the same contract.
+    #[cfg(target_os = "macos")]
+    fn act_vec(&self, off: Act, n: usize) -> Vec<f32> {
+        self.rt.act_slice(off, n).to_vec()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn act_vec(&self, off: Act, n: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; n];
+        self.rt.read_act(off, &mut v);
+        v
+    }
+
     /// Forward one token at `self.pos`, advancing KV and returning a zero-copy logits slice.
     pub fn forward_logits(&mut self, tok: u32) -> &[f32] {
         self.ensure_capacity(1);
@@ -1683,7 +1695,10 @@ impl GgufLlm {
             self.cached_tokens.push(tok);
             let off = self.graph.logits;
             let n = self.graph.vocab;
+            #[cfg(target_os = "macos")]
             return self.rt.act_slice(off, n);
+            #[cfg(not(target_os = "macos"))]
+            unreachable!("MoE forward is Metal-only in this build (forward_logits off={off}, n={n})");
         }
         self.pos += 1;
         self.cached_tokens.push(tok);
@@ -1708,8 +1723,18 @@ impl GgufLlm {
         })
     }
 
+    /// Non-macOS stub: the MoE execution path drives the Metal encoder API
+    /// (submit_encoder / encode_segment / argmax_result) and has no CUDA
+    /// counterpart in this build. Fail loud at the boundary rather than
+    /// silently mis-forwarding; dense models never reach this path.
+    #[cfg(not(target_os = "macos"))]
+    fn forward_moe_fused(&mut self, _tok: u32) {
+        panic!("MoE forward is Metal-only in this build (forward_moe_fused)");
+    }
+
     /// One GPU submission per token: attention, router, and the selected
     /// experts. Expert ids never come back to the CPU.
+    #[cfg(target_os = "macos")]
     fn forward_moe_fused(&mut self, tok: u32) {
         // PHASE1 ABLATION (copy-only): UNDERKEEL_MOE_ABLATE=noexperts|noattn|nolmhead
         static ABL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1948,6 +1973,12 @@ impl GgufLlm {
     }
 
     /// Attention, then only the router's top-k experts. Leaves logits in `graph.logits`.
+    #[cfg(not(target_os = "macos"))]
+    fn forward_moe(&mut self, _tok: u32) {
+        panic!("MoE forward is Metal-only in this build (forward_moe)");
+    }
+
+    #[cfg(target_os = "macos")]
     fn forward_moe(&mut self, tok: u32) {
         if self.moe_fused_ok() {
             self.forward_moe_fused(tok);
@@ -2140,6 +2171,12 @@ impl GgufLlm {
         ops
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn moe_token(&self) -> u32 {
+        panic!("MoE forward is Metal-only in this build (moe_token)");
+    }
+
+    #[cfg(target_os = "macos")]
     fn moe_token(&self) -> u32 {
         // ROUND13 (copy-only): direct selection check. With
         // UNDERKEEL_ROUTE_SEL_CHECK=<path>, append the LAST layer's
@@ -2333,6 +2370,14 @@ impl GgufLlm {
     /// returns false with zero state change, and no stock path calls it.
     /// On success advances `self.pos` by toks.len() (KV appended per
     /// position by the StdPrep loop, exactly as sequential decode does).
+    #[cfg(not(target_os = "macos"))]
+    pub fn forward_moe_verify(&mut self, _toks: &[u32]) -> bool {
+        // The MoE spec-verify path is Metal-only in this build; false is
+        // this function's documented unavailable state (zero state change).
+        false
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn forward_moe_verify(&mut self, toks: &[u32]) -> bool {
         if std::env::var("UNDERKEEL_SPEC_VERIFY").map(|v| v != "1").unwrap_or(true) {
             return false;
@@ -2713,12 +2758,18 @@ impl GgufLlm {
         let base = self.graph.logits;
         let mut rows = Vec::with_capacity(toks.len());
         for t in 0..toks.len() {
-            rows.push(self.rt.act_slice(base + (t * vocab * 4) as u64, vocab).to_vec());
+            rows.push(self.act_vec(base + (t * vocab * 4) as u64, vocab));
         }
         Some(rows)
     }
 
 
+    #[cfg(not(target_os = "macos"))]
+    fn prefill_moe_chunk(&mut self, _tokens: &[u32], _want_pred: bool) -> Option<u32> {
+        panic!("MoE forward is Metal-only in this build (prefill_moe_chunk)");
+    }
+
+    #[cfg(target_os = "macos")]
     fn prefill_moe_chunk(&mut self, tokens: &[u32], want_pred: bool) -> Option<u32> {
         let t_n = tokens.len();
         let hidden = self.cfg.hidden;
@@ -4039,7 +4090,7 @@ impl GgufLlm {
             let pred = if self.moe.is_some() {
                 self.forward_moe(cur);
                 if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
-                    let logits = self.rt.act_slice(self.graph.logits, self.graph.vocab).to_vec();
+                    let logits = self.act_vec(self.graph.logits, self.graph.vocab);
                     let id = sampler.sample_with_filter(&logits, &history, |cand| {
                         vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
                     });
@@ -4050,7 +4101,7 @@ impl GgufLlm {
                 } else if greedy {
                     self.moe_token()
                 } else {
-                    let logits = self.rt.act_slice(self.graph.logits, self.graph.vocab).to_vec();
+                    let logits = self.act_vec(self.graph.logits, self.graph.vocab);
                     sampler.sample(&logits, &history)
                 }
             } else if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
