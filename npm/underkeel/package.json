@@ -1,6 +1,6 @@
 {
   "name": "@reneturcios/underkeel",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "High-throughput local LLM runtime & Keel Metal kernel compiler for Apple Silicon (Ollama & OpenAI compatible)",
   "license": "MIT",
   "type": "module",
@@ -37,7 +37,7 @@
     "keel"
   ],
   "optionalDependencies": {
-    "@reneturcios/underkeel-darwin-arm64": "0.2.0"
+    "@reneturcios/underkeel-darwin-arm64": "0.3.0"
   },
   "publishConfig": {
     "access": "public"
