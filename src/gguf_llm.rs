@@ -2790,14 +2790,18 @@ impl GgufLlm {
         let p38_skip_attn = std::env::var("UNDERKEEL_P38_SKIP_ATTN").is_ok();
         let p38_skip_prep = std::env::var("UNDERKEEL_P38_SKIP_PREP").is_ok();
         // PHASE38: batched flash attention (FA2 MMA pipes) for the
-        // prefill attention core in place of scalar attn_flash_b;
-        // opt-in until gated + formal-proven. KL-class by
-        // construction (half-fragment staging). UNDERKEEL_P38_ATTN=1
-        // enables; the fagate override wins over the env.
+        // prefill attention core in place of scalar attn_flash_b is
+        // the scoped default for MoE prefill attention. Gate: fagate
+        // ATTN mode PASS (argmax 2688/2688, mean KL 9.43e-7, fresh
+        // chains identical incl. the 1024/2048 arms); formals n=5
+        // 601.4/649.5/659.2 vs Phase 37 539.0/507.7/429.7. KL-class
+        // by construction (half-fragment staging), NOT bit-exact;
+        // UNDERKEEL_P38_ATTN=0 restores attn_flash_b exactly; the
+        // fagate override wins over the env.
         let p38_attn = match attn_fa2_override() {
             0 => false,
             1 => true,
-            _ => std::env::var("UNDERKEEL_P38_ATTN").map(|v| v == "1").unwrap_or(false),
+            _ => std::env::var("UNDERKEEL_P38_ATTN").map(|v| v != "0").unwrap_or(true),
         };
         let (mut t_a, mut t_g, mut t_b) = (0.0f64, 0.0f64, 0.0f64);
         // PHASE37 pricing harness (env-gated, read-only): per-layer
