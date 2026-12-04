@@ -5871,13 +5871,15 @@ pub fn p40_exit_override() -> i32 {
     P40_EXIT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// PHASE40 candidate gate: override wins; otherwise the env
-/// (UNDERKEEL_P40_EXIT, opt-in until promoted).
+/// PHASE40 (promoted): override wins; otherwise the env
+/// (UNDERKEEL_P40_EXIT defaults ON as the scoped MoE prefill
+/// default; =0 opts out to the Phase 39 class exactly, since the
+/// exit only skips threadgroups that write nothing).
 fn p40_exit_enabled() -> bool {
     match p40_exit_override() {
         0 => false,
         1 => true,
-        _ => std::env::var("UNDERKEEL_P40_EXIT").is_ok_and(|v| v != "0"),
+        _ => std::env::var("UNDERKEEL_P40_EXIT").map(|v| v != "0").unwrap_or(true),
     }
 }
 
