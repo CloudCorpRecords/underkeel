@@ -33,6 +33,19 @@ const MAX_SPEC_BATCH: usize = 8;
 const MOE_PREFILL_T: usize = 128;
 const MOE_PREFILL_ROWS: usize = 3072;
 
+/// PHASE36: in-process override for the prefill-GEMM gate
+/// harness (-1 = env decides, 0 = forced off, 1 = forced on).
+static PREFILL_GEMM_OVERRIDE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_prefill_gemm_override(v: i32) {
+    PREFILL_GEMM_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn prefill_gemm_override() -> i32 {
+    PREFILL_GEMM_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Read-only mmap wrapper (zero extra dependencies; Unix mmap + Windows MapViewOfFile).
 struct MmapFile {
     ptr: *const u8,
@@ -2717,6 +2730,16 @@ impl GgufLlm {
         let r10_route_b = std::env::var("UNDERKEEL_R10_ROUTE_B").map(|v| v != "0").unwrap_or(true);
         // ROUND10: grouped-tile expert kernel (opt-in until measured; =1 enables).
         let r10_grouped = std::env::var("UNDERKEEL_R10_GROUPED").map(|v| v == "1").unwrap_or(false);
+        // PHASE36: batched-GEMM segment matvecs (keel DIRECT_B
+        // FP16-MMA pipes) in place of the indexed decode kernels;
+        // opt-in until gated + formal-proven. KL-class by
+        // construction (f16 activation transpose + tiled MMA
+        // reduction order) — see ROUND40-PHASE36 report.
+        let p36_gemm = match prefill_gemm_override() {
+            0 => false,
+            1 => true,
+            _ => std::env::var("UNDERKEEL_PREFILL_GEMM").map(|v| v == "1").unwrap_or(false),
+        };
         let (mut t_a, mut t_g, mut t_b) = (0.0f64, 0.0f64, 0.0f64);
         let mut pred: Option<u32> = None;
         let mut lm_logits: Vec<f32> = Vec::new();
@@ -2741,6 +2764,12 @@ impl GgufLlm {
                         }
                     }
                 }
+            }
+            if p36_gemm {
+                // x_ht scratch for the widest segment input
+                // (O's q_dim) at this chunk's padded batch.
+                let k_pad = (t_n + 63) & !63;
+                rt.ensure_x_ht((q_dim * k_pad * 2) as u64);
             }
             // (graph base, graph row, batch base, batch row), in elems.
             let table: [(Act, usize, Act, usize); 7] = [
@@ -2784,7 +2813,22 @@ impl GgufLlm {
                             }
                             Op::Matvec { w, x, y, inn, out, cap, .. } => {
                                 let yb = if *y == plan.bqkv { plan.pq } else { *y };
-                                if std::env::var("UNDERKEEL_R9_A_OLD").is_ok() {
+                                // PHASE36: batched GEMM when the env
+                                // opts in AND the batch layout is
+                                // GEMM-shaped (x rows inn-contiguous,
+                                // y rows out-contiguous — true for
+                                // the fused QKV op and the O op;
+                                // split-QKV variants fall back).
+                                let p36_done = p36_gemm && {
+                                    let xs = ((map_off(*x, 1) - map_off(*x, 0)) / 4) as usize;
+                                    let ys = ((map_off(*y, 1) - map_off(*y, 0)) / 4) as usize;
+                                    xs == *inn && ys == *out && runtime.encode_matvec_gemm(
+                                        enc, *w, *x, yb, *inn, *out, *cap, t_n,
+                                    )
+                                };
+                                if p36_done {
+                                    // dispatched above
+                                } else if std::env::var("UNDERKEEL_R9_A_OLD").is_ok() {
                                     let mut s = 0usize;
                                     while s < t_n {
                                         let (consume, rows) = moe_batch_chunk(t_n - s);

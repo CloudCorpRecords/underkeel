@@ -12028,6 +12028,84 @@ kernel void moe_bcombine_k(
         true
     }
 
+    /// PHASE36: grow the private DIRECT_B x_ht scratch to at
+    /// least `bytes`. Called from &mut contexts before
+    /// submit_encoder (whose closure only receives &Runtime).
+    pub fn ensure_x_ht(&mut self, bytes: u64) {
+        let grow = self.x_ht_buf.as_ref().map_or(true, |b| b.length() < bytes);
+        if grow {
+            self.x_ht_buf = Some(self.device.new_buffer(
+                bytes.max(256),
+                MTLResourceOptions::StorageModePrivate,
+            ));
+        }
+    }
+
+    /// PHASE36: batched GEMM for one Matvec over `k` batch rows,
+    /// via the keel DIRECT_B FP16-MMA pipes (the dense prefill
+    /// path's kernels): transpose x [k][inn] f32 -> x_ht[inn][k_pad]
+    /// f16, then the 2D MMA kernel writing y [k][out]. The caller
+    /// guarantees x rows are inn-contiguous, y rows are
+    /// out-contiguous, and ensure_x_ht covered inn * k_pad * 2.
+    /// Returns false when the format/shape has no MMA variant
+    /// (k < 9, K-format inn % 256 != 0, pipe or scratch missing,
+    /// FP16-MMA prefill disabled) — the caller falls back.
+    pub(crate) fn encode_matvec_gemm(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: TensorRef,
+        x: Act,
+        y: Act,
+        inn: usize,
+        out: usize,
+        cap: f32,
+        k: usize,
+    ) -> bool {
+        if k < 9 || !self.prefill_fp16_mma {
+            return false;
+        }
+        let Some(p_tr) = self.pipes.f32_to_f16_t.as_ref() else {
+            return false;
+        };
+        let Some(x_ht) = self.x_ht_buf.as_ref() else {
+            return false;
+        };
+        let k_pad = (k + 63) & !63;
+        if (inn * k_pad * 2) as u64 > x_ht.length() {
+            return false;
+        }
+        let kp = match w.fmt {
+            Fmt::Q4_K if inn % 256 == 0 => self.keel_q4k_b_pipe(out, inn, k, true),
+            Fmt::Q5_K if inn % 256 == 0 => self.keel_q5k_b_pipe(out, inn, k, true),
+            Fmt::Q6_K if inn % 256 == 0 => self.keel_q6k_b_pipe(out, inn, cap, k, false, true),
+            Fmt::Q8_0 if inn % 32 == 0 => self.keel_q8_0_b_pipe(out, inn, k, true),
+            _ => return false,
+        };
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let tr_dims = [k as u32, inn as u32, k_pad as u32];
+        enc.set_compute_pipeline_state(p_tr);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: inn.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+            MTLSize { width: 32, height: 8, depth: 1 },
+        );
+        enc.set_compute_pipeline_state(&kp);
+        enc.set_buffer(0, Some(arena), w.off);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_buffer(2, Some(act), y);
+        let kp_2d = [k as u32, k_pad as u32];
+        enc.set_bytes(3, 8, kp_2d.as_ptr() as *const _);
+        let (gx, gy, th) = crate::keel::mma_f16_grid_2d(out, k);
+        enc.dispatch_thread_groups(
+            MTLSize { width: gx as u64, height: gy as u64, depth: 1 },
+            MTLSize { width: th as u64, height: 1, depth: 1 },
+        );
+        true
+    }
+
     pub(crate) fn encode_moe_fma(
         &self,
         enc: &ComputeCommandEncoderRef,
