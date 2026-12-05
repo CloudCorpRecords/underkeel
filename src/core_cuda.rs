@@ -68,6 +68,14 @@ struct CudaKernels {
     moe_combine_f32: CUfunction,
     moe_route_products: CUfunction,
     moe_route_sum: CUfunction,
+    moe_route_products_b: CUfunction,
+    moe_route_sum_b: CUfunction,
+    gather_rows_b: CUfunction,
+    mxfp4_grouped_gemm: CUfunction,
+    moe_combine_b: CUfunction,
+    add_bias_rows: CUfunction,
+    gemm_mma_mxfp4_grouped: Option<CUfunction>,
+    gemm_mma_mxfp4_grouped64: Option<CUfunction>,
     silu_mul_to_f16: CUfunction,
     silu_mul_q8_1_f32: CUfunction,
     geglu_f32: CUfunction,
@@ -158,6 +166,7 @@ pub struct Runtime {
     grp_sel: Option<CudaBuffer>,
     grp_bias: Option<CudaBuffer>,
     route_prod: Option<CudaBuffer>,
+    route_prod_b: Option<CudaBuffer>,
     argmax_out: std::cell::RefCell<Option<CudaBuffer>>,
     f16_w_buf: std::cell::RefCell<Option<CudaBuffer>>,
     f16_x_buf: std::cell::RefCell<Option<CudaBuffer>>,
@@ -305,6 +314,10 @@ impl Runtime {
             } else {
                 (None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None)
             };
+            let gemm_mma_mxfp4_grouped = mma_module
+                .and_then(|mm| get_kernel(mm, "gemm_mma_mxfp4_grouped").ok());
+            let gemm_mma_mxfp4_grouped64 = mma_module
+                .and_then(|mm| get_kernel(mm, "gemm_mma_mxfp4_grouped64").ok());
             let kernels = match (|| -> Result<CudaKernels, String> {
                 Ok(CudaKernels {
                     rmsnorm_f32: get_kernel(module, "rmsnorm_f32")?,
@@ -324,6 +337,12 @@ impl Runtime {
                     moe_combine_f32: get_kernel(module, "moe_combine_f32")?,
                     moe_route_products: get_kernel(module, "moe_route_products")?,
                     moe_route_sum: get_kernel(module, "moe_route_sum")?,
+                    moe_route_products_b: get_kernel(module, "moe_route_products_b")?,
+                    moe_route_sum_b: get_kernel(module, "moe_route_sum_b")?,
+                    gather_rows_b: get_kernel(module, "gather_rows_b")?,
+                    mxfp4_grouped_gemm: get_kernel(module, "mxfp4_grouped_gemm")?,
+                    moe_combine_b: get_kernel(module, "moe_combine_b")?,
+                    add_bias_rows: get_kernel(module, "add_bias_rows")?,
                     silu_mul_to_f16: get_kernel(module, "silu_mul_to_f16")?,
                     silu_mul_q8_1_f32: get_kernel(module, "silu_mul_q8_1_f32")?,
                     geglu_f32: get_kernel(module, "geglu_f32")?,
@@ -369,6 +388,8 @@ impl Runtime {
                     set_u32: get_kernel(module, "set_u32")?,
                     gemm_mma_q4_k,
                     gemm_mma_q8_0,
+                    gemm_mma_mxfp4_grouped,
+                    gemm_mma_mxfp4_grouped64,
                     gemm_mma_q4_0,
                     gemm_mma_q6_k,
                     gemm_mma_q4_k_64,
@@ -430,6 +451,7 @@ impl Runtime {
                 grp_sel: None,
                 grp_bias: None,
                 route_prod: None,
+                route_prod_b: None,
                 argmax_out: std::cell::RefCell::new(None),
                 f16_w_buf: std::cell::RefCell::new(None),
                 f16_x_buf: std::cell::RefCell::new(None),
@@ -853,6 +875,451 @@ impl Runtime {
             )
             .is_ok()
         }
+    }
+
+
+    /// C2: encode a whole op graph at `batch` rows and wait for
+    /// completion (the batched MoE prefill segment driver).
+    pub fn encode_batch_sync(
+        &self,
+        g: &Graph,
+        kv: &KvState,
+        pos0: usize,
+        batch: usize,
+    ) -> Result<(), String> {
+        self.encode_ops_batch(g, kv, pos0, batch, false)?;
+        self.sync_stream();
+        Ok(())
+    }
+
+    /// C2: upload `tokens` and embed them into act slot `dst`
+    /// (row t lands at dst + t * hidden * 4 bytes), then wait.
+    pub fn embed_tokens_sync(&self, tokens: &[u32], dst: Act) -> Result<(), String> {
+        self.bind_ctx();
+        if tokens.is_empty() || tokens.len() * 4 > self.tok_buf.len as usize {
+            return Err("embed_tokens_sync: token count out of range".to_string());
+        }
+        let rc = unsafe {
+            (self.api.cuMemcpyHtoD_v2)(
+                self.tok_buf.ptr,
+                tokens.as_ptr() as *const c_void,
+                tokens.len() * 4,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("embed token upload failed rc={rc}"));
+        }
+        self.launch_embed(self.tok_buf.ptr, dst, tokens.len())?;
+        self.sync_stream();
+        Ok(())
+    }
+
+    /// C2: batched GPU router logits for `rows` hidden rows at act
+    /// slot `x`, written to act slot `out` as [rows][n_expert].
+    /// Same exactness construction as encode_route_logits (pure
+    /// products, then a strictly ascending sequential sum, bias
+    /// added last), one row per grid plane, so the logits are
+    /// bitwise the CPU router's. False on any admission or launch
+    /// failure; the caller fails loud.
+    pub fn encode_route_logits_b(
+        &mut self,
+        x: Act,
+        router_w: TensorRef,
+        router_bias: Option<&[f32]>,
+        out: Act,
+        hidden: usize,
+        n_expert: usize,
+        rows: usize,
+    ) -> bool {
+        if router_w.fmt != Fmt::F32 || n_expert == 0 || n_expert > 1024 || rows == 0 {
+            return false;
+        }
+        self.bind_ctx();
+        let arena_ptr = match self.arena.as_ref() {
+            Some(a) => a.ptr,
+            None => return false,
+        };
+        let act_ptr = match self.act.as_ref() {
+            Some(a) => a.ptr,
+            None => return false,
+        };
+        let mut bias_dev = 0u64;
+        if let Some(bias) = router_bias {
+            let need = (n_expert * 4) as u64;
+            if self.grp_bias.as_ref().map(|b| b.len) < Some(need) {
+                match CudaBuffer::alloc(need) {
+                    Ok(b) => self.grp_bias = Some(b),
+                    Err(_) => return false,
+                }
+            }
+            bias_dev = self.grp_bias.as_ref().unwrap().ptr;
+            unsafe {
+                let _ = (self.api.cuMemcpyHtoDAsync_v2)(
+                    bias_dev,
+                    bias.as_ptr() as *const c_void,
+                    need as usize,
+                    self.stream,
+                );
+            }
+        }
+        let need = (rows * n_expert * hidden * 4) as u64;
+        if self.route_prod_b.as_ref().map(|b| b.len) < Some(need) {
+            match CudaBuffer::alloc(need) {
+                Ok(b) => self.route_prod_b = Some(b),
+                Err(_) => return false,
+            }
+        }
+        let prod_ptr = self.route_prod_b.as_ref().unwrap().ptr;
+        let mut p_w = arena_ptr + router_w.off;
+        let mut p_x = act_ptr + x;
+        let mut p_prod = prod_ptr;
+        let mut p_hidden = hidden as u32;
+        let mut p_nexp = n_expert as u32;
+        let mut params1 = [
+            &mut p_w as *mut _ as *mut c_void,
+            &mut p_x as *mut _ as *mut c_void,
+            &mut p_prod as *mut _ as *mut c_void,
+            &mut p_hidden as *mut _ as *mut c_void,
+            &mut p_nexp as *mut _ as *mut c_void,
+        ];
+        let blocks_y = (hidden as u32).div_ceil(256);
+        unsafe {
+            if launch_kernel(
+                self.kernels.moe_route_products_b,
+                (n_expert as u32, blocks_y, rows as u32),
+                (256, 1, 1),
+                0,
+                self.stream,
+                &mut params1,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+        let mut q_prod = prod_ptr;
+        let mut q_b = bias_dev;
+        let mut q_out = act_ptr + out;
+        let mut q_hidden = hidden as u32;
+        let mut q_nexp = n_expert as u32;
+        let mut params2 = [
+            &mut q_prod as *mut _ as *mut c_void,
+            &mut q_b as *mut _ as *mut c_void,
+            &mut q_out as *mut _ as *mut c_void,
+            &mut q_hidden as *mut _ as *mut c_void,
+            &mut q_nexp as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch_kernel(
+                self.kernels.moe_route_sum_b,
+                (rows as u32, 1, 1),
+                (n_expert as u32, 1, 1),
+                0,
+                self.stream,
+                &mut params2,
+            )
+            .is_ok()
+        }
+    }
+
+    /// C2 helper: one tiled grouped-MXFP4 GEMM launch (tile 16
+    /// rows x 128 cols x 32 K over the (eid, r0, cnt) group table).
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn launch_grouped_gemm_b(
+        &self,
+        w: TensorRef,
+        bias: Option<TensorRef>,
+        x: Act,
+        y: Act,
+        groups: Act,
+        eid_rows: Act,
+        rows_used: usize,
+        inn: usize,
+        out: usize,
+        n_groups: usize,
+        total_mtiles: usize,
+        total_mtiles32: usize,
+        total_mtiles64: usize,
+    ) -> Result<(), String> {
+        let arena_ptr = self.arena.as_ref().ok_or("no weight arena")?.ptr;
+        let act_ptr = self.act.as_ref().ok_or("no act arena")?.ptr;
+        // C2 MMA path: tensor-core grouped GEMM (f16 MMA class)
+        // when the kernel is available; bias applied by a separate
+        // row kernel since the MMA kernel has no epilogue.
+        // UNDERKEEL_C2_MMA=0 forces the SIMT reference kernel.
+        if std::env::var("UNDERKEEL_C2_MMA").as_deref() != Ok("0") {
+            let k64 = if std::env::var("UNDERKEEL_C2_MMA64").as_deref() != Ok("0") {
+                self.kernels.gemm_mma_mxfp4_grouped64
+            } else {
+                None
+            };
+            if let Some(k_mma) = k64 {
+                let mut p_w = arena_ptr + w.off;
+                let mut p_x = act_ptr + x;
+                let mut p_y = act_ptr + y;
+                let mut p_g = act_ptr + groups;
+                let mut p_inn = inn as u32;
+                let mut p_out = out as u32;
+                let mut p_ng = n_groups as u32;
+                let mut params = [
+                    &mut p_w as *mut _ as *mut c_void,
+                    &mut p_x as *mut _ as *mut c_void,
+                    &mut p_y as *mut _ as *mut c_void,
+                    &mut p_g as *mut _ as *mut c_void,
+                    &mut p_inn as *mut _ as *mut c_void,
+                    &mut p_out as *mut _ as *mut c_void,
+                    &mut p_ng as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    launch_kernel(
+                        k_mma,
+                        ((out as u32).div_ceil(64), total_mtiles64 as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        self.stream,
+                        &mut params,
+                    )?;
+                }
+                if let Some(b) = bias {
+                    let mut p_y2 = act_ptr + y;
+                    let mut p_b2 = arena_ptr + b.off;
+                    let mut p_e2 = act_ptr + eid_rows;
+                    let mut p_o2 = out as u32;
+                    let mut params2 = [
+                        &mut p_y2 as *mut _ as *mut c_void,
+                        &mut p_b2 as *mut _ as *mut c_void,
+                        &mut p_e2 as *mut _ as *mut c_void,
+                        &mut p_o2 as *mut _ as *mut c_void,
+                    ];
+                    unsafe {
+                        launch_kernel(
+                            self.kernels.add_bias_rows,
+                            ((out as u32).div_ceil(256), rows_used as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            self.stream,
+                            &mut params2,
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(k_mma) = self.kernels.gemm_mma_mxfp4_grouped {
+                let mut p_w = arena_ptr + w.off;
+                let mut p_x = act_ptr + x;
+                let mut p_y = act_ptr + y;
+                let mut p_g = act_ptr + groups;
+                let mut p_inn = inn as u32;
+                let mut p_out = out as u32;
+                let mut p_ng = n_groups as u32;
+                let mut params = [
+                    &mut p_w as *mut _ as *mut c_void,
+                    &mut p_x as *mut _ as *mut c_void,
+                    &mut p_y as *mut _ as *mut c_void,
+                    &mut p_g as *mut _ as *mut c_void,
+                    &mut p_inn as *mut _ as *mut c_void,
+                    &mut p_out as *mut _ as *mut c_void,
+                    &mut p_ng as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    launch_kernel(
+                        k_mma,
+                        ((out as u32).div_ceil(32), total_mtiles32 as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        self.stream,
+                        &mut params,
+                    )?;
+                }
+                if let Some(b) = bias {
+                    let mut p_y2 = act_ptr + y;
+                    let mut p_b2 = arena_ptr + b.off;
+                    let mut p_e2 = act_ptr + eid_rows;
+                    let mut p_o2 = out as u32;
+                    let mut params2 = [
+                        &mut p_y2 as *mut _ as *mut c_void,
+                        &mut p_b2 as *mut _ as *mut c_void,
+                        &mut p_e2 as *mut _ as *mut c_void,
+                        &mut p_o2 as *mut _ as *mut c_void,
+                    ];
+                    unsafe {
+                        launch_kernel(
+                            self.kernels.add_bias_rows,
+                            ((out as u32).div_ceil(256), rows_used as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            self.stream,
+                            &mut params2,
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        let mut p_w = arena_ptr + w.off;
+        let mut p_x = act_ptr + x;
+        let mut p_y = act_ptr + y;
+        let mut p_g = act_ptr + groups;
+        let mut p_b = bias.map(|b| arena_ptr + b.off).unwrap_or(0);
+        let mut p_inn = inn as u32;
+        let mut p_out = out as u32;
+        let mut p_ng = n_groups as u32;
+        let mut params = [
+            &mut p_w as *mut _ as *mut c_void,
+            &mut p_x as *mut _ as *mut c_void,
+            &mut p_y as *mut _ as *mut c_void,
+            &mut p_g as *mut _ as *mut c_void,
+            &mut p_b as *mut _ as *mut c_void,
+            &mut p_inn as *mut _ as *mut c_void,
+            &mut p_out as *mut _ as *mut c_void,
+            &mut p_ng as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch_kernel(
+                self.kernels.mxfp4_grouped_gemm,
+                ((out as u32).div_ceil(128), total_mtiles as u32, 1),
+                (128, 1, 1),
+                0,
+                self.stream,
+                &mut params,
+            )
+        }
+    }
+
+    /// C2: the batched grouped-expert stage for one layer. Gathers
+    /// the grouped rows out of `bh`, runs the gate/up grouped
+    /// GEMMs, the SwigluOAI activation, the down grouped GEMM, and
+    /// accumulates the routing-weighted sum into `bacc` (zeroed
+    /// first). Launches are enqueued on the stream; the caller
+    /// syncs (the tail ResNorm encode does).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe_experts_b(
+        &self,
+        gate: TensorRef,
+        up: TensorRef,
+        down: TensorRef,
+        gate_bias: Option<TensorRef>,
+        up_bias: Option<TensorRef>,
+        down_bias: Option<TensorRef>,
+        bh: Act,
+        pgx: Act,
+        pgg: Act,
+        pgu: Act,
+        pgm: Act,
+        pgo: Act,
+        pidx: Act,
+        pgroups: Act,
+        pslotrow: Act,
+        pbscales: Act,
+        peid: Act,
+        bacc: Act,
+        hidden: usize,
+        ff: usize,
+        rows_used: usize,
+        n_groups: usize,
+        total_mtiles: usize,
+        total_mtiles32: usize,
+        total_mtiles64: usize,
+        topk: usize,
+        t_rows: usize,
+    ) -> Result<(), String> {
+        self.bind_ctx();
+        let act_ptr = self.act.as_ref().ok_or("no act arena")?.ptr;
+        unsafe {
+            let _ = (self.api.cuMemsetD8Async)(
+                act_ptr + bacc,
+                0,
+                t_rows * hidden * 4,
+                self.stream,
+            );
+        }
+        // Gather grouped rows: pgx[r] = bh[pidx[r]].
+        {
+            let mut p_src = act_ptr + bh;
+            let mut p_idx = act_ptr + pidx;
+            let mut p_dst = act_ptr + pgx;
+            let mut p_hidden = hidden as u32;
+            let mut params = [
+                &mut p_src as *mut _ as *mut c_void,
+                &mut p_idx as *mut _ as *mut c_void,
+                &mut p_dst as *mut _ as *mut c_void,
+                &mut p_hidden as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                launch_kernel(
+                    self.kernels.gather_rows_b,
+                    ((hidden as u32).div_ceil(256), rows_used as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    self.stream,
+                    &mut params,
+                )?;
+            }
+        }
+        self.launch_grouped_gemm_b(
+            gate, gate_bias, pgx, pgg, pgroups, peid, rows_used, hidden, ff,
+            n_groups, total_mtiles, total_mtiles32, total_mtiles64,
+        )?;
+        self.launch_grouped_gemm_b(
+            up, up_bias, pgx, pgu, pgroups, peid, rows_used, hidden, ff,
+            n_groups, total_mtiles, total_mtiles32, total_mtiles64,
+        )?;
+        // SwigluOAI over the grouped rows.
+        {
+            let mut p_g = act_ptr + pgg;
+            let mut p_u = act_ptr + pgu;
+            let mut p_o = act_ptr + pgm;
+            let mut p_n = ff as u32;
+            let mut params = [
+                &mut p_g as *mut _ as *mut c_void,
+                &mut p_u as *mut _ as *mut c_void,
+                &mut p_o as *mut _ as *mut c_void,
+                &mut p_n as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                launch_kernel(
+                    self.kernels.silu_mul_oai_f32,
+                    ((ff as u32).div_ceil(256), rows_used as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    self.stream,
+                    &mut params,
+                )?;
+            }
+        }
+        self.launch_grouped_gemm_b(
+            down, down_bias, pgm, pgo, pgroups, peid, rows_used, ff, hidden,
+            n_groups, total_mtiles, total_mtiles32, total_mtiles64,
+        )?;
+        // Combine: bacc[t] += sum_s scale[t,s] * pgo[slotrow[t,s]].
+        {
+            let mut p_go = act_ptr + pgo;
+            let mut p_slot = act_ptr + pslotrow;
+            let mut p_sc = act_ptr + pbscales;
+            let mut p_acc = act_ptr + bacc;
+            let mut p_hidden = hidden as u32;
+            let mut p_k = topk as u32;
+            let mut params = [
+                &mut p_go as *mut _ as *mut c_void,
+                &mut p_slot as *mut _ as *mut c_void,
+                &mut p_sc as *mut _ as *mut c_void,
+                &mut p_acc as *mut _ as *mut c_void,
+                &mut p_hidden as *mut _ as *mut c_void,
+                &mut p_k as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                launch_kernel(
+                    self.kernels.moe_combine_b,
+                    ((hidden as u32).div_ceil(256), t_rows as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    self.stream,
+                    &mut params,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1800,15 +2267,13 @@ impl Runtime {
                     // gpt-oss attention sinks: a dedicated clone of the
                     // plain flash kernel folds the per-head sink logit
                     // into the softmax merge as a zero-value slot.
-                    // Decode only - gpt-oss never batches (its prefill
-                    // is the generic token loop), so a batched sinks
-                    // graph is a loud error, not a silent wrong answer.
+                    // C2: the kernel is batch-general by construction
+                    // (ctaid.y = row, cur_pos = pos0 + row, causal and
+                    // window bounds applied per row), so the former
+                    // batch==1 guard is lifted; the batched MoE
+                    // prefill path (UNDERKEEL_CUDA_MOE_PREFILL) relies
+                    // on it. Decode (batch 1) is unchanged.
                     if let Some(sink_ref) = sinks {
-                        if batch != 1 {
-                            return Err(
-                                "sinks attention is decode-only (batch 1)".to_string()
-                            );
-                        }
                         let mut p_q = act_ptr + q;
                         let mut p_kc = kv_ptr + kv.k_off[layer];
                         let mut p_vc = kv_ptr + kv.v_off[layer];
