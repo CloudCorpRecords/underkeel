@@ -1,0 +1,65 @@
+{
+  "_comment": "Mix-designer weights. error_prior and sensitivity_prior are PRIORs: heuristics from established quantization practice, NOT measurements. sensitivity_measured holds classes the campaign has since MEASURED on-device (DIET-VERIFY-R1/R2, M1 Pro, Llama 3.2 3B, 2026-12-03); a measured entry overrides the prior for that class everywhere the tool computes. predictor_calibration holds the speed predictor's efficiency-haircut fit. Full trail: ../CALIBRATION.md.",
+  "error_prior": {
+    "Q4_0": 1.0,
+    "Q4_K": 0.62,
+    "Q5_K": 0.35,
+    "Q6_K": 0.18,
+    "Q8_0": 0.06,
+    "_label": "PRIOR (heuristic, unverified): relative per-weight reconstruction error of each format, Q4_0 = 1.00. K-quants beat legacy quants at equal bits because of their sub-block scale/offset structure; error falls steeply with bits/weight. These are ranking weights for the solver, NOT predicted KL or perplexity."
+  },
+  "predictor_calibration": {
+    "_label": "CALIBRATED (2 points, DIET-VERIFY-R1/R2, M1 Pro, Llama 3.2 3B, 2026-12-03) - a hypothesis, not a law: two points, two parameters, exact fit by construction. Future diet measurements test it; they do not yet confirm it.",
+    "a": 0.00708,
+    "b": 0.0446,
+    "model": "efficiency factor = 1 - a - b * down_share, applied to the uniform-efficiency prediction; down_share = share of removed weight bytes that came from down-projection classes (ffn_down / experts_down). R1's mechanism: the down move's removed bytes were Q6_K (not the fastest-streaming class) and the fixed non-bytes slice dilutes the win (Amdahl).",
+    "points": [
+      {
+        "design": "V-HEAD (lm_head Q6_K->Q4_K only)",
+        "down_share": 0.0,
+        "measured_tok_s": 66.4,
+        "source": "DIET-VERIFY-R2.md",
+        "uniform_pred_tok_s": 66.87
+      },
+      {
+        "design": "combined (head + ffn_down Q6_K->Q4_K)",
+        "down_share": 0.4725,
+        "measured_tok_s": 68.23,
+        "source": "DIET-VERIFY-R1.md",
+        "uniform_pred_tok_s": 70.21
+      }
+    ]
+  },
+  "sensitivity_measured": {
+    "_label": "MEASURED (DIET-VERIFY-R1/R2, M1 Pro, Llama 3.2 3B, 2026-12-03): per-class cost of the Q6_K -> Q4_K move, measured as mean D_KL(stock||variant) per GB/token saved. Derivation: lm_head 0.007310 KL / 0.1016 GB saved = 0.0719 KL/GB; ffn_down 0.026419 KL / 0.0909 GB saved = 0.2906 KL/GB (down costs 4.0x head per byte; damage split ~80/20; additivity confirmed: singles sum to 102% of combined KL). weight = KL/GB x 10, a pure rescale onto the priors' ~0.1-3 range - only ratios carry information in the solver. Measured on Llama 3.2 3B; applied wherever the class key appears, source model stated. All other classes remain PRIOR.",
+    "ffn_down": {
+      "kl_per_gb": 0.2906,
+      "source": "DIET-VERIFY-R2.md (2026-12-03): V-DOWN mean D_KL 0.026419 over 0.0909 GB/token saved",
+      "weight": 2.91
+    },
+    "lm_head": {
+      "kl_per_gb": 0.0719,
+      "source": "DIET-VERIFY-R2.md (2026-12-03): V-HEAD mean D_KL 0.007310 over 0.1016 GB/token saved",
+      "weight": 0.72
+    }
+  },
+  "sensitivity_prior": {
+    "_label": "PRIOR (heuristic, unverified): per-class error-cost multiplier. Established practice: lm_head and the first/last transformer layers are the most quality-sensitive; FFN down-projections are more sensitive than gate/up; attention O-proj is sensitive; the MoE router is tiny but decides expert selection, so it is kept expensive per weight. 1.00 = an average mid-network gate/up weight.",
+    "attn_k": 1.5,
+    "attn_o": 2.0,
+    "attn_q": 1.5,
+    "attn_v": 1.5,
+    "experts_down": 1.8,
+    "experts_gate_up": 1.0,
+    "experts_gate_up_first": 1.6,
+    "experts_gate_up_last": 1.6,
+    "experts_gate_up_mid": 1.0,
+    "ffn_down": 1.8,
+    "ffn_gate_up": 1.0,
+    "ffn_gate_up_first": 1.6,
+    "ffn_gate_up_last": 1.6,
+    "ffn_gate_up_mid": 1.0,
+    "lm_head": 3.0,
+    "router": 3.0
+  }
+}

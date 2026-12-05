@@ -154,16 +154,27 @@ The request's `model` field loads/switches the resident model on demand.
 `underkeel ui` opens the bundled Desktop Studio; `./desktop/build_app.sh` builds
 the native macOS app.
 
-### Running the server as a managed service (macOS)
+### Running the server as a managed service
 
-A server you start in a terminal dies with the terminal. The pattern we run in
-production on our own Mac, and recommend until an installer ships: one named
-LaunchAgent (`com.underkeel.server`, `RunAtLoad` + `KeepAlive`) running
-`underkeel serve --port 11435 --model phi4:mini`, logs under
-`~/Library/Logs/Underkeel/`, driven only through `launchctl`. Verified live,
-including a kill −9 → auto-restart in 17 s. The Windows form is one named
-scheduled task in the interactive session; the Linux form is one systemd unit
-with `Restart=on-failure`. One named supervisor per machine owns the port;
+A server you start in a terminal dies with the terminal. Give it a
+supervisor instead — installers for all three platforms live in
+[`service/`](service/README.md) and are idempotent (run one twice, nothing
+changes the second time):
+
+```bash
+service/macos/install.sh        # macOS: LaunchAgent com.underkeel.server
+# Windows: service\windows\install.ps1   (scheduled task TreeUnderkeelServer)
+# Linux:   service/linux/install.sh      (systemd unit underkeel-server)
+```
+
+The macOS form is the pattern we run in production on our own Mac: one
+named LaunchAgent (`com.underkeel.server`, `RunAtLoad` + `KeepAlive`)
+running `underkeel serve --port 11435 --model phi4:mini`, logs under
+`~/Library/Logs/Underkeel/`, controlled by `~/.underkeel/bin/underkeel-server`
+(`start | stop | restart | status | logs | pid`) — verified live, including
+a kill −9 → auto-restart in 17 s. The Windows form is one named scheduled
+task in the interactive session; the Linux form is one systemd unit with
+`Restart=on-failure`. One named supervisor per machine owns the port;
 consumers probe and adopt, never bind a second instance.
 
 ### Powering Xod with Underkeel
@@ -216,7 +227,10 @@ reachable by environment opt-out for every promoted change. In-repo receipts:
 
 Read **[AGENTS.md](AGENTS.md)** first: architecture in brief, how to build /
 run / serve / verify, the branch model, and the honesty rules that govern
-every number in this README.
+every number in this README. **[llms.txt](llms.txt)** is the concise
+machine-readable summary. The campaign's measurement tools (roofline,
+mixdesign, verdict, specsim — each a CLI + MCP pair over one core) live in
+**[tools/](tools/README.md)**.
 
 ## License
 

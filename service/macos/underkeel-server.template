@@ -1,0 +1,60 @@
+#!/bin/bash
+# underkeel-server — control handle for the managed Underkeel inference server.
+#
+# The server itself is a LaunchAgent (__LABEL__): it starts at
+# login and launchd restarts it if it crashes. This script never runs the
+# server directly; it only asks launchd to start/stop/inspect it.
+#
+#   underkeel-server start     load the agent (it then keeps itself alive)
+#   underkeel-server stop      unload the agent (server stays down until start/login)
+#   underkeel-server restart   kickstart a fresh server process
+#   underkeel-server status    agent state + live /api/status (default)
+#   underkeel-server logs [n]  last n lines of the product logs
+#   underkeel-server pid       pid listening on the server port
+#
+# Installed by service/macos/install.sh (label/port substituted at install).
+set -u
+LABEL="__LABEL__"
+DOMAIN="gui/$(id -u)"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+PORT=__PORT__
+LOG="$HOME/Library/Logs/Underkeel/server.log"
+ERR="$HOME/Library/Logs/Underkeel/server-error.log"
+
+case "${1:-status}" in
+  start)
+    if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+      launchctl kickstart "$DOMAIN/$LABEL"
+    else
+      launchctl bootstrap "$DOMAIN" "$PLIST"
+    fi
+    echo "agent loaded — check: underkeel-server status"
+    ;;
+  stop)
+    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || launchctl unload "$PLIST" 2>/dev/null
+    echo "agent unloaded; server is down and will NOT restart until: underkeel-server start (or next login)"
+    ;;
+  restart)
+    launchctl kickstart -k "$DOMAIN/$LABEL" && echo "restart signal sent"
+    ;;
+  status)
+    if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+      pid=$(launchctl print "$DOMAIN/$LABEL" | awk -F'= ' '/pid =/{print $2; exit}')
+      echo "agent: loaded (server pid ${pid:-unknown})"
+    else
+      echo "agent: NOT loaded — run: underkeel-server start"
+    fi
+    echo -n "server: "
+    curl -s --max-time 4 "http://127.0.0.1:$PORT/api/status" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("ok" if d.get("ok") else "NOT OK", "| model:", d.get("loaded_model"), "| backend:", d.get("gpu_backend"), "| last tok/s:", round(d.get("last_tok_s") or 0, 1))' 2>/dev/null || echo "not answering on port $PORT"
+    ;;
+  logs)
+    tail -n "${2:-40}" "$LOG" "$ERR" 2>/dev/null
+    ;;
+  pid)
+    lsof -nP -iTCP:$PORT -sTCP:LISTEN -t 2>/dev/null
+    ;;
+  *)
+    echo "usage: underkeel-server {start|stop|restart|status|logs [n]|pid}" >&2
+    exit 2
+    ;;
+esac

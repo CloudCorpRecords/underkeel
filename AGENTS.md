@@ -109,5 +109,18 @@ tree before its branch moves — cfg gates are part of a file's interface.
   live in Xod; the engine stays a lean inference core.
 - **Managed-service form:** one named supervisor per machine owns the serve
   port (LaunchAgent `com.underkeel.server` on macOS; a named scheduled task
-  on Windows; a systemd unit on Linux). Consumers probe and adopt a running
-  server; they never bind a second instance.
+  on Windows; a systemd unit on Linux). Idempotent installers for all three
+  live in `service/` (see `service/README.md`). Consumers probe and adopt a
+  running server; they never bind a second instance.
+
+## Measurement tools
+
+`tools/` carries the campaign's measuring instruments — roofline (bytes
+moved + bandwidth ceilings), mixdesign (quantization-mix designer),
+verdict (bench WIN/LOSS/NOISE statistics), specsim (speculative-decoding
+round simulator) — each a pure-stdlib core with a CLI and an MCP server
+over the same code. Use them instead of re-deriving arithmetic by hand,
+and follow the calibration rule (AGENTS.md honesty rule 6): every
+tool-vs-device disagreement gets an entry in `tools/CALIBRATION.md` and a
+tool update in the same pass. The repo copy is a discoverability
+snapshot; the maintainers' workspace copies are the live development set.
