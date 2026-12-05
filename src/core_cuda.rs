@@ -499,7 +499,7 @@ impl Runtime {
         }
     }
 
-    pub fn begin_model(&mut self, weight_bytes: u64, act_bytes: u64) {
+    pub fn begin_model(&mut self, weight_bytes: u64, act_bytes: u64) -> Result<(), String> {
         self.clear_cuda_graphs();
         self.bind_ctx();
         self.arena = None;
@@ -513,6 +513,7 @@ impl Runtime {
         self.arena_cur = 0;
         self.act = Some(a);
         self.act_cur = 0;
+        Ok(())
     }
 
     pub fn finish_staging(&mut self) {
