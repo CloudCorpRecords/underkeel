@@ -41,7 +41,7 @@ pub fn parse<R: Read + Seek>(r: &mut R) -> std::io::Result<GgufHeader> {
     let _=r.seek(SeekFrom::Start(0));
     Ok(GgufHeader{version,tensor_count,metadata,tensors})
 }
-pub fn dtype_name(d: u32) -> &'static str { match d {0=>"F32",1=>"F16",2=>"Q4_0",3=>"Q4_1",6=>"Q5_0",7=>"Q5_1",8=>"Q8_0",12=>"Q4_K",13=>"Q5_K",14=>"Q6_K",30=>"BF16",_=>"other"} }
+pub fn dtype_name(d: u32) -> &'static str { match d {0=>"F32",1=>"F16",2=>"Q4_0",3=>"Q4_1",6=>"Q5_0",7=>"Q5_1",8=>"Q8_0",9=>"Q8_1",10=>"Q2_K",11=>"Q3_K",12=>"Q4_K",13=>"Q5_K",14=>"Q6_K",15=>"Q8_K",16=>"IQ2_XXS",17=>"IQ2_XS",18=>"IQ3_XXS",19=>"IQ1_S",20=>"IQ4_NL",21=>"IQ3_S",22=>"IQ2_S",23=>"IQ4_XS",28=>"F64",29=>"IQ1_M",30=>"BF16",34=>"TQ1_0",35=>"TQ2_0",39=>"MXFP4",_=>"other"} }
 
 /// Typed metadata value (the string-flattening `parse` above loses array
 /// contents; architectures like gemma4 store per-layer arrays we need).
@@ -50,6 +50,7 @@ pub enum Value {
     U8(u8), I8(i8), U16(u16), I16(i16), U32(u32), I32(i32), F32(f32),
     Bool(bool), Str(String), U64(u64), I64(i64), F64(f64),
     ArrU32(Vec<u32>), ArrI32(Vec<i32>), ArrI64(Vec<i64>), ArrF64(Vec<f64>), ArrBool(Vec<bool>),
+    ArrU64(Vec<u64>),
     ArrStr(usize),
 }
 
@@ -110,6 +111,7 @@ fn rd_value<R: Read>(r: &mut R, ty: u32) -> std::io::Result<Value> {
                 4 => { let mut v = Vec::with_capacity(n); for _ in 0..n { v.push(rd_u32(r)?); } Value::ArrU32(v) }
                 5 => { let mut v = Vec::with_capacity(n); for _ in 0..n { r.read_exact(&mut b4)?; v.push(i32::from_le_bytes(b4)); } Value::ArrI32(v) }
                 7 => { let mut v = Vec::with_capacity(n); for _ in 0..n { r.read_exact(&mut b1)?; v.push(b1[0] != 0); } Value::ArrBool(v) }
+                10 => { let mut v = Vec::with_capacity(n); for _ in 0..n { v.push(rd_u64(r)?); } Value::ArrU64(v) }
                 11 => { let mut v = Vec::with_capacity(n); for _ in 0..n { r.read_exact(&mut b8)?; v.push(i64::from_le_bytes(b8)); } Value::ArrI64(v) }
                 12 => { let mut v = Vec::with_capacity(n); for _ in 0..n { r.read_exact(&mut b8)?; v.push(f64::from_le_bytes(b8)); } Value::ArrF64(v) }
                 8 => { for _ in 0..n { let _ = rd_str(r)?; } Value::ArrStr(n) }

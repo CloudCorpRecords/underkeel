@@ -18,6 +18,7 @@ pub mod gguf;
 pub mod gguf_llm;
 pub mod keel;
 pub mod kernels;
+pub mod qwen4;
 pub mod registry;
 pub mod sampler;
 pub mod server;

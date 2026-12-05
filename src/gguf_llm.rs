@@ -852,6 +852,12 @@ impl GgufLlm {
     pub fn load_with_kv<P: AsRef<Path>>(path: P, max_ctx: usize, kv_fmt: KvFmt) -> Self {
         let mut f = File::open(path.as_ref()).expect("open gguf");
         let hdr = parse_typed(&mut f).expect("parse gguf header");
+        if hdr.get("general.architecture").and_then(|v| v.as_str()) == Some(crate::qwen4::ARCH) {
+            // Q4-A: surface the loader admission (precise gate failure, or the
+            // named forward gate) instead of dying later on a misleading
+            // "missing feed_forward_length" panic in parse_config.
+            panic!("{}", crate::qwen4::admission_message(path.as_ref(), &hdr));
+        }
         let vocab_strs = parse_vocab(&mut f).unwrap_or_default();
         drop(f);
 

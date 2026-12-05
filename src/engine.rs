@@ -87,6 +87,22 @@ impl UnderkeelEngine {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown")
             .to_string();
+        if arch == crate::qwen4::ARCH {
+            // Q4-A loader gates: typed config, tokenizer gate, and a precise
+            // tensor inventory run first; a well-formed file then stops at
+            // the named forward gate (Q4-C) instead of the generic refusal
+            // below. This precedes the standard-tensor and dtype gates on
+            // purpose: qwen4exp has neither standard blk.0 attention tensors
+            // nor a forward-supported dtype set yet, and both facts are
+            // forward milestones, not loader defects.
+            return Err(match crate::qwen4::check_gates_for_path(p, &hdr) {
+                Ok((cfg, inv)) => std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    crate::qwen4::forward_gate_message(&cfg, &inv),
+                ),
+                Err(msg) => std::io::Error::new(std::io::ErrorKind::InvalidData, msg),
+            });
+        }
         if arch != "gemma4" {
             let has_attn = hdr.tensor("blk.0.attn_q.weight").is_some()
                 || hdr.tensor("blk.0.attn_qkv.weight").is_some();
