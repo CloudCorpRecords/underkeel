@@ -3657,6 +3657,14 @@ fn attn_prep_enabled() -> bool {
 /// f16 KV too), gated against LM Studio greedy + top-20 logit
 /// overlap — never token-exactness vs the f32 reference. Default
 /// OFF; the f32 path is untouched and remains the reference.
+/// CUDA-graph single-step decode for the Gemma core path.
+/// Default on; UNDERKEEL_GEMMA_GRAPH_DECODE=0 restores the direct
+/// host-embed + encode_token_argmax step exactly.
+fn gemma_graph_decode_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_GEMMA_GRAPH_DECODE").map(|v| v != "0").unwrap_or(true))
+}
+
 fn core_kv_f16_enabled() -> bool {
     std::env::var("GEMMA_CORE_KV_F16").map(|v| v == "1").unwrap_or(false)
         || crate::core::KvFmt::from_env() == crate::core::KvFmt::F16
@@ -4207,11 +4215,18 @@ pub fn forward_core_greedy(m: &GemmaModel, token: u32, cache: &mut GemmaCache) -
         return None;
     }
     let graph = rt.graph.take()?;
-    let emb = m.embed_row(token);
-    let scaled: Vec<f32> = emb.iter().map(|v| v * m.embed_scale).collect();
-    rt.write_act(graph.x, &scaled);
     let kv = cache.core.as_ref()?;
-    let out = rt.encode_token_argmax(&graph, kv, pos);
+    let out = if gemma_graph_decode_enabled() {
+        // CUDA-graph decode step: GPU embed (embed_cfg carries
+        // embed_scale via set_embed_q6k) + captured graph launch
+        // replaces ~600 direct launches and the host embed copy.
+        rt.encode_token_gpu_embed_argmax(&graph, kv, pos, token)
+    } else {
+        let emb = m.embed_row(token);
+        let scaled: Vec<f32> = emb.iter().map(|v| v * m.embed_scale).collect();
+        rt.write_act(graph.x, &scaled);
+        rt.encode_token_argmax(&graph, kv, pos)
+    };
     rt.graph = Some(graph);
     if let Some(id) = out {
         cache.len += 1;
