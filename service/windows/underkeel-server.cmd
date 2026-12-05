@@ -11,6 +11,13 @@ rem   underkeel-server status    task state + live /api/status (default)
 rem   underkeel-server logs [n]  last n lines of the server log
 rem
 rem Installed by install.ps1 (task name / port substituted at install).
+rem
+rem Stop semantics (measured 2026-12-04): schtasks /End ends the task
+rem instance, but it does NOT cascade through the wscript shim to the
+rem server process, and a task re-registration orphans the running
+rem instance from the task entirely. So stop ALSO kills whatever is
+rem listening on the port -- that is the server, by construction (one
+rem named supervisor owns the port).
 setlocal
 set TASK=__TASK__
 set PORT=__PORT__
@@ -32,11 +39,13 @@ goto :eof
 
 :stop
 schtasks /End /TN "%TASK%"
+powershell -NoProfile -Command "$c=Get-NetTCPConnection -LocalPort %PORT% -State Listen -ErrorAction SilentlyContinue; if($c){$c.OwningProcess | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }}"
 echo task ended; the server stays down until: underkeel-server start (or next logon)
 goto :eof
 
 :restart
 schtasks /End /TN "%TASK%" >nul 2>&1
+powershell -NoProfile -Command "$c=Get-NetTCPConnection -LocalPort %PORT% -State Listen -ErrorAction SilentlyContinue; if($c){$c.OwningProcess | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }}"
 schtasks /Run /TN "%TASK%"
 goto :eof
 
