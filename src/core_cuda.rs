@@ -98,6 +98,8 @@ struct CudaKernels {
     attn_flash_hd512: CUfunction,
     attn_splitk_p1_hd128: CUfunction,
     attn_splitk_gqa_p1_hd128: CUfunction,
+    attn_splitk_p1_hd256: CUfunction,
+    attn_splitk_p1_hd512: CUfunction,
     graph_step_commit: CUfunction,
     attn_splitk_p2: CUfunction,
     attn_splitk_p2_q8_1: CUfunction,
@@ -211,6 +213,13 @@ fn fmt_to_u32(fmt: Fmt) -> Option<u32> {
         Fmt::F32 => Some(7),
         _ => None,
     }
+}
+
+/// Wide Split-K FlashDecoding (hd 256/512, Gemma-4) toggle.
+/// Default on; UNDERKEEL_CUDA_SPLITK_WIDE=0 restores the fallback kernels.
+fn splitk_wide_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_CUDA_SPLITK_WIDE").map(|v| v != "0").unwrap_or(true))
 }
 
 fn kv_fmt_to_u32(kv_fmt: KvFmt) -> u32 {
@@ -337,6 +346,8 @@ impl Runtime {
                     attn_flash_hd512: get_kernel(module, "attn_flash_hd512")?,
                     attn_splitk_p1_hd128: get_kernel(module, "attn_splitk_p1_hd128")?,
                     attn_splitk_gqa_p1_hd128: get_kernel(module, "attn_splitk_gqa_p1_hd128")?,
+                    attn_splitk_p1_hd256: get_kernel(module, "attn_splitk_p1_hd256")?,
+                    attn_splitk_p1_hd512: get_kernel(module, "attn_splitk_p1_hd512")?,
                     graph_step_commit: get_kernel(module, "graph_step_commit")?,
                     attn_splitk_p2: get_kernel(module, "attn_splitk_p2")?,
                     attn_splitk_p2_q8_1: get_kernel(module, "attn_splitk_p2_q8_1")?,
@@ -1828,10 +1839,13 @@ impl Runtime {
                     }
 
                     // Split-K FlashDecoding for n=1 decode when seq_len >= 64 and hd <= 128!
+                    // hd 256/512 (Gemma-4 SWA/global layers) ride the wide p1
+                    // kernels (attn_splitk_p1_hd256/hd512) behind the toggle.
                     let eff_seq = if win > 0 { (pos0 + 1).min(win) } else { pos0 + 1 };
+                    let splitk_ok = hd <= 128 || (splitk_wide_enabled() && (hd == 256 || hd == 512));
                     let want_splits = if let Some(fs) = fixed_nsplits {
-                        if batch == 1 && hd <= 128 && heads <= 128 && fs > 0 { fs } else { 0 }
-                    } else if batch == 1 && hd <= 128 && heads <= 128 && eff_seq >= 64 {
+                        if batch == 1 && splitk_ok && heads <= 128 && fs > 0 { fs } else { 0 }
+                    } else if batch == 1 && splitk_ok && heads <= 128 && eff_seq >= 64 {
                         ((eff_seq + 63) / 64).min(16) as u32
                     } else {
                         0
@@ -1889,8 +1903,13 @@ impl Runtime {
                                     &mut params1,
                                 )?;
                             } else {
+                                let p1 = match hd {
+                                    256 => self.kernels.attn_splitk_p1_hd256,
+                                    512 => self.kernels.attn_splitk_p1_hd512,
+                                    _ => self.kernels.attn_splitk_p1_hd128,
+                                };
                                 launch_kernel(
-                                    self.kernels.attn_splitk_p1_hd128,
+                                    p1,
                                     (heads as u32, nsplits, 1),
                                     (128, 1, 1),
                                     0,
