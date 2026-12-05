@@ -2112,6 +2112,7 @@ impl GgufLlm {
     /// selection); ids/weights are host-written into plan.bids /
     /// plan.bscales before the commit. Per-row math is bit-identical
     /// to the generic path (see core.rs mxfp4_grp_src).
+    #[cfg(target_os = "macos")]
     fn encode_experts_grouped(&mut self, li: usize, selected: &[(usize, f32)], last: bool) -> bool {
         let plan = self.moe.as_ref().expect("grouped MoE");
         let layer = &plan.layers[li];
@@ -2177,6 +2178,7 @@ impl GgufLlm {
     /// previous chained buffer). This body MUST stay in lockstep
     /// with encode_experts_grouped; the only difference is
     /// commit/wait policy.
+    #[cfg(target_os = "macos")]
     fn encode_experts_grouped_async(&mut self, li: usize, selected: &[(usize, f32)], last: bool) -> Option<metal::CommandBuffer> {
         let plan = self.moe.as_ref().expect("grouped MoE");
         let layer = &plan.layers[li];
@@ -2260,6 +2262,7 @@ impl GgufLlm {
     /// accumulation order differs from the CPU router's sequential
     /// dot, so exactness is judged by the routing-agreement readout
     /// and Gate 2, not assumed.
+    #[cfg(target_os = "macos")]
     fn encode_experts_groute_async(&mut self, li: usize, last: bool) -> Option<metal::CommandBuffer> {
         let l = self.groute_locals(li, last);
         let pos = self.pos;
@@ -2272,6 +2275,7 @@ impl GgufLlm {
 
     /// PHASE29: compute the copied-out values the groute experts
     /// body needs for layer `li` (see GrouteLocals).
+    #[cfg(target_os = "macos")]
     fn groute_locals(&self, li: usize, last: bool) -> GrouteLocals {
         let plan = self.moe.as_ref().expect("grouped MoE");
         let layer = &plan.layers[li];
@@ -2313,6 +2317,7 @@ impl GgufLlm {
     /// submit shape (Phase 28 chained single-buffer, Phase 29
     /// merged-layer and whole-token). One body, so the shapes
     /// cannot drift apart in math.
+    #[cfg(target_os = "macos")]
     fn encode_groute_body(runtime: &Runtime, enc: &metal::ComputeCommandEncoderRef, kv: &KvState, pos: usize, l: &GrouteLocals) {
         assert!(
             runtime.encode_moe_route_dot2(enc, l.router.off, l.bh, l.brouter, l.n_expert, l.hidden, l.k, l.norm, l.scale),
@@ -2350,6 +2355,7 @@ impl GgufLlm {
     /// groute experts body in the second. The caller pre-checks
     /// the segment is supported (forward_moe_groute's merged
     /// admission); the assert is the belt on those suspenders.
+    #[cfg(target_os = "macos")]
     fn encode_layer_groute_multi(&mut self, li: usize, last: bool, attn_ops: Vec<Op>) -> Option<metal::CommandBuffer> {
         let l = self.groute_locals(li, last);
         let pos = self.pos;
@@ -2373,6 +2379,7 @@ impl GgufLlm {
     /// head). This is NOT a persistent kernel: the same one-shot
     /// kernels, encoded once, in the same order — only the buffer
     /// boundaries move. The caller pre-checks every segment.
+    #[cfg(target_os = "macos")]
     fn encode_token_groute_multi(&mut self, layers: Vec<(Vec<Op>, GrouteLocals)>) -> Option<metal::CommandBuffer> {
         let pos = self.pos;
         let rt = &mut self.rt;
@@ -2408,6 +2415,7 @@ impl GgufLlm {
     /// experts buffer and reads bids/bscales back into ROUTE_DUMP
     /// format for the routing-agreement readout; it is not the hot
     /// path. UNDERKEEL_GPTOSS_TIMING=1 prints P28TIMING lines.
+    #[cfg(target_os = "macos")]
     fn forward_moe_groute(&mut self, tok: u32) {
         let n_layers = self.moe.as_ref().expect("MoE forward").layers.len();
         let pos = self.pos;
@@ -2635,6 +2643,7 @@ impl GgufLlm {
     /// attn(li+1) wait, hence after experts(li) completed.
     /// UNDERKEEL_GPTOSS_TIMING=1 prints P27TIMING lines (GPU spans
     /// per segment + CPU route/encode/wait split) every 64 tokens.
+    #[cfg(target_os = "macos")]
     fn forward_moe_async(&mut self, tok: u32) {
         let n_layers = self.moe.as_ref().expect("MoE forward").layers.len();
         let pos = self.pos;
@@ -2843,6 +2852,8 @@ impl GgufLlm {
         let grouped = self.moe_grouped_ok();
         // PHASE27: async submission structure (env-gated; grouped
         // admission required) — see forward_moe_async.
+        #[cfg(target_os = "macos")]
+        {
         if grouped && self.moe_async_enabled() {
             // PHASE28: GPU-side routing (env-gated on top of the
             // async admission) removes the CPU from the token's
@@ -2853,6 +2864,7 @@ impl GgufLlm {
             }
             self.forward_moe_async(tok);
             return;
+        }
         }
         let n_layers = self.moe.as_ref().expect("MoE forward").layers.len();
         let pos = self.pos;
