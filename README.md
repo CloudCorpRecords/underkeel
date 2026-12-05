@@ -9,12 +9,13 @@ compiler that specializes quantized matvec/GEMM schedules per shape and quant fo
 No Python, no C++ runtime, no Electron. The same stock GGUF file runs on every engine
 build; nothing about the model file is ever modified for a benchmark.
 
-> **Status (2026-12-04): active development, pre-release.** The only tagged release,
-> v0.2.0, predates the current engine (gpt-oss support, the prefill campaign, the
-> cross-platform merge) and its GitHub release carries **no binary assets**. The
-> current state of the art lives on `main` (macOS/Metal) and on the
-> `cuda/razer-line` branch (Windows/CUDA). Everything below is dated and per-device;
-> where a number is verified on a branch that has not merged yet, it says so.
+> **Status (2026-12-04): active development.** The tagged release **v0.3.0** carries
+> verified binaries for macOS (arm64), Windows (CUDA x64), and Linux (x64) — each
+> proven by fresh download and checksum. `main` is the one converged tree: the Metal
+> line, the cross-platform fixes, and the gpt-oss fast path as the default. The
+> Windows/CUDA line continues on `cuda/razer-line`, rebased onto `main`. Everything
+> below is dated and per-device; where a number is verified on a branch that has
+> not merged yet, it says so.
 
 ---
 
@@ -39,16 +40,16 @@ this build is on `main`.
 
 ### Prefill (prompt processing), same model + machine, tokens/s
 
-| Prompt | Underkeel (`main`) | Underkeel (mainline*) | llama.cpp |
-|---|---|---|---|
-| 512 | 539.0 | 702.0 | 1,658 |
-| 1,024 | 507.7 | 710.2 | 1,401 |
-| 2,048 | 429.7 | 692.6 | 1,361 |
+| Prompt | Underkeel (`main`) | llama.cpp |
+|---|---|---|
+| 512 | 788.7 | 1,658 |
+| 1,024 | 800.9 | 1,401 |
+| 2,048 | 780.4 | 1,361 |
 
-**llama.cpp still leads prefill ~2×.** A morning of work (2026-12-04) took us from
-275 → 702 at the long end; the gap is named, priced, and being worked.
-\* Mainline = `consolidation/m4-mainline`, verified with the full gate + formals
-(Phases 38–39), pending the next push to `main`.
+**llama.cpp still leads prefill ~1.7–2.1×.** A day of work (2026-12-04, Phases
+36–40: batched GEMM, grouped expert GEMM, FA2 attention routing, hybrid expert
+split, grouped-body early exit) took us from 275 to ~800; the gap is named,
+priced, and being worked.
 
 ### Where we lose (same record, same day)
 
@@ -76,9 +77,9 @@ this build is on `main`.
 
 | Platform | State |
 |---|---|
-| M4 Max (Metal, `main`) | Loads and generates. The *optimized* path (130.43 tok/s vs llama.cpp 132.05) is verified on an unmerged research branch; `main` runs the correct generic path. |
-| Razer (CUDA, `cuda/razer-line`) | Loads and generates, answers agree with the Metal reference. Baseline ≈35 tok/s — a correctness floor; the optimization ladder is named and unclimbed. |
-| M1 Pro (Metal, `main`) | **Panics at load** (known loader staging bug, memory-threshold class; the identical file loads on the 48 GB M4). Named follow-up, not yet fixed. |
+| M4 Max (Metal, `main`) | Runs at **130.43 tok/s** vs llama.cpp 132.05. The optimized single-buffer path is the DEFAULT on `main` (promoted 2026-12-04 after every historical gate reproduced on the merged tree). |
+| Razer (CUDA, `cuda/razer-line`) | Runs at **53.08 tok/s** (grouped experts, LUT decode, GPU routing, GPU argmax — all default). llama.cpp CUDA measures **124.32** on the same file and card: a 2.34× loss, published as measured; the structural program against it is chartered. |
+| M1 Pro (Metal, `main`) | **Refuses cleanly at load** — the model's 12.10 GB weight arena exceeds the M1 Pro's 9.53 GB per-buffer Metal limit; the loader names both numbers and exits (fixed 2026-12-04; it previously panicked with a misleading message). gpt-oss's homes are the M4 and the Razer. |
 
 ### Memory — the KV-cache claim, corrected
 
@@ -96,7 +97,7 @@ perplexity 10.6856 → 11.1646.
 | Platform | Backend | Tree | State |
 |---|---|---|---|
 | macOS, Apple Silicon | Metal | `main` | Primary line. Tests: 42 passed / 0 failed / 1 ignored. |
-| Windows, NVIDIA | CUDA | `cuda/razer-line` | Merged onto current `main` + gpt-oss port. Tests: 46/0/2 (the delta is the CUDA module's own tests), CUDA subset 5/0/1. |
+| Windows, NVIDIA | CUDA | `cuda/razer-line` | Merged onto current `main` + gpt-oss port. Tests: 47/0/2 (the delta is the CUDA module’s own tests), CUDA subset 6/0/1. |
 | Linux / Steam Deck | Vulkan (WGSL) | device line | **Paused** by maintainer decision; its GPU backend is not yet committed to any branch. |
 | Keel as a library | — | — | **Not yet a product.** Keel is Underkeel's internal kernel layer today; extracting it as a consumable crate is decided (workspace split first, runtime extraction second) and unbuilt. |
 
@@ -105,8 +106,8 @@ Model families: `qwen3` (incl. MoE), `qwen2`/`qwen2.5`, `llama` 3.x, `phi3`/`phi
 see the per-platform table above). Quant formats: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0,
 F16, BF16, F32, MXFP4 (experts).
 
-Binary size, measured: macOS build 2,141,840 bytes; Windows CUDA build
-1,954,304 bytes. One binary, no runtime dependencies (the CUDA driver is loaded
+Binary size, measured (v0.3.0 release assets): macOS 2,191,392 bytes;
+Windows CUDA 2,041,856 bytes; Linux 1,789,456 bytes.
 dynamically; PTX is generated as text at runtime).
 
 ---
@@ -115,16 +116,18 @@ dynamically; PTX is generated as text at runtime).
 
 1. **Build from source (the route that works today, macOS).** See Quickstart.
    Windows: the same, from branch `cuda/razer-line` (a CUDA toolkit + MSVC
-   toolchain required). **Linux: `main` does not build yet** — the cross-platform
-   fix is verified on the mainline and the CUDA branch and lands on `main` with
-   the next merge.
+   toolchain required). **Linux: `main` builds** (verified 2026-12-04; the
+   v0.3.0 Linux binary is on the release).
 2. **npm (`@reneturcios/underkeel`, v0.2.0)** — published, macOS-arm64 only, and
    it ships the **v0.2.0 engine**: no gpt-oss, none of the December speed work.
    Fine for a first look at the Studio UI; not the current engine.
-3. **GitHub release v0.2.0** — a tag only; **no binary assets attached**.
+3. **GitHub release v0.3.0** — binaries for macOS arm64, Windows x64 (CUDA),
+   and Linux x64, each verified by fresh download + checksum; the notes carry
+   the honest scoreboard for the shipped tree.
 
-There is no one-click installer for the current engine yet. That is the top
-front-door gap and it is stated here rather than papered over.
+One-click consumer installers are still the front-door gap, stated here
+rather than papered over; the managed-service installers in `service/` are
+the proven route for running the server today (see below).
 
 ## Quickstart (macOS, from source — every step below was executed against this tree)
 
@@ -172,8 +175,10 @@ named LaunchAgent (`com.underkeel.server`, `RunAtLoad` + `KeepAlive`)
 running `underkeel serve --port 11435 --model phi4:mini`, logs under
 `~/Library/Logs/Underkeel/`, controlled by `~/.underkeel/bin/underkeel-server`
 (`start | stop | restart | status | logs | pid`) — verified live, including
-a kill −9 → auto-restart in 17 s. The Windows form is one named scheduled
-task in the interactive session; the Linux form is one systemd unit with
+The Windows form is one named scheduled
+task in the interactive session (all five install / runs-hidden / stop /
+restart / uninstall proofs pass on the current tree, 2026-12-04); the Linux
+form is one systemd unit with
 `Restart=on-failure`. One named supervisor per machine owns the port;
 consumers probe and adopt, never bind a second instance.
 
@@ -186,9 +191,9 @@ are served by this engine (verified end-to-end; generation speed through Xod is
 the engine's speed — Xod's own router call adds latency before the answer call,
 which is Xod's pipeline shape, not an engine tax). A first-class named
 **Underkeel** provider — first in Xod's picker, default on fresh installs, with
-full lifecycle supervision — is built and tested in Xod's source
-(branch `feat/underkeel-provider`) and ships with the first Xod release cut
-from a tree containing it.
+full lifecycle supervision and picker-driven model switching — shipped in Xod
+v1.1.68 and v1.1.70 (v1.1.70 is the current release; installed and
+acceptance-verified 2026-12-04).
 
 ---
 
