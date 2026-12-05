@@ -756,10 +756,16 @@ impl Qwen4Model {
         conv_hist.push(qkv.to_vec());
         conv_hist.remove(0);
 
-        let ratio = nv / nk;
         let mut y = vec![0f32; vd];
         for hv in 0..nv {
-            let kh = hv / ratio;
+            // K-head pairing is TILED, not grouped: v-head hv reads k-head
+            // hv % nk. This is the ggml gated_delta_net op indexing
+            // (iq1 = iv1 % neq1 in ggml_compute_forward_gated_delta_net) and
+            // the real Qwen4 weights are laid out for it. The grouped
+            // hv / (nv / nk) pairing (repeat-interleave) was the coherence
+            // bug: it silently passed the synthetic fixture because the
+            // numpy reference shared the same assumption.
+            let kh = hv % nk;
             let q = &conv[kh * d..(kh + 1) * d];
             let k = &conv[kd + kh * d..kd + (kh + 1) * d];
             let v = &conv[2 * kd + hv * d..2 * kd + (hv + 1) * d];
