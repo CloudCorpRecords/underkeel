@@ -2890,10 +2890,26 @@ impl GgufLlm {
             assert!(ok, "MoE attention segment {li} failed");
             if p26timing { P26A.fetch_add(p26t0.elapsed().as_nanos() as u64, P26O); }
             let p26t1 = std::time::Instant::now();
+            // OPT3: GPU-logits routing. The router input bh is
+            // written by the attention segment's closing ResNorm
+            // (just encoded above), so the route kernels launch
+            // here; only the n_expert logits come back and the
+            // softmax/top-k is the literal CPU route_topk over
+            // them. Otherwise the CPU route. (On macOS the GPU
+            // route never admits; this is the CPU route there.)
+            // UNDERKEEL_GPTOSS_SKIP=route keeps the P26 dummy
+            // selection for segment pricing.
             let selected = if p26_has("route") {
                 vec![(0usize, 0.25f32), (1, 0.25), (2, 0.25), (3, 0.25)]
             } else {
-                self.route_layer(li)
+                match if self.gpu_route_launch(li) {
+                    self.gpu_route_finish(li)
+                } else {
+                    None
+                } {
+                    Some(s) => s,
+                    None => self.route_layer(li),
+                }
             };
             if p26timing { P26R.fetch_add(p26t1.elapsed().as_nanos() as u64, P26O); }
             // GPT-OSS gate debugging (harness-only): UNDERKEEL_RESID_DUMP
@@ -3178,6 +3194,103 @@ impl GgufLlm {
         _last: bool,
     ) -> bool {
         false
+    }
+
+    /// OPT3 admission (CUDA GPU-logits routing): the layer has
+    /// a CPU router (the branch being accelerated) and its F32
+    /// router weight is staged in the arena for the GPU kernel.
+    /// UNDERKEEL_CUDA_GPTOSS_GPUROUTE=0 restores the OPT2 path
+    /// (CPU route_layer) exactly.
+    #[cfg(not(target_os = "macos"))]
+    fn gpu_route_admitted(&self, li: usize) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            std::env::var("UNDERKEEL_CUDA_GPTOSS_GPUROUTE")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        });
+        if !on {
+            return false;
+        }
+        let plan = self.moe.as_ref().unwrap();
+        let layer = &plan.layers[li];
+        layer.router_cpu.is_some()
+            && layer.router_w.is_some_and(|w| w.fmt == Fmt::F32)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn gpu_route_admitted(&self, _li: usize) -> bool {
+        false
+    }
+
+    /// OPT3: launch one layer's GPU router logits (products +
+    /// sum kernels into brouter), right after the layer's
+    /// attention segment is encoded -- that segment's closing
+    /// ResNorm writes bh, the router input. True when launched.
+    #[cfg(not(target_os = "macos"))]
+    fn gpu_route_launch(&mut self, li: usize) -> bool {
+        if !self.gpu_route_admitted(li) {
+            return false;
+        }
+        let (router_w, bias, bh, brouter, hidden, n_expert) = {
+            let plan = self.moe.as_ref().unwrap();
+            let layer = &plan.layers[li];
+            (
+                match layer.router_w {
+                    Some(w) => w,
+                    None => return false,
+                },
+                layer.router_bias.clone(),
+                plan.bh,
+                plan.brouter,
+                self.cfg.hidden,
+                plan.n_expert,
+            )
+        };
+        self.rt.encode_route_logits(
+            bh,
+            router_w,
+            bias.as_deref(),
+            brouter,
+            hidden,
+            n_expert,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn gpu_route_launch(&mut self, _li: usize) -> bool {
+        false
+    }
+
+    /// OPT3: finish a launched GPU-logits route -- read back the
+    /// n_expert logits and run the literal CPU route_topk over
+    /// them, so the selection (ids and weights) is the CPU
+    /// route's, bitwise. None falls back to route_layer.
+    #[cfg(not(target_os = "macos"))]
+    fn gpu_route_finish(&mut self, li: usize) -> Option<Vec<(usize, f32)>> {
+        let (n_expert, k, norm, scale, brouter) = {
+            let plan = self.moe.as_ref().unwrap();
+            (
+                plan.n_expert,
+                plan.n_used,
+                plan.norm_topk,
+                plan.weight_scale,
+                plan.brouter,
+            )
+        };
+        let mut scores = std::mem::take(&mut self.moe.as_mut().unwrap().score_buf);
+        if scores.len() != n_expert {
+            scores.resize(n_expert, 0.0);
+        }
+        self.rt.read_act(brouter, &mut scores);
+        let selected = route_topk(&scores, k, norm, scale);
+        self.moe.as_mut().unwrap().score_buf = scores;
+        Some(selected)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn gpu_route_finish(&mut self, _li: usize) -> Option<Vec<(usize, f32)>> {
+        None
     }
 
     #[cfg(not(target_os = "macos"))]
