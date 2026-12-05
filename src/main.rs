@@ -22,6 +22,7 @@ USAGE:
   underkeel bench <model> [options]           Benchmark decode & prefill throughput
   underkeel eval <mode> <model> [options]     Researcher eval: ppl | kl | niah | shift | all
   underkeel tokenize <model> <text>           Inspect native GGUF token IDs
+  underkeel inspect <path.gguf>               Parse a GGUF (split-aware) and report its inventory / load plan
 
 OPTIONS:
   --max-tokens <n>      Max generated tokens (default: 512)
@@ -123,6 +124,55 @@ fn main() {
             if let Err(e) = pull_model(&args[2]) {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
+            }
+        }
+        "inspect" => {
+            if args.len() < 3 {
+                eprintln!("Usage: underkeel inspect <path.gguf>");
+                std::process::exit(1);
+            }
+            let path = std::path::Path::new(&args[2]);
+            let model = underkeel::gguf_llm::GgufModel::open(path).unwrap_or_else(|e| {
+                eprintln!("inspect: cannot open {}: {e}", path.display());
+                std::process::exit(1);
+            });
+            let arch = model
+                .hdr
+                .get("general.architecture")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            println!("arch: {arch}");
+            println!("shards: {}", model.shard_count());
+            println!("tensors: {}", model.hdr.tensors.len());
+            if arch == "qwen4exp" {
+                match underkeel::qwen4::build_plan(&model.hdr) {
+                    Ok(plan) => {
+                        println!(
+                            "layers: {} ({} recurrent / {} full-attention), experts {} top-{}, vocab {}",
+                            plan.cfg.layers,
+                            plan.cfg.recurrent_layers.iter().filter(|&&r| r).count(),
+                            plan.cfg.recurrent_layers.iter().filter(|&&r| !r).count(),
+                            plan.cfg.expert_count,
+                            plan.cfg.expert_used,
+                            plan.cfg.vocab
+                        );
+                        println!(
+                            "bytes: total {:.2} GB (load {:.2}, lazy-host {:.2}, unsupported {:.2})",
+                            plan.total_bytes as f64 / 1e9,
+                            plan.load_bytes as f64 / 1e9,
+                            plan.lazy_bytes as f64 / 1e9,
+                            plan.unsupported_bytes as f64 / 1e9
+                        );
+                        println!("forward gaps:");
+                        for (i, g) in plan.forward_gaps.iter().enumerate() {
+                            println!("  {}. {g}", i + 1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("inspect: qwen4exp plan failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
             }
         }
         "tokenize" => {

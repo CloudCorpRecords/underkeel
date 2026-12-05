@@ -87,6 +87,20 @@ impl UnderkeelEngine {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown")
             .to_string();
+        if arch == "qwen4exp" {
+            // Q4-A loader admission: the (possibly split) file is fully
+            // parsed and every tensor accounted for; the error names the
+            // forward pieces Q4-B/Q4-C still owe instead of the generic
+            // unsupported-architecture refusal.
+            let model = crate::gguf_llm::GgufModel::open(p)?;
+            let plan = crate::qwen4::build_plan(&model.hdr).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+            })?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                crate::qwen4::admission_message(&plan),
+            ));
+        }
         if arch != "gemma4" {
             let has_attn = hdr.tensor("blk.0.attn_q.weight").is_some()
                 || hdr.tensor("blk.0.attn_qkv.weight").is_some();

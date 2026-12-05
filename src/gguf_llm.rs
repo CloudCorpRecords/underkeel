@@ -171,6 +171,77 @@ impl MmapFile {
     }
 }
 
+/// A GGUF model file set (Q4-A split support): one mmap per shard —
+/// exactly one for a single-file model — behind a merged tensor
+/// directory with per-tensor shard routing. Single-file models resolve
+/// every tensor into the one mmap at the same offsets the pre-split
+/// loader used, so existing architectures read byte-identical data.
+pub struct GgufModel {
+    pub hdr: TypedHeader,
+    mmaps: Vec<MmapFile>,
+    data_starts: Vec<u64>,
+    tensor_shard: Vec<usize>,
+}
+
+impl GgufModel {
+    pub fn open<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
+        match crate::gguf::SplitSet::open(path.as_ref())? {
+            Some(set) => {
+                let (hdr, tensor_shard) = set.merged_header()?;
+                let mut mmaps = Vec::with_capacity(set.paths.len());
+                let mut data_starts = Vec::with_capacity(set.paths.len());
+                for (p, h) in set.paths.iter().zip(set.headers.iter()) {
+                    mmaps.push(MmapFile::open(p)?);
+                    data_starts.push(h.data_start);
+                }
+                Ok(Self { hdr, mmaps, data_starts, tensor_shard })
+            }
+            None => {
+                let mut f = File::open(path.as_ref())?;
+                let hdr = parse_typed(&mut f)?;
+                drop(f);
+                let data_start = hdr.data_start;
+                let n = hdr.tensors.len();
+                let mmap = MmapFile::open(path.as_ref())?;
+                Ok(Self {
+                    hdr,
+                    mmaps: vec![mmap],
+                    data_starts: vec![data_start],
+                    tensor_shard: vec![0; n],
+                })
+            }
+        }
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.mmaps.len()
+    }
+
+    fn shard_of(&self, t: &TensorInfo) -> usize {
+        let idx = self
+            .hdr
+            .tensors
+            .iter()
+            .position(|x| x.name == t.name)
+            .expect("tensor not in merged header");
+        self.tensor_shard[idx]
+    }
+
+    /// The tensor's raw bytes (exactly `tensor_byte_len` long).
+    pub fn tensor_bytes(&self, t: &TensorInfo) -> &[u8] {
+        let shard = self.shard_of(t);
+        let bytes = self.mmaps[shard].as_bytes();
+        let off = (self.data_starts[shard] + t.offset) as usize;
+        &bytes[off..off + tensor_byte_len(t)]
+    }
+
+    /// The tensor dequantized to f32 (F32/F16/BF16/TQ1_0/IQ4_NL tensors).
+    pub fn tensor_f32(&self, t: &TensorInfo) -> Vec<f32> {
+        let shard = self.shard_of(t);
+        read_tensor_f32(self.mmaps[shard].as_bytes(), self.data_starts[shard], t)
+    }
+}
+
 impl Drop for MmapFile {
     fn drop(&mut self) {
         #[cfg(unix)]
@@ -297,17 +368,81 @@ fn repack_q6k_experts(src: &[u8], rows_per_expert: usize, nb: usize, n_expert: u
 }
 
 fn tensor_byte_len(t: &TensorInfo) -> usize {
-    let nelem: usize = t.dims.iter().map(|&d| d as usize).product();
-    match t.dtype {
-        0 => nelem * 4,                // F32
-        1 | 30 => nelem * 2,           // F16 / BF16
-        2 => (nelem / 32) * 18,        // Q4_0
-        8 => (nelem / 32) * 34,        // Q8_0
-        12 => (nelem / 256) * 144,     // Q4_K
-        13 => (nelem / 256) * 176,     // Q5_K
-        14 => (nelem / 256) * 210,     // Q6_K
-        39 => (nelem / 32) * 17,       // MXFP4
-        other => panic!("unsupported GGUF dtype {other} for tensor {}", t.name),
+    let nelem: u64 = t.dims.iter().product();
+    // Delegates to the full ggml block table in gguf.rs. For every dtype
+    // the loader previously accepted the value is identical; dtypes that
+    // used to panic here (Q2_K, IQ4_NL, TQ1_0, ...) now have exact lengths
+    // so the qwen4exp load plan can account for them.
+    crate::gguf::dtype_byte_len(t.dtype, nelem)
+        .unwrap_or_else(|| panic!("unsupported GGUF dtype {} for tensor {}", t.dtype, t.name))
+}
+
+/// TQ1_0 dequantization — a faithful port of ggml's
+/// `dequantize_row_tq1_0` (ggml-quants.c). Block layout (256 elements,
+/// 54 bytes): qs[48] then qh[4] then the f16 scale `d`. The first 240
+/// elements live in qs (a 32-byte group decoded at stride 32, then a
+/// 16-byte group at stride 16), the last 16 in qh at stride 4; each trit
+/// is extracted as `((byte * 3^n) * 3) >> 8 - 1` in wrapping u8 math,
+/// exactly as ggml does.
+pub fn dequant_tq1_0_row(blocks: &[u8], out: &mut [f32]) {
+    const POW3: [u8; 6] = [1, 3, 9, 27, 81, 243];
+    assert_eq!(out.len() % 256, 0, "TQ1_0 rows are 256-element blocks");
+    assert_eq!(blocks.len(), (out.len() / 256) * 54, "TQ1_0 block byte size");
+    let mut y = 0usize;
+    for (bi, block) in blocks.chunks_exact(54).enumerate() {
+        let _ = bi;
+        let qs = &block[0..48];
+        let qh = &block[48..52];
+        let d = f16_to_f32(u16::from_le_bytes([block[52], block[53]]));
+        let trit = |byte: u8, n: usize| -> f32 {
+            let q = byte.wrapping_mul(POW3[n]);
+            let xi = ((q as u16 * 3) >> 8) as i16;
+            (xi - 1) as f32 * d
+        };
+        // qs segment A: 32 bytes at stride 32 (160 elements)
+        for n in 0..5 {
+            for m in 0..32 {
+                out[y] = trit(qs[m], n);
+                y += 1;
+            }
+        }
+        // qs segment B: 16 bytes at stride 16 (80 elements)
+        for n in 0..5 {
+            for m in 0..16 {
+                out[y] = trit(qs[32 + m], n);
+                y += 1;
+            }
+        }
+        // qh: 4 bytes at stride 4 (16 elements)
+        for n in 0..4 {
+            for j in 0..4 {
+                out[y] = trit(qh[j], n);
+                y += 1;
+            }
+        }
+    }
+}
+
+/// IQ4_NL dequantization — a faithful port of ggml's
+/// `dequantize_row_iq4_nl`. Block: 32 elements, 18 bytes (f16 scale,
+/// then 16 nibbles; low nibbles are the first half, high nibbles the
+/// second). This is the PLE table's quant in the official Qwen4 Q2_K
+/// build (bartowski stores the same table as Q4_0).
+pub fn dequant_iq4_nl_row(blocks: &[u8], out: &mut [f32]) {
+    const KVALUES: [i8; 16] = [
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    ];
+    assert_eq!(out.len() % 32, 0, "IQ4_NL rows are 32-element blocks");
+    assert_eq!(blocks.len(), (out.len() / 32) * 18, "IQ4_NL block byte size");
+    let mut y = 0usize;
+    for block in blocks.chunks_exact(18) {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let qs = &block[2..18];
+        for j in 0..16 {
+            out[y + j] = d * KVALUES[(qs[j] & 0xF) as usize] as f32;
+            out[y + 16 + j] = d * KVALUES[(qs[j] >> 4) as usize] as f32;
+        }
+        y += 32;
     }
 }
 
@@ -366,6 +501,21 @@ fn read_tensor_f32(bytes: &[u8], data_start: u64, t: &TensorInfo) -> Vec<f32> {
             for (i, ch) in src.chunks_exact(2).enumerate() {
                 out[i] = bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
             }
+            out
+        }
+        34 => {
+            // TQ1_0 (Q4-A): ternary blocks, e.g. qwen4exp PLE tables in
+            // builds that store them ternary.
+            let mut out = vec![0f32; nelem];
+            let len = tensor_byte_len(t);
+            dequant_tq1_0_row(&bytes[off..off + len], &mut out);
+            out
+        }
+        20 => {
+            // IQ4_NL (Q4-A): the official Qwen4 Q2_K PLE table's quant.
+            let mut out = vec![0f32; nelem];
+            let len = tensor_byte_len(t);
+            dequant_iq4_nl_row(&bytes[off..off + len], &mut out);
             out
         }
         dt => panic!("expected F32/F16/BF16 for {}, got dtype {dt}", t.name),
@@ -851,14 +1001,24 @@ impl GgufLlm {
 
     pub fn load_with_kv<P: AsRef<Path>>(path: P, max_ctx: usize, kv_fmt: KvFmt) -> Self {
         let mut f = File::open(path.as_ref()).expect("open gguf");
-        let hdr = parse_typed(&mut f).expect("parse gguf header");
         let vocab_strs = parse_vocab(&mut f).unwrap_or_default();
         drop(f);
 
-        let mut cfg = parse_config(&hdr);
-        let mmap = MmapFile::open(path.as_ref()).expect("mmap gguf");
-        let bytes = mmap.as_bytes();
-        let moe_meta = detect_moe(&hdr, &mut cfg);
+        // Q4-A: split-aware source. For single-file models this is the
+        // same single mmap at the same offsets as before.
+        let model = GgufModel::open(path.as_ref()).expect("open gguf model");
+        let hdr = &model.hdr;
+        if hdr.get("general.architecture").and_then(|v| v.as_str()) == Some("qwen4exp") {
+            // Loader admission only (Q4-A): report the named forward
+            // gaps rather than dying in parse_config on the dialect's
+            // missing feed_forward_length.
+            let plan = crate::qwen4::build_plan(hdr).expect("qwen4exp load plan");
+            panic!("load model: {}", crate::qwen4::admission_message(&plan));
+        }
+        let bytes_model = &model;
+
+        let mut cfg = parse_config(hdr);
+        let moe_meta = detect_moe(hdr, &mut cfg);
 
         // Compute exact arena size (aligned to 256B per tensor).
         let mut weight_bytes: u64 = 0;
@@ -989,11 +1149,9 @@ impl GgufLlm {
             let t = hdr.tensor(name).unwrap_or_else(|| panic!("missing tensor {name}"));
             let fmt = gguf_fmt(t.dtype)
                 .unwrap_or_else(|| panic!("unsupported matrix dtype {} for {name}", t.dtype));
-            let off = (hdr.data_start + t.offset) as usize;
-            let len = tensor_byte_len(t);
             let cols = t.dims[0];
             let rows = t.dims[1];
-            rt.stage(&bytes[off..off + len], fmt, rows, cols)
+            rt.stage(bytes_model.tensor_bytes(t), fmt, rows, cols)
         };
         let stage_mat_stack = |rt: &mut Runtime, names: &[String]| -> TensorRef {
             let first = hdr.tensor(&names[0]).unwrap_or_else(|| panic!("missing tensor {}", names[0]));
@@ -1012,22 +1170,20 @@ impl GgufLlm {
             let mut cat = Vec::with_capacity(total_len);
             for nm in names {
                 let t = hdr.tensor(nm).unwrap();
-                let off = (hdr.data_start + t.offset) as usize;
-                let len = tensor_byte_len(t);
-                cat.extend_from_slice(&bytes[off..off + len]);
+                cat.extend_from_slice(bytes_model.tensor_bytes(t));
             }
             rt.stage(&cat, fmt, total_rows, cols)
         };
         let stage_vec = |rt: &mut Runtime, name: &str| -> TensorRef {
             let t = hdr.tensor(name).unwrap_or_else(|| panic!("missing tensor {name}"));
-            let v = read_tensor_f32(bytes, hdr.data_start, t);
+            let v = bytes_model.tensor_f32(t);
             rt.stage(f32_as_bytes(&v), Fmt::F32, 1, v.len() as u64)
         };
         let stage_vec_stack = |rt: &mut Runtime, names: &[String]| -> TensorRef {
             let mut cat = Vec::new();
             for nm in names {
                 let t = hdr.tensor(nm).unwrap_or_else(|| panic!("missing tensor {nm}"));
-                cat.extend_from_slice(&read_tensor_f32(bytes, hdr.data_start, t));
+                cat.extend_from_slice(&bytes_model.tensor_f32(t));
             }
             rt.stage(f32_as_bytes(&cat), Fmt::F32, 1, cat.len() as u64)
         };
@@ -1036,11 +1192,9 @@ impl GgufLlm {
             assert_eq!(t.dims.len(), 3, "{name} should be a 3D expert stack");
             let fmt = gguf_fmt(t.dtype)
                 .unwrap_or_else(|| panic!("unsupported matrix dtype {} for {name}", t.dtype));
-            let off = (hdr.data_start + t.offset) as usize;
-            let len = tensor_byte_len(t);
             let cols = t.dims[0];
             let rows = t.dims[1] * t.dims[2];
-            rt.stage(&bytes[off..off + len], fmt, rows, cols)
+            rt.stage(bytes_model.tensor_bytes(t), fmt, rows, cols)
         };
 
         // ROUND14 (copy-only): with UNDERKEEL_Q6K_REPACK on, Q6_K
@@ -1055,14 +1209,13 @@ impl GgufLlm {
             assert_eq!(t.dims.len(), 3, "{name} should be a 3D expert stack");
             let fmt = gguf_fmt(t.dtype)
                 .unwrap_or_else(|| panic!("unsupported matrix dtype {} for {name}", t.dtype));
-            let off = (hdr.data_start + t.offset) as usize;
             let len = tensor_byte_len(t);
             let cols = t.dims[0];
             let rows = t.dims[1] * t.dims[2];
             if crate::keel::q6k_repack_enabled() && t.dtype == 14 {
                 let t0 = std::time::Instant::now();
                 let packed = repack_q6k_experts(
-                    &bytes[off..off + len],
+                    bytes_model.tensor_bytes(t),
                     t.dims[1] as usize,
                     (cols / 256) as usize,
                     t.dims[2] as usize,
@@ -1073,7 +1226,7 @@ impl GgufLlm {
                 );
                 rt.stage(&packed, fmt, rows, cols)
             } else {
-                rt.stage(&bytes[off..off + len], fmt, rows, cols)
+                rt.stage(bytes_model.tensor_bytes(t), fmt, rows, cols)
             }
         };
 
@@ -1082,7 +1235,7 @@ impl GgufLlm {
         let rope_factors: Option<Vec<f32>> = hdr
             .tensor("rope_freqs.weight")
             .or_else(|| hdr.tensor("rope_factors_short.weight"))
-            .map(|t| read_tensor_f32(bytes, hdr.data_start, t));
+            .map(|t| bytes_model.tensor_f32(t));
         let hf = cfg.hd / 2;
         let rope_hf = (cfg.rope_dim / 2).min(hf);
         let build_rope_table = |base_freq: f64, linear_scale: f64, factors: Option<&[f32]>| -> Vec<f32> {
@@ -1415,14 +1568,14 @@ impl GgufLlm {
                     .map(|_| stage_vec(&mut rt, &format!("blk.{l}.ffn_down_exps.bias")));
                 let router_bias = hdr
                     .tensor(&format!("blk.{l}.ffn_gate_inp.bias"))
-                    .map(|t| read_tensor_f32(bytes, hdr.data_start, t));
+                    .map(|t| bytes_model.tensor_f32(t));
                 let gin_name = format!("blk.{l}.ffn_gate_inp.weight");
                 let gin = hdr.tensor(&gin_name).unwrap_or_else(|| panic!("missing tensor {gin_name}"));
                 assert_eq!(gin.dims[0], cfg.hidden as u64, "{gin_name} input dim");
                 assert_eq!(gin.dims[1], n_expert as u64, "{gin_name} expert dim");
                 let router_w = stage_mat(&mut rt, &gin_name);
                 let router_cpu = if matches!(gin.dtype, 0 | 1 | 30) {
-                    Some(read_tensor_f32(bytes, hdr.data_start, gin))
+                    Some(bytes_model.tensor_f32(gin))
                 } else {
                     ops.push(Op::Matvec {
                         w: router_w,
@@ -1584,7 +1737,7 @@ impl GgufLlm {
 
         rt.set_embed(wemb, cfg.hidden, cfg.embed_scale);
         rt.finish_staging();
-        drop(mmap);
+        drop(model);
 
         let graph = Graph { ops, x: bx, logits: blogits, vocab: cfg.vocab };
         assert!(rt.ops_supported(&graph.ops), "graph contains unsupported ops");
@@ -4342,5 +4495,249 @@ mod moe_route_tests {
         assert!(selected.iter().all(|(i, _)| *i == 2 || *i == 3));
         let sum: f32 = selected.iter().map(|(_, w)| *w).sum();
         assert!((sum - 1.0).abs() < 1e-5, "selected weights sum to {sum}");
+    }
+}
+
+#[cfg(test)]
+mod q4a_loader_tests {
+    use super::{dequant_iq4_nl_row, dequant_tq1_0_row, GgufModel};
+    use std::io::Write;
+
+    /// Reference vector generated by an independent Python port of
+    /// ggml's dequantize_row_tq1_0 (ggml-quants.c), block scale d = 0.5:
+    /// trit counts {-1: 82, 0: 95, +1: 79} and the sampled outputs below.
+    #[test]
+    fn tq1_0_matches_ggml_reference() {
+        let qs: [u8; 48] = [
+            145, 189, 106, 98, 241, 255, 251, 124, 25, 205, 249, 209, 197, 52, 129, 77, 112, 0,
+            111, 156, 87, 188, 95, 41, 118, 182, 172, 33, 137, 248, 115, 112, 12, 79, 144, 194,
+            58, 70, 159, 130, 16, 42, 251, 222, 74, 7, 193, 192,
+        ];
+        let qh: [u8; 4] = [99, 169, 205, 212];
+        let mut block = Vec::with_capacity(54);
+        block.extend_from_slice(&qs);
+        block.extend_from_slice(&qh);
+        block.extend_from_slice(&0x3800u16.to_le_bytes()); // f16 0.5
+        let mut out = vec![0f32; 256];
+        dequant_tq1_0_row(&block, &mut out);
+        let (mut neg, mut zero, mut pos) = (0, 0, 0);
+        for &v in &out {
+            match v {
+                -0.5 => neg += 1,
+                0.0 => zero += 1,
+                0.5 => pos += 1,
+                other => panic!("TQ1_0 output {other} is not a ternary multiple of d"),
+            }
+        }
+        assert_eq!((neg, zero, pos), (82, 95, 79));
+        let sampled: [(usize, f32); 18] = [
+            (0, 0.0), (1, 0.5), (31, 0.0), (32, 0.5), (33, -0.5), (63, -0.5), (64, -0.5),
+            (100, 0.0), (159, 0.0), (160, -0.5), (161, -0.5), (191, -0.5), (192, 0.0),
+            (239, 0.5), (240, 0.0), (241, 0.0), (244, -0.5), (255, 0.0),
+        ];
+        for (i, want) in sampled {
+            assert_eq!(out[i], want, "tq1_0[{i}]");
+        }
+    }
+
+    /// Faithful port of ggml's quantize_row_tq1_0_ref for one 256-block
+    /// whose amax is exactly 1.0 (so the f16 scale is exact).
+    fn quantize_tq1_0_ref_block(x: &[f32; 256]) -> [u8; 54] {
+        let amax = x.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        assert_eq!(amax, 1.0, "test data must have amax exactly 1.0");
+        let id = 1.0f32 / amax;
+        let ceil_scale = |q: u8| -> u8 { (((q as u16) * 256 + 242) / 243) as u8 };
+        let mut out = [0u8; 54];
+        let xi = |v: f32| -> u8 { ((v * id).round() as i32 + 1) as u8 };
+        // qs segment A: 32 bytes, elements x[m + n*32]
+        for m in 0..32 {
+            let mut q = 0u8;
+            for n in 0..5 {
+                q = q * 3 + xi(x[m + n * 32]);
+            }
+            out[m] = ceil_scale(q);
+        }
+        // qs segment B: 16 bytes, elements x[160 + m + n*16]
+        for m in 0..16 {
+            let mut q = 0u8;
+            for n in 0..5 {
+                q = q * 3 + xi(x[160 + m + n * 16]);
+            }
+            out[32 + m] = ceil_scale(q);
+        }
+        // qh: 4 bytes, elements x[240 + j + m*4], first value shifted up
+        for j in 0..4 {
+            let mut q = 0u8;
+            for m in 0..4 {
+                q = q * 3 + xi(x[240 + j + m * 4]);
+            }
+            q *= 3;
+            out[48 + j] = ceil_scale(q);
+        }
+        out[52..54].copy_from_slice(&0x3C00u16.to_le_bytes()); // f16 1.0
+        out
+    }
+
+    #[test]
+    fn tq1_0_quantize_dequantize_roundtrip() {
+        let mut state = 0x2545F491u32;
+        let mut rnd = move || {
+            state = state.wrapping_mul(1103515245).wrapping_add(12345);
+            ((state >> 8) & 0xFFFF) as f32 / 65535.0
+        };
+        let mut x = [0f32; 256];
+        x[0] = 1.0;
+        x[1] = -1.0;
+        for v in x.iter_mut().skip(2) {
+            *v = rnd() * 1.98 - 0.99;
+        }
+        let block = quantize_tq1_0_ref_block(&x);
+        let mut out = vec![0f32; 256];
+        dequant_tq1_0_row(&block, &mut out);
+        for (i, (&src, &got)) in x.iter().zip(out.iter()).enumerate() {
+            assert_eq!(got, src.round(), "roundtrip[{i}]: src {src} got {got}");
+        }
+    }
+
+    #[test]
+    fn iq4_nl_matches_ggml_reference() {
+        const KVALUES: [i8; 16] = [
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        ];
+        let mut block = Vec::with_capacity(18);
+        block.extend_from_slice(&0x4000u16.to_le_bytes()); // f16 2.0
+        for j in 0..16u8 {
+            block.push(j | ((15 - j) << 4));
+        }
+        let mut out = vec![0f32; 32];
+        dequant_iq4_nl_row(&block, &mut out);
+        for j in 0..16 {
+            assert_eq!(out[j], 2.0 * KVALUES[j] as f32, "iq4_nl lo[{j}]");
+            assert_eq!(out[16 + j], 2.0 * KVALUES[15 - j] as f32, "iq4_nl hi[{j}]");
+        }
+    }
+
+    fn w_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_gguf(
+        path: &std::path::Path,
+        kvs: &[(&str, u32, &[u8])],
+        tensors: &[(&str, &[u64], u32, &[u8])],
+    ) {
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for (k, ty, val) in kvs {
+            w_str(&mut hdr, k);
+            hdr.extend_from_slice(&ty.to_le_bytes());
+            hdr.extend_from_slice(val);
+        }
+        let mut offsets = Vec::new();
+        let mut data: Vec<u8> = Vec::new();
+        for (_, _, _, bytes) in tensors {
+            while data.len() % 32 != 0 {
+                data.push(0);
+            }
+            offsets.push(data.len() as u64);
+            data.extend_from_slice(bytes);
+        }
+        for (i, (name, dims, dtype, _)) in tensors.iter().enumerate() {
+            w_str(&mut hdr, name);
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in *dims {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&dtype.to_le_bytes());
+            hdr.extend_from_slice(&offsets[i].to_le_bytes());
+        }
+        while hdr.len() % 32 != 0 {
+            hdr.push(0);
+        }
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&hdr).unwrap();
+        f.write_all(&data).unwrap();
+    }
+
+    /// Split loading must return exactly the bytes the single-file loader
+    /// returns for the same logical model.
+    #[test]
+    fn gguf_model_split_bytes_match_single() {
+        let dir = std::env::temp_dir().join(format!("uk-model-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let arch: &[u8] = b"\x05\x00\x00\x00\x00\x00\x00\x00qwen3";
+        let kv_arch = ("general.architecture", 8u32, arch);
+        let t_a: &[u8] = &[7u8; 128];
+        let t_b: &[u8] = &[9u8; 36];
+        let t_c: &[u8] = &[3u8; 16];
+        let all: &[(&str, &[u64], u32, &[u8])] = &[
+            ("token_embd.weight", &[32], 0, t_a),
+            ("blk.0.attn_q.weight", &[64], 2, t_b),
+            ("output_norm.weight", &[8], 1, t_c),
+        ];
+        let single = dir.join("model.gguf");
+        write_gguf(&single, &[kv_arch], all);
+        let s0 = dir.join("model-00001-of-00003.gguf");
+        write_gguf(
+            &s0,
+            &[
+                kv_arch,
+                ("split.no", 2, &0u16.to_le_bytes()),
+                ("split.count", 2, &3u16.to_le_bytes()),
+                ("split.tensors.count", 4, &3u32.to_le_bytes()),
+            ],
+            &[],
+        );
+        let s1 = dir.join("model-00002-of-00003.gguf");
+        write_gguf(
+            &s1,
+            &[("split.no", 2, &1u16.to_le_bytes()), ("split.count", 2, &3u16.to_le_bytes())],
+            &all[0..2],
+        );
+        let s2 = dir.join("model-00003-of-00003.gguf");
+        write_gguf(
+            &s2,
+            &[("split.no", 2, &2u16.to_le_bytes()), ("split.count", 2, &3u16.to_le_bytes())],
+            &all[2..3],
+        );
+        let m_single = GgufModel::open(&single).unwrap();
+        let m_split = GgufModel::open(&s0).unwrap();
+        assert_eq!(m_single.shard_count(), 1);
+        assert_eq!(m_split.shard_count(), 3);
+        assert_eq!(m_split.hdr.tensors.len(), 3);
+        for name in ["token_embd.weight", "blk.0.attn_q.weight", "output_norm.weight"] {
+            let ts = m_single.hdr.tensor(name).unwrap();
+            let tp = m_split.hdr.tensor(name).unwrap();
+            assert_eq!(m_single.tensor_bytes(ts), m_split.tensor_bytes(tp), "{name} bytes");
+        }
+        // f32 readback only where the dtype supports it (F32 / F16 here;
+        // the Q4_0 tensor is covered by the byte comparison above).
+        for name in ["token_embd.weight", "output_norm.weight"] {
+            let ts = m_single.hdr.tensor(name).unwrap();
+            let tp = m_split.hdr.tensor(name).unwrap();
+            assert_eq!(m_single.tensor_f32(ts), m_split.tensor_f32(tp), "{name} f32");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Parse check over a real existing-architecture GGUF present on this
+    /// machine (skips silently where the fixture is absent).
+    #[test]
+    fn real_single_file_fixture_parses() {
+        let p = std::path::Path::new(
+            "/home/hatch/workspace/social/poco-phone/stage/slm/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+        );
+        if !p.exists() {
+            return;
+        }
+        let m = GgufModel::open(p).unwrap();
+        assert_eq!(m.shard_count(), 1);
+        assert!(m.hdr.tensors.len() > 100);
+        let emb = m.hdr.tensor("token_embd.weight").unwrap();
+        assert_eq!(m.tensor_bytes(emb).len(), super::tensor_byte_len(emb));
     }
 }

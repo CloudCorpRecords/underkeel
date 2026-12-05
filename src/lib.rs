@@ -16,6 +16,7 @@ pub mod eval;
 pub mod gemma;
 pub mod gguf;
 pub mod gguf_llm;
+pub mod qwen4;
 pub mod keel;
 pub mod kernels;
 pub mod registry;
