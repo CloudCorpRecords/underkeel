@@ -830,11 +830,13 @@ struct GrouteLocals {
 /// Runtime::submit_encoder under UNDERKEEL_BARE_PROBE.
 pub static PROBE_SAMPLES: std::sync::Mutex<Vec<(f64, f64, f64)>> =
     std::sync::Mutex::new(Vec::new());
+#[cfg(target_os = "macos")]
 pub fn probe_push(enc: f64, wall: f64, span: f64) {
     if let Ok(mut v) = PROBE_SAMPLES.lock() {
         v.push((enc, wall, span));
     }
 }
+#[cfg(target_os = "macos")]
 pub fn probe_dump(label: &str) {
     let v = PROBE_SAMPLES.lock().map(|v| v.clone()).unwrap_or_default();
     if v.is_empty() {
@@ -863,6 +865,12 @@ pub fn probe_dump(label: &str) {
     eprintln!("[bare-probe] {label} gpuspan ms mean/p50/p95/max {:.3}/{:.3}/{:.3}/{:.3}", span.0, span.1, span.2, span.3);
     eprintln!("[bare-probe] {label} overhead(wall-span) ms mean/p50/p95/max {:.3}/{:.3}/{:.3}/{:.3}", over.0, over.1, over.2, over.3);
 }
+
+#[cfg(not(target_os = "macos"))]
+pub fn probe_push(_enc: f64, _wall: f64, _span: f64) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn probe_dump(_label: &str) {}
 
 pub struct GgufLlm {
     pub cfg: LlmConfig,
@@ -3390,8 +3398,11 @@ impl GgufLlm {
     }
 
     pub fn reset_timing_stats(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
         if let Ok(mut v) = PROBE_SAMPLES.lock() {
             v.clear();
+        }
         }
         self.rt.stat_enc = 0.0;
         self.rt.stat_wall = 0.0;
