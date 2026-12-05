@@ -79,6 +79,7 @@ struct CudaKernels {
     matvec_q4_0: CUfunction,
     matvec_q4_0_vec: CUfunction,
     matvec_q4_0_dp4a: CUfunction,
+    matvec_q4_0_dp4a_v2: Option<CUfunction>,
     matvec_q4_0_b4: CUfunction,
     matvec_q8_0: CUfunction,
     matvec_q8_0_vec: CUfunction,
@@ -222,6 +223,13 @@ fn splitk_wide_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("UNDERKEEL_CUDA_SPLITK_WIDE").map(|v| v != "0").unwrap_or(true))
 }
 
+/// Q4_0 GEMV v2 (pair-block u32 stream loads) toggle.
+/// Default on; UNDERKEEL_Q4_0_GEMV_V2=0 restores the v1 dp4a kernel exactly.
+fn q4_0_gemv_v2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_Q4_0_GEMV_V2").map(|v| v != "0").unwrap_or(true))
+}
+
 fn kv_fmt_to_u32(kv_fmt: KvFmt) -> u32 {
     match kv_fmt {
         KvFmt::F32 => 0,
@@ -327,6 +335,7 @@ impl Runtime {
                     matvec_q4_0: get_kernel(module, "matvec_q4_0")?,
                     matvec_q4_0_vec: get_kernel(module, "matvec_q4_0_vec")?,
                     matvec_q4_0_dp4a: get_kernel(module, "matvec_q4_0_dp4a")?,
+                    matvec_q4_0_dp4a_v2: get_kernel(module, "matvec_q4_0_dp4a_v2").ok(),
                     matvec_q4_0_b4: get_kernel(module, "matvec_q4_0_b4")?,
                     matvec_q8_0: get_kernel(module, "matvec_q8_0")?,
                     matvec_q8_0_vec: get_kernel(module, "matvec_q8_0_vec")?,
@@ -1179,13 +1188,18 @@ impl Runtime {
                         None
                     };
 
+                    let q4_0_dp4a = if inn % 64 == 0 && q4_0_gemv_v2_enabled() {
+                        self.kernels.matvec_q4_0_dp4a_v2.unwrap_or(self.kernels.matvec_q4_0_dp4a)
+                    } else {
+                        self.kernels.matvec_q4_0_dp4a
+                    };
                     let dp4a_func = if eff_batch == 1 && inn >= 512 && inn <= 65536 && inn % 32 == 0 {
                         match w.fmt {
                             Fmt::Q4_K if inn % 256 == 0 => Some(self.kernels.matvec_q4_k_dp4a),
                             Fmt::Q6_K if inn % 256 == 0 => Some(self.kernels.matvec_q6_k_dp4a),
                             Fmt::Q8_0 if inn <= 1024 => Some(self.kernels.matvec_q8_0_dp4a_s),
                             Fmt::Q8_0 => Some(self.kernels.matvec_q8_0_dp4a),
-                            Fmt::Q4_0 => Some(self.kernels.matvec_q4_0_dp4a),
+                            Fmt::Q4_0 => Some(q4_0_dp4a),
                             _ => None,
                         }
                     } else {

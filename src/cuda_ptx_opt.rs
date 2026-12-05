@@ -2933,6 +2933,187 @@ L_q40d_exit:
     ret;
 }
 
+
+// =========================================================================
+// dp4a Q4_0 Decode v2 (n=1): 1 row/CTA, 4 warps (128 threads). Each thread
+// owns PAIRS of consecutive 32-elem Q4_0 blocks (36 B): 9x u32 stream loads
+// (pair base 36*p is 4B-aligned), block A qs words recovered by funnel
+// shifts (qs starts at byte 2 of the pair), block B qs words are direct.
+// Q8_1 side per block: 1x v2.f32 header (d,s) + 4x v2.u32 qs loads.
+// v1 issued ~24 narrow (b16/u16) loads per block; v2 issues ~10.5 wide
+// loads per block and drops the per-iteration address recomputation.
+// Requires inn % 64 == 0 (even block count); dispatch falls back to v1.
+// Grid: (out, 1, 1), Block: (128, 1, 1)
+// =========================================================================
+.visible .entry matvec_q4_0_dp4a_v2(
+    .param .u64 p_w,
+    .param .u64 p_q8,
+    .param .u64 p_y,
+    .param .u32 p_inn,
+    .param .u32 p_out,
+    .param .f32 p_cap
+) {
+    .shared .align 4 .f32 smem_q40v2[4];
+    .reg .u64 %rd<12>;
+    .reg .u32 %r<64>;
+    .reg .s32 %rs<4>;
+    .reg .b16 %h<4>;
+    .reg .f32 %f<14>;
+    .reg .pred %p<8>;
+
+    ld.param.u64 %rd0, [p_w];
+    ld.param.u64 %rd1, [p_q8];
+    ld.param.u64 %rd2, [p_y];
+    ld.param.u32 %r0, [p_inn];
+    ld.param.u32 %r1, [p_out];
+    ld.param.f32 %f9, [p_cap];
+
+    mov.u32 %r5, %ctaid.x;
+    setp.ge.u32 %p0, %r5, %r1;
+    @%p0 bra L_q40v2_exit;
+
+    mov.u32 %r2, %tid.x;
+    shr.u32 %r3, %r2, 5;
+    and.b32 %r4, %r2, 31;
+
+    shr.u32 %r6, %r0, 6;
+    mul.lo.u32 %r7, %r6, 36;
+    mul.wide.u32 %rd3, %r5, %r7;
+    add.u64 %rd0, %rd0, %rd3;
+
+    mul.lo.u32 %r8, %r2, 36;
+    cvt.u64.u32 %rd4, %r8;
+    add.u64 %rd4, %rd0, %rd4;
+    mul.lo.u32 %r9, %r2, 80;
+    cvt.u64.u32 %rd5, %r9;
+    add.u64 %rd5, %rd1, %rd5;
+    mov.u32 %r10, %r2;
+
+    mov.u64 %rd6, 4608;
+    mov.u64 %rd7, 10240;
+
+    mov.f32 %f0, 0f00000000;
+L_q40v2_loop:
+    setp.ge.u32 %p1, %r10, %r6;
+    @%p1 bra L_q40v2_red;
+
+    ld.global.u32 %r20, [%rd4];
+    ld.global.u32 %r21, [%rd4 + 4];
+    ld.global.u32 %r22, [%rd4 + 8];
+    ld.global.u32 %r23, [%rd4 + 12];
+    ld.global.u32 %r24, [%rd4 + 16];
+    ld.global.u32 %r25, [%rd4 + 20];
+    ld.global.u32 %r26, [%rd4 + 24];
+    ld.global.u32 %r27, [%rd4 + 28];
+    ld.global.u32 %r28, [%rd4 + 32];
+    ld.global.b16 %h0, [%rd4];
+    ld.global.b16 %h1, [%rd4 + 18];
+
+    shf.l.clamp.b32 %r30, %r20, %r21, 16;
+    shf.l.clamp.b32 %r31, %r21, %r22, 16;
+    shf.l.clamp.b32 %r32, %r22, %r23, 16;
+    shf.l.clamp.b32 %r33, %r23, %r24, 16;
+
+    ld.global.v2.f32 {%f2, %f4}, [%rd5];
+    ld.global.v2.u32 {%r40, %r41}, [%rd5 + 8];
+    ld.global.v2.u32 {%r42, %r43}, [%rd5 + 16];
+    ld.global.v2.u32 {%r44, %r45}, [%rd5 + 24];
+    ld.global.v2.u32 {%r46, %r47}, [%rd5 + 32];
+    ld.global.v2.f32 {%f5, %f6}, [%rd5 + 40];
+    ld.global.v2.u32 {%r48, %r49}, [%rd5 + 48];
+    ld.global.v2.u32 {%r50, %r51}, [%rd5 + 56];
+    ld.global.v2.u32 {%r52, %r53}, [%rd5 + 64];
+    ld.global.v2.u32 {%r54, %r55}, [%rd5 + 72];
+
+    mov.s32 %rs0, 0;
+    and.b32 %r34, %r30, 0x0F0F0F0F;
+    shr.u32 %r35, %r30, 4; and.b32 %r35, %r35, 0x0F0F0F0F;
+    dp4a.u32.s32 %rs0, %r34, %r40, %rs0;
+    dp4a.u32.s32 %rs0, %r35, %r44, %rs0;
+    and.b32 %r34, %r31, 0x0F0F0F0F;
+    shr.u32 %r35, %r31, 4; and.b32 %r35, %r35, 0x0F0F0F0F;
+    dp4a.u32.s32 %rs0, %r34, %r41, %rs0;
+    dp4a.u32.s32 %rs0, %r35, %r45, %rs0;
+    and.b32 %r34, %r32, 0x0F0F0F0F;
+    shr.u32 %r35, %r32, 4; and.b32 %r35, %r35, 0x0F0F0F0F;
+    dp4a.u32.s32 %rs0, %r34, %r42, %rs0;
+    dp4a.u32.s32 %rs0, %r35, %r46, %rs0;
+    and.b32 %r34, %r33, 0x0F0F0F0F;
+    shr.u32 %r35, %r33, 4; and.b32 %r35, %r35, 0x0F0F0F0F;
+    dp4a.u32.s32 %rs0, %r34, %r43, %rs0;
+    dp4a.u32.s32 %rs0, %r35, %r47, %rs0;
+    cvt.rn.f32.s32 %f3, %rs0;
+    mul.f32 %f3, %f3, %f2;
+    fma.rn.f32 %f3, %f4, 0fC1000000, %f3;
+    cvt.f32.f16 %f1, %h0;
+    fma.rn.f32 %f0, %f3, %f1, %f0;
+
+    mov.s32 %rs1, 0;
+    and.b32 %r34, %r25, 0x0F0F0F0F;
+    shr.u32 %r35, %r25, 4; and.b32 %r35, %r35, 0x0F0F0F0F;
+    dp4a.u32.s32 %rs1, %r34, %r48, %rs1;
+    dp4a.u32.s32 %rs1, %r35, %r52, %rs1;
+    and.b32 %r34, %r26, 0x0F0F0F0F;
+    shr.u32 %r35, %r26, 4; and.b32 %r35, %r35, 0x0F0F0F0F;
+    dp4a.u32.s32 %rs1, %r34, %r49, %rs1;
+    dp4a.u32.s32 %rs1, %r35, %r53, %rs1;
+    and.b32 %r34, %r27, 0x0F0F0F0F;
+    shr.u32 %r35, %r27, 4; and.b32 %r35, %r35, 0x0F0F0F0F;
+    dp4a.u32.s32 %rs1, %r34, %r50, %rs1;
+    dp4a.u32.s32 %rs1, %r35, %r54, %rs1;
+    and.b32 %r34, %r28, 0x0F0F0F0F;
+    shr.u32 %r35, %r28, 4; and.b32 %r35, %r35, 0x0F0F0F0F;
+    dp4a.u32.s32 %rs1, %r34, %r51, %rs1;
+    dp4a.u32.s32 %rs1, %r35, %r55, %rs1;
+    cvt.rn.f32.s32 %f3, %rs1;
+    mul.f32 %f3, %f3, %f5;
+    fma.rn.f32 %f3, %f6, 0fC1000000, %f3;
+    cvt.f32.f16 %f1, %h1;
+    fma.rn.f32 %f0, %f3, %f1, %f0;
+
+    add.u64 %rd4, %rd4, %rd6;
+    add.u64 %rd5, %rd5, %rd7;
+    add.u32 %r10, %r10, 128;
+    bra L_q40v2_loop;
+
+L_q40v2_red:
+    shfl.sync.bfly.b32 %f1, %f0, 16, 31, 0xffffffff; add.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 8, 31, 0xffffffff;  add.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 4, 31, 0xffffffff;  add.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 2, 31, 0xffffffff;  add.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 1, 31, 0xffffffff;  add.f32 %f0, %f0, %f1;
+
+    setp.eq.u32 %p2, %r4, 0;
+    @%p2 shl.b32 %r56, %r3, 2;
+    @%p2 mov.u32 %r57, smem_q40v2;
+    @%p2 add.u32 %r57, %r57, %r56;
+    @%p2 st.shared.f32 [%r57], %f0;
+    bar.sync 0;
+
+    setp.ne.u32 %p4, %r2, 0;
+    @%p4 bra L_q40v2_exit;
+    ld.shared.f32 %f1, [smem_q40v2 + 4];
+    ld.shared.f32 %f2, [smem_q40v2 + 8];
+    ld.shared.f32 %f3, [smem_q40v2 + 12];
+    add.f32 %f0, %f0, %f1;
+    add.f32 %f2, %f2, %f3;
+    add.f32 %f0, %f0, %f2;
+
+    setp.gt.f32 %p3, %f9, 0f00000000;
+    @!%p3 bra L_q40v2_st;
+    div.rn.f32 %f2, %f0, %f9;
+    min.f32 %f2, %f2, 0f41200000; max.f32 %f2, %f2, 0fC1200000;
+    mul.f32 %f3, %f2, 0fC0000000; mul.f32 %f3, %f3, 0f3FB8AA3B; ex2.approx.f32 %f4, %f3;
+    sub.f32 %f5, 0f3F800000, %f4; add.f32 %f6, 0f3F800000, %f4;
+    div.rn.f32 %f5, %f5, %f6; mul.f32 %f0, %f5, %f9;
+L_q40v2_st:
+    mul.wide.u32 %rd9, %r5, 4;
+    add.u64 %rd9, %rd2, %rd9;
+    st.global.f32 [%rd9], %f0;
+L_q40v2_exit:
+    ret;
+}
+
 // =========================================================================
 // dp4a Q6_K Decode (n=1): 32 lanes x 2 groups of 4 elements = 256 elems/sb
 // Zero warp divergence, 2x dp4a.s32.s32 per lane per superblock.
