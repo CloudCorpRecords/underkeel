@@ -99,12 +99,12 @@ fn dequant_tensor(model: &GgufModel, t: &TensorInfo) -> Result<Vec<f32>, String>
     let nelem: usize = t.dims.iter().map(|&d| d as usize).product();
     match t.dtype {
         // handled by GgufModel::tensor_f32 (F32/F16/BF16/TQ1_0/IQ4_NL)
-        0 | 1 | 30 | 34 | 20 => Ok(model.tensor_f32(t)),
+        0 | 1 | 30 | 34 | 20 => model.tensor_f32(t).map_err(|e| e.to_string()),
         2 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 39 => {
             // keel row dequantizers; rows are dims[0]-wide
             let cols = t.dims[0] as usize;
             let rows = nelem / cols;
-            let bytes = model.tensor_bytes(t);
+            let bytes = model.tensor_bytes(t).map_err(|e| e.to_string())?;
             let row_bytes = bytes.len() / rows;
             let mut out = vec![0f32; nelem];
             for r in 0..rows {
@@ -596,7 +596,7 @@ impl Qwen4Model {
         let row_len = self.cfg.ple_input_dim;
         let row_bytes = crate::gguf::dtype_byte_len(t.dtype, row_len as u64)
             .ok_or("qwen4exp forward: PLE table dtype has no byte length")?;
-        let bytes = self.host.tensor_bytes(t);
+        let bytes = self.host.tensor_bytes(t).map_err(|e| e.to_string())?;
         let start = row as usize * row_bytes;
         dequant_bytes_rows(&bytes[start..start + row_bytes], t.dtype, row_len, &t.name)
     }

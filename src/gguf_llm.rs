@@ -227,18 +227,39 @@ impl GgufModel {
         self.tensor_shard[idx]
     }
 
-    /// The tensor's raw bytes (exactly `tensor_byte_len` long).
-    pub fn tensor_bytes(&self, t: &TensorInfo) -> &[u8] {
+    /// Checked byte range of a tensor inside its shard: `(shard, start,
+    /// end)`. A header can name a range the shard does not contain
+    /// (truncated or header-only files); that is a named error here —
+    /// never a slice panic, never a silent clamp.
+    fn tensor_range(&self, t: &TensorInfo) -> std::io::Result<(usize, usize, usize)> {
         let shard = self.shard_of(t);
-        let bytes = self.mmaps[shard].as_bytes();
-        let off = (self.data_starts[shard] + t.offset) as usize;
-        &bytes[off..off + tensor_byte_len(t)]
+        let shard_len = self.mmaps[shard].as_bytes().len() as u64;
+        let start = self.data_starts[shard].saturating_add(t.offset);
+        let end = start.saturating_add(tensor_byte_len(t) as u64);
+        if end <= shard_len {
+            Ok((shard, start as usize, end as usize))
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "GGUF tensor {} (shard {} of {}): byte range [{start}, {end}) exceeds shard length {shard_len}",
+                    t.name,
+                    shard + 1,
+                    self.mmaps.len(),
+                ),
+            ))
+        }
+    }
+
+    /// The tensor's raw bytes (exactly `tensor_byte_len` long).
+    pub fn tensor_bytes(&self, t: &TensorInfo) -> std::io::Result<&[u8]> {
+        let (shard, start, end) = self.tensor_range(t)?;
+        Ok(&self.mmaps[shard].as_bytes()[start..end])
     }
 
     /// The tensor dequantized to f32 (F32/F16/BF16/TQ1_0/IQ4_NL tensors).
-    pub fn tensor_f32(&self, t: &TensorInfo) -> Vec<f32> {
-        let shard = self.shard_of(t);
-        read_tensor_f32(self.mmaps[shard].as_bytes(), self.data_starts[shard], t)
+    pub fn tensor_f32(&self, t: &TensorInfo) -> std::io::Result<Vec<f32>> {
+        Ok(read_tensor_f32(self.tensor_bytes(t)?, t))
     }
 }
 
@@ -475,13 +496,15 @@ fn bf16_to_f32(h: u16) -> f32 {
     f32::from_bits((h as u32) << 16)
 }
 
-fn read_tensor_f32(bytes: &[u8], data_start: u64, t: &TensorInfo) -> Vec<f32> {
-    let off = (data_start + t.offset) as usize;
+/// Dequantize one tensor from its exact byte slice — the range was
+/// already bounds-checked by `GgufModel::tensor_bytes`, so the slices
+/// below are the tensor itself, never a fresh range into the shard.
+fn read_tensor_f32(bytes: &[u8], t: &TensorInfo) -> Vec<f32> {
     let nelem: usize = t.dims.iter().map(|&d| d as usize).product();
     match t.dtype {
         0 => {
             let mut out = vec![0f32; nelem];
-            let src = &bytes[off..off + nelem * 4];
+            let src = &bytes[..nelem * 4];
             for (i, ch) in src.chunks_exact(4).enumerate() {
                 out[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
             }
@@ -489,7 +512,7 @@ fn read_tensor_f32(bytes: &[u8], data_start: u64, t: &TensorInfo) -> Vec<f32> {
         }
         1 => {
             let mut out = vec![0f32; nelem];
-            let src = &bytes[off..off + nelem * 2];
+            let src = &bytes[..nelem * 2];
             for (i, ch) in src.chunks_exact(2).enumerate() {
                 out[i] = f16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
             }
@@ -497,7 +520,7 @@ fn read_tensor_f32(bytes: &[u8], data_start: u64, t: &TensorInfo) -> Vec<f32> {
         }
         30 => {
             let mut out = vec![0f32; nelem];
-            let src = &bytes[off..off + nelem * 2];
+            let src = &bytes[..nelem * 2];
             for (i, ch) in src.chunks_exact(2).enumerate() {
                 out[i] = bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
             }
@@ -507,15 +530,13 @@ fn read_tensor_f32(bytes: &[u8], data_start: u64, t: &TensorInfo) -> Vec<f32> {
             // TQ1_0 (Q4-A): ternary blocks, e.g. qwen4exp PLE tables in
             // builds that store them ternary.
             let mut out = vec![0f32; nelem];
-            let len = tensor_byte_len(t);
-            dequant_tq1_0_row(&bytes[off..off + len], &mut out);
+            dequant_tq1_0_row(bytes, &mut out);
             out
         }
         20 => {
             // IQ4_NL (Q4-A): the official Qwen4 Q2_K PLE table's quant.
             let mut out = vec![0f32; nelem];
-            let len = tensor_byte_len(t);
-            dequant_iq4_nl_row(&bytes[off..off + len], &mut out);
+            dequant_iq4_nl_row(bytes, &mut out);
             out
         }
         dt => panic!("expected F32/F16/BF16 for {}, got dtype {dt}", t.name),
@@ -1016,6 +1037,15 @@ impl GgufLlm {
             panic!("load model: {}", crate::qwen4::admission_message(&plan));
         }
         let bytes_model = &model;
+        // Tensor reads are range-checked (GgufModel::tensor_range); a
+        // truncated file fails the load with that named error, in the
+        // same style as the missing-tensor panics below.
+        let tb = |t: &TensorInfo| -> &[u8] {
+            bytes_model.tensor_bytes(t).unwrap_or_else(|e| panic!("load model: {e}"))
+        };
+        let tf = |t: &TensorInfo| -> Vec<f32> {
+            bytes_model.tensor_f32(t).unwrap_or_else(|e| panic!("load model: {e}"))
+        };
 
         let mut cfg = parse_config(hdr);
         let moe_meta = detect_moe(hdr, &mut cfg);
@@ -1151,7 +1181,7 @@ impl GgufLlm {
                 .unwrap_or_else(|| panic!("unsupported matrix dtype {} for {name}", t.dtype));
             let cols = t.dims[0];
             let rows = t.dims[1];
-            rt.stage(bytes_model.tensor_bytes(t), fmt, rows, cols)
+            rt.stage(tb(t), fmt, rows, cols)
         };
         let stage_mat_stack = |rt: &mut Runtime, names: &[String]| -> TensorRef {
             let first = hdr.tensor(&names[0]).unwrap_or_else(|| panic!("missing tensor {}", names[0]));
@@ -1170,20 +1200,20 @@ impl GgufLlm {
             let mut cat = Vec::with_capacity(total_len);
             for nm in names {
                 let t = hdr.tensor(nm).unwrap();
-                cat.extend_from_slice(bytes_model.tensor_bytes(t));
+                cat.extend_from_slice(tb(t));
             }
             rt.stage(&cat, fmt, total_rows, cols)
         };
         let stage_vec = |rt: &mut Runtime, name: &str| -> TensorRef {
             let t = hdr.tensor(name).unwrap_or_else(|| panic!("missing tensor {name}"));
-            let v = bytes_model.tensor_f32(t);
+            let v = tf(t);
             rt.stage(f32_as_bytes(&v), Fmt::F32, 1, v.len() as u64)
         };
         let stage_vec_stack = |rt: &mut Runtime, names: &[String]| -> TensorRef {
             let mut cat = Vec::new();
             for nm in names {
                 let t = hdr.tensor(nm).unwrap_or_else(|| panic!("missing tensor {nm}"));
-                cat.extend_from_slice(&bytes_model.tensor_f32(t));
+                cat.extend_from_slice(&tf(t));
             }
             rt.stage(f32_as_bytes(&cat), Fmt::F32, 1, cat.len() as u64)
         };
@@ -1194,7 +1224,7 @@ impl GgufLlm {
                 .unwrap_or_else(|| panic!("unsupported matrix dtype {} for {name}", t.dtype));
             let cols = t.dims[0];
             let rows = t.dims[1] * t.dims[2];
-            rt.stage(bytes_model.tensor_bytes(t), fmt, rows, cols)
+            rt.stage(tb(t), fmt, rows, cols)
         };
 
         // ROUND14 (copy-only): with UNDERKEEL_Q6K_REPACK on, Q6_K
@@ -1215,7 +1245,7 @@ impl GgufLlm {
             if crate::keel::q6k_repack_enabled() && t.dtype == 14 {
                 let t0 = std::time::Instant::now();
                 let packed = repack_q6k_experts(
-                    bytes_model.tensor_bytes(t),
+                    tb(t),
                     t.dims[1] as usize,
                     (cols / 256) as usize,
                     t.dims[2] as usize,
@@ -1226,7 +1256,7 @@ impl GgufLlm {
                 );
                 rt.stage(&packed, fmt, rows, cols)
             } else {
-                rt.stage(bytes_model.tensor_bytes(t), fmt, rows, cols)
+                rt.stage(tb(t), fmt, rows, cols)
             }
         };
 
@@ -1235,7 +1265,7 @@ impl GgufLlm {
         let rope_factors: Option<Vec<f32>> = hdr
             .tensor("rope_freqs.weight")
             .or_else(|| hdr.tensor("rope_factors_short.weight"))
-            .map(|t| bytes_model.tensor_f32(t));
+            .map(|t| tf(t));
         let hf = cfg.hd / 2;
         let rope_hf = (cfg.rope_dim / 2).min(hf);
         let build_rope_table = |base_freq: f64, linear_scale: f64, factors: Option<&[f32]>| -> Vec<f32> {
@@ -1568,14 +1598,14 @@ impl GgufLlm {
                     .map(|_| stage_vec(&mut rt, &format!("blk.{l}.ffn_down_exps.bias")));
                 let router_bias = hdr
                     .tensor(&format!("blk.{l}.ffn_gate_inp.bias"))
-                    .map(|t| bytes_model.tensor_f32(t));
+                    .map(|t| tf(t));
                 let gin_name = format!("blk.{l}.ffn_gate_inp.weight");
                 let gin = hdr.tensor(&gin_name).unwrap_or_else(|| panic!("missing tensor {gin_name}"));
                 assert_eq!(gin.dims[0], cfg.hidden as u64, "{gin_name} input dim");
                 assert_eq!(gin.dims[1], n_expert as u64, "{gin_name} expert dim");
                 let router_w = stage_mat(&mut rt, &gin_name);
                 let router_cpu = if matches!(gin.dtype, 0 | 1 | 30) {
-                    Some(bytes_model.tensor_f32(gin))
+                    Some(tf(gin))
                 } else {
                     ops.push(Op::Matvec {
                         w: router_w,
@@ -4712,14 +4742,14 @@ mod q4a_loader_tests {
         for name in ["token_embd.weight", "blk.0.attn_q.weight", "output_norm.weight"] {
             let ts = m_single.hdr.tensor(name).unwrap();
             let tp = m_split.hdr.tensor(name).unwrap();
-            assert_eq!(m_single.tensor_bytes(ts), m_split.tensor_bytes(tp), "{name} bytes");
+            assert_eq!(m_single.tensor_bytes(ts).unwrap(), m_split.tensor_bytes(tp).unwrap(), "{name} bytes");
         }
         // f32 readback only where the dtype supports it (F32 / F16 here;
         // the Q4_0 tensor is covered by the byte comparison above).
         for name in ["token_embd.weight", "output_norm.weight"] {
             let ts = m_single.hdr.tensor(name).unwrap();
             let tp = m_split.hdr.tensor(name).unwrap();
-            assert_eq!(m_single.tensor_f32(ts), m_split.tensor_f32(tp), "{name} f32");
+            assert_eq!(m_single.tensor_f32(ts).unwrap(), m_split.tensor_f32(tp).unwrap(), "{name} f32");
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4738,6 +4768,90 @@ mod q4a_loader_tests {
         assert_eq!(m.shard_count(), 1);
         assert!(m.hdr.tensors.len() > 100);
         let emb = m.hdr.tensor("token_embd.weight").unwrap();
-        assert_eq!(m.tensor_bytes(emb).len(), super::tensor_byte_len(emb));
+        assert_eq!(m.tensor_bytes(emb).unwrap().len(), super::tensor_byte_len(emb));
+    }
+
+    /// The staged official Qwen4 header prefixes are header-only shards:
+    /// token_embd.weight sits in shard 3 at [1983601568, 2523945888)
+    /// while the staged shard is 16777216 bytes. Probing it panicked
+    /// inside tensor_bytes before the range check; it must now produce
+    /// the named error — tensor, shard, both sizes — on both read paths.
+    /// Env-gated like the other official-header tests.
+    #[test]
+    fn truncated_official_shard_errors_not_panics() {
+        let Ok(dir) = std::env::var("UNDERKEEL_QWEN4_SPLITDIR") else { return };
+        let first = std::path::Path::new(&dir).join("Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf");
+        let m = GgufModel::open(&first).unwrap();
+        assert_eq!(m.shard_count(), 3);
+        let emb = m.hdr.tensor("token_embd.weight").unwrap();
+        let err = m.tensor_bytes(emb).unwrap_err().to_string();
+        assert!(err.contains("token_embd.weight"), "{err}");
+        assert!(err.contains("shard 3 of 3"), "{err}");
+        assert!(err.contains("1983601568"), "{err}");
+        assert!(err.contains("2523945888"), "{err}");
+        assert!(err.contains("16777216"), "{err}");
+        let err = m.tensor_f32(emb).unwrap_err().to_string();
+        assert!(err.contains("token_embd.weight"), "{err}");
+    }
+
+    /// Mid-tensor truncation: the range starts inside the file but ends
+    /// past it. The intact tensor in the same file still reads
+    /// byte-identically; the cut tensor errors by name on both the
+    /// single-file and the split path.
+    #[test]
+    fn mid_tensor_truncation_errors_not_panics() {
+        let dir = std::env::temp_dir().join(format!("uk-model-trunc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let arch: &[u8] = b"\x05\x00\x00\x00\x00\x00\x00\x00qwen3";
+        let kv_arch = ("general.architecture", 8u32, arch);
+        let t_a: &[u8] = &[7u8; 128];
+        let t_b: &[u8] = &[9u8; 128];
+        let all: &[(&str, &[u64], u32, &[u8])] = &[
+            ("token_embd.weight", &[32], 0, t_a),
+            ("blk.0.attn_q.weight", &[32], 0, t_b),
+        ];
+        // Single file, cut 64 bytes into the second tensor's data.
+        let single = dir.join("model.gguf");
+        write_gguf(&single, &[kv_arch], all);
+        let full = std::fs::read(&single).unwrap();
+        let trunc = dir.join("model-trunc.gguf");
+        std::fs::write(&trunc, &full[..full.len() - 64]).unwrap();
+        let m = GgufModel::open(&trunc).unwrap();
+        let ta = m.hdr.tensor("token_embd.weight").unwrap();
+        assert_eq!(m.tensor_bytes(ta).unwrap(), t_a);
+        let tq = m.hdr.tensor("blk.0.attn_q.weight").unwrap();
+        let err = m.tensor_bytes(tq).unwrap_err().to_string();
+        assert!(err.contains("blk.0.attn_q.weight"), "{err}");
+        assert!(err.contains("shard 1 of 1"), "{err}");
+        assert!(m.tensor_f32(tq).is_err());
+        // Split set, same cut applied to the shard holding the tensors.
+        let s0 = dir.join("split-00001-of-00002.gguf");
+        write_gguf(
+            &s0,
+            &[
+                kv_arch,
+                ("split.no", 2, &0u16.to_le_bytes()),
+                ("split.count", 2, &2u16.to_le_bytes()),
+                ("split.tensors.count", 4, &2u32.to_le_bytes()),
+            ],
+            &[],
+        );
+        let s1 = dir.join("split-00002-of-00002.gguf");
+        write_gguf(
+            &s1,
+            &[("split.no", 2, &1u16.to_le_bytes()), ("split.count", 2, &2u16.to_le_bytes())],
+            all,
+        );
+        let s1_full = std::fs::read(&s1).unwrap();
+        std::fs::write(&s1, &s1_full[..s1_full.len() - 64]).unwrap();
+        let m = GgufModel::open(&s0).unwrap();
+        assert_eq!(m.shard_count(), 2);
+        let ta = m.hdr.tensor("token_embd.weight").unwrap();
+        assert_eq!(m.tensor_bytes(ta).unwrap(), t_a);
+        let tq = m.hdr.tensor("blk.0.attn_q.weight").unwrap();
+        let err = m.tensor_bytes(tq).unwrap_err().to_string();
+        assert!(err.contains("blk.0.attn_q.weight"), "{err}");
+        assert!(err.contains("shard 2 of 2"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
