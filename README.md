@@ -13,7 +13,8 @@ build; nothing about the model file is ever modified for a benchmark.
 > verified binaries for macOS (arm64), Windows (CUDA x64), and Linux (x64) — each
 > proven by fresh download and checksum. `main` is the one converged tree: the Metal
 > line, the cross-platform fixes, and the gpt-oss fast path as the default. The
-> Windows/CUDA line continues on `cuda/razer-line`, rebased onto `main`. Everything
+> Windows/CUDA line was merged into `main` on 2026-12-05 (the `cuda/razer-line`
+> rebase fold-in); there is no separate CUDA branch anymore. Everything
 > below is dated and per-device; where a number is verified on a branch that has
 > not merged yet, it says so.
 
@@ -97,7 +98,7 @@ perplexity 10.6856 → 11.1646.
 | Platform | Backend | Tree | State |
 |---|---|---|---|
 | macOS, Apple Silicon | Metal | `main` | Primary line. Tests: 42 passed / 0 failed / 1 ignored. |
-| Windows, NVIDIA | CUDA | `cuda/razer-line` | Merged onto current `main` + gpt-oss port. Tests: 47/0/2 (the delta is the CUDA module’s own tests), CUDA subset 6/0/1. |
+| Windows, NVIDIA | CUDA | `main` (CUDA line merged 2026-12-05) | Merged onto current `main` + gpt-oss port. Tests: 47/0/2 (the delta is the CUDA module’s own tests), CUDA subset 6/0/1. |
 | Linux / Steam Deck | Vulkan (WGSL) | device line | **Paused** by maintainer decision; its GPU backend is not yet committed to any branch. |
 | Keel as a library | — | — | **Not yet a product.** Keel is Underkeel's internal kernel layer today; extracting it as a consumable crate is decided (workspace split first, runtime extraction second) and unbuilt. |
 
@@ -112,24 +113,56 @@ dynamically; PTX is generated as text at runtime).
 
 ---
 
-## Install — the true state of each route
+## Install
 
-1. **Build from source (the route that works today, macOS).** See Quickstart.
-   Windows: the same, from branch `cuda/razer-line` (a CUDA toolkit + MSVC
-   toolchain required). **Linux: `main` builds** (verified 2026-12-04; the
-   v0.3.0 Linux binary is on the release).
-2. **npm (`@reneturcios/underkeel`, v0.2.0)** — published, macOS-arm64 only, and
-   it ships the **v0.2.0 engine**: no gpt-oss, none of the December speed work.
-   Fine for a first look at the Studio UI; not the current engine.
-3. **GitHub release v0.3.0** — binaries for macOS arm64, Windows x64 (CUDA),
-   and Linux x64, each verified by fresh download + checksum; the notes carry
-   the honest scoreboard for the shipped tree.
+### One line (recommended) — the verified v0.3.0 binary, no build
 
-One-click consumer installers are still the front-door gap, stated here
-rather than papered over; the managed-service installers in `service/` are
-the proven route for running the server today (see below).
+macOS (Apple Silicon) or Linux (x64):
 
-## Quickstart (macOS, from source — every step below was executed against this tree)
+```bash
+curl -fsSL https://raw.githubusercontent.com/CloudCorpRecords/underkeel/main/install.sh | sh
+```
+
+Windows (x64, NVIDIA GPU):
+
+```powershell
+irm https://raw.githubusercontent.com/CloudCorpRecords/underkeel/main/install.ps1 | iex
+```
+
+The script detects your OS/arch, downloads the matching binary from the
+[v0.3.0 release](https://github.com/CloudCorpRecords/underkeel/releases/tag/v0.3.0),
+verifies it against the release `SHA256SUMS`, and **fails closed** on any
+missing asset or checksum mismatch — nothing is installed unverified.
+macOS/Linux install to `~/.local/bin`; Windows installs to
+`%LOCALAPPDATA%\Underkeel\bin` and adds it to your user PATH. Then:
+
+```bash
+underkeel list
+underkeel pull phi4:mini
+underkeel run phi4:mini "The capital of France is"
+```
+
+v0.3.0 ships binaries for macOS arm64, Windows x64 (CUDA), and Linux x64.
+Other platforms/architectures: build from source (Developers section below).
+
+### Other routes
+
+- **GitHub release v0.3.0** — the same binaries, downloadable by hand from
+  the releases page; verify against `SHA256SUMS` yourself. The notes carry
+  the honest scoreboard for the shipped tree.
+- **npm (`@reneturcios/underkeel`, v0.2.0)** — published, macOS-arm64 only, and
+  it ships the **v0.2.0 engine**: no gpt-oss, none of the December speed work.
+  Fine for a first look at the Studio UI; not the current engine. (The v0.3.0
+  npm publish is still pending.)
+
+For running the server under a supervisor once installed, the managed-service
+installers in `service/` are the proven route (see below).
+
+## Developers: build from source
+
+(macOS quickstart — every step below was executed against this tree.
+Windows: the same from `main`, with a CUDA toolkit + MSVC toolchain.
+Linux: `main` builds, verified 2026-12-04.)
 
 ```bash
 git clone https://github.com/CloudCorpRecords/underkeel.git
@@ -192,8 +225,7 @@ the engine's speed — Xod's own router call adds latency before the answer call
 which is Xod's pipeline shape, not an engine tax). A first-class named
 **Underkeel** provider — first in Xod's picker, default on fresh installs, with
 full lifecycle supervision and picker-driven model switching — shipped in Xod
-v1.1.68 and v1.1.70 (v1.1.70 is the current release; installed and
-acceptance-verified 2026-12-04).
+v1.1.68 and v1.1.70 (v1.1.71 is the current release).
 
 ---
 
