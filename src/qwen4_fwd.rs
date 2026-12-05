@@ -17,9 +17,11 @@
 //! - Anything this driver cannot execute faithfully is a named load-time
 //!   error, never a silent approximation: mixed nonzero compress ratios,
 //!   more than one PLE layer, a non-recurrent PLE layer, dense (non-MoE)
-//!   FFNs, and weight dtypes with no CPU row dequantizer (Q2_K / Q3_K /
-//!   Q8_1 — the device upload path covers those; see the milestone
-//!   record's named gaps).
+//!   FFNs, and weight dtypes with no CPU row dequantizer (see the
+//!   milestone record's named gaps). Q2_K / Q3_K / Q8_1 CPU row
+//!   dequantizers landed as Q4-D prep (keel.rs, ggml-verified); the
+//!   remaining no-CPU-dequantizer dtypes are the IQ2/IQ3/IQ1 families
+//!   and Q8_K.
 
 use std::path::Path;
 
@@ -98,7 +100,7 @@ fn dequant_tensor(model: &GgufModel, t: &TensorInfo) -> Result<Vec<f32>, String>
     match t.dtype {
         // handled by GgufModel::tensor_f32 (F32/F16/BF16/TQ1_0/IQ4_NL)
         0 | 1 | 30 | 34 | 20 => Ok(model.tensor_f32(t)),
-        2 | 8 | 12 | 13 | 14 | 39 => {
+        2 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 39 => {
             // keel row dequantizers; rows are dims[0]-wide
             let cols = t.dims[0] as usize;
             let rows = nelem / cols;
@@ -111,6 +113,9 @@ fn dequant_tensor(model: &GgufModel, t: &TensorInfo) -> Result<Vec<f32>, String>
                 match t.dtype {
                     2 => crate::keel::dequant_q4_0_row(src, dst),
                     8 => crate::keel::dequant_q8_0_row(src, dst),
+                    9 => crate::keel::dequant_q8_1_row(src, dst),
+                    10 => crate::keel::dequant_q2k_row(src, dst),
+                    11 => crate::keel::dequant_q3k_row(src, dst),
                     12 => crate::keel::dequant_q4k_row(src, dst),
                     13 => crate::keel::dequant_q5k_row(src, dst),
                     14 => crate::keel::dequant_q6k_row(src, dst),
@@ -160,7 +165,7 @@ fn dequant_bytes_rows(
             .collect()),
         1 => Ok(bytes.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect()),
         30 => Ok(bytes.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect()),
-        2 | 8 | 12 | 13 | 14 | 39 => {
+        2 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 39 => {
             let rows = bytes.len() / (crate::gguf::dtype_byte_len(dtype, row_len as u64).unwrap());
             let row_bytes = bytes.len() / rows;
             let mut out = vec![0f32; rows * row_len];
@@ -170,6 +175,9 @@ fn dequant_bytes_rows(
                 match dtype {
                     2 => crate::keel::dequant_q4_0_row(src, dst),
                     8 => crate::keel::dequant_q8_0_row(src, dst),
+                    9 => crate::keel::dequant_q8_1_row(src, dst),
+                    10 => crate::keel::dequant_q2k_row(src, dst),
+                    11 => crate::keel::dequant_q3k_row(src, dst),
                     12 => crate::keel::dequant_q4k_row(src, dst),
                     13 => crate::keel::dequant_q5k_row(src, dst),
                     14 => crate::keel::dequant_q6k_row(src, dst),
