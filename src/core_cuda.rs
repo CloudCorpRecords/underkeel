@@ -66,6 +66,8 @@ struct CudaKernels {
     mxfp4_grouped_gateup_lut: CUfunction,
     mxfp4_grouped_down_lut: CUfunction,
     moe_combine_f32: CUfunction,
+    moe_route_products: CUfunction,
+    moe_route_sum: CUfunction,
     silu_mul_to_f16: CUfunction,
     silu_mul_q8_1_f32: CUfunction,
     geglu_f32: CUfunction,
@@ -150,6 +152,8 @@ pub struct Runtime {
     grp_slot_m: Option<CudaBuffer>,
     grp_slot_o: Option<CudaBuffer>,
     grp_sel: Option<CudaBuffer>,
+    grp_bias: Option<CudaBuffer>,
+    route_prod: Option<CudaBuffer>,
     f16_w_buf: std::cell::RefCell<Option<CudaBuffer>>,
     f16_x_buf: std::cell::RefCell<Option<CudaBuffer>>,
 
@@ -299,6 +303,8 @@ impl Runtime {
                     mxfp4_grouped_gateup_lut: get_kernel(module, "mxfp4_grouped_gateup_lut")?,
                     mxfp4_grouped_down_lut: get_kernel(module, "mxfp4_grouped_down_lut")?,
                     moe_combine_f32: get_kernel(module, "moe_combine_f32")?,
+                    moe_route_products: get_kernel(module, "moe_route_products")?,
+                    moe_route_sum: get_kernel(module, "moe_route_sum")?,
                     silu_mul_to_f16: get_kernel(module, "silu_mul_to_f16")?,
                     silu_mul_q8_1_f32: get_kernel(module, "silu_mul_q8_1_f32")?,
                     geglu_f32: get_kernel(module, "geglu_f32")?,
@@ -399,6 +405,8 @@ impl Runtime {
                 grp_slot_m: None,
                 grp_slot_o: None,
                 grp_sel: None,
+                grp_bias: None,
+                route_prod: None,
                 f16_w_buf: std::cell::RefCell::new(None),
                 f16_x_buf: std::cell::RefCell::new(None),
                 decode_graph: None,
@@ -691,6 +699,157 @@ impl Runtime {
         tail: &[Op],
     ) -> bool {
         let k = sel.len();
+        self.encode_moe_grouped_impl(
+            kv,
+            pos,
+            x,
+            gate,
+            up,
+            down,
+            gate_bias,
+            up_bias,
+            down_bias,
+            sel,
+            ff,
+            hidden,
+            acc,
+            tail,
+        )
+    }
+
+    /// OPT3: compute the MoE router logits on the GPU (the CUDA
+    /// analog of Metal B3, split at the exact seam). Two small
+    /// kernels -- pure products, then a sequential sum in the CPU
+    /// router's exact order, bias folded in -- write n_expert
+    /// logits to the `logits` act slot (the plan's brouter); the
+    /// split keeps ptxas from contracting mul+add into an fma,
+    /// which would shift the logits ~1 ulp off the CPU's. The
+    /// caller reads the logits back (128 B class, vs the 11.5 KB
+    /// hidden row the CPU route reads) and runs the literal CPU
+    /// softmax/top-k over them, so selection weights stay
+    /// bitwise. Async on the stream; the caller's blocking
+    /// read_act orders after it (legacy default-stream semantics
+    /// vs this blocking stream, the read_act contract).
+    pub fn encode_route_logits(
+        &mut self,
+        x: Act,
+        router_w: TensorRef,
+        router_bias: Option<&[f32]>,
+        logits: Act,
+        hidden: usize,
+        n_expert: usize,
+    ) -> bool {
+        if router_w.fmt != Fmt::F32 || n_expert == 0 || n_expert > 1024 {
+            return false;
+        }
+        self.bind_ctx();
+        let arena_ptr = match self.arena.as_ref() {
+            Some(a) => a.ptr,
+            None => return false,
+        };
+        let act_ptr = match self.act.as_ref() {
+            Some(a) => a.ptr,
+            None => return false,
+        };
+        let mut bias_dev = 0u64;
+        if let Some(bias) = router_bias {
+            let need = (n_expert * 4) as u64;
+            if self.grp_bias.as_ref().map(|b| b.len) < Some(need) {
+                match CudaBuffer::alloc(need) {
+                    Ok(b) => self.grp_bias = Some(b),
+                    Err(_) => return false,
+                }
+            }
+            bias_dev = self.grp_bias.as_ref().unwrap().ptr;
+            unsafe {
+                let _ = (self.api.cuMemcpyHtoDAsync_v2)(
+                    bias_dev,
+                    bias.as_ptr() as *const c_void,
+                    need as usize,
+                    self.stream,
+                );
+            }
+        }
+        // Products scratch: one f32 per (expert, hidden) pair.
+        let need = (n_expert * hidden * 4) as u64;
+        if self.route_prod.as_ref().map(|b| b.len) < Some(need) {
+            match CudaBuffer::alloc(need) {
+                Ok(b) => self.route_prod = Some(b),
+                Err(_) => return false,
+            }
+        }
+        let prod_ptr = self.route_prod.as_ref().unwrap().ptr;
+        let mut p_w = arena_ptr + router_w.off;
+        let mut p_x = act_ptr + x;
+        let mut p_prod = prod_ptr;
+        let mut p_hidden = hidden as u32;
+        let mut p_nexp = n_expert as u32;
+        let mut params1 = [
+            &mut p_w as *mut _ as *mut c_void,
+            &mut p_x as *mut _ as *mut c_void,
+            &mut p_prod as *mut _ as *mut c_void,
+            &mut p_hidden as *mut _ as *mut c_void,
+            &mut p_nexp as *mut _ as *mut c_void,
+        ];
+        let blocks_y = (hidden as u32).div_ceil(256);
+        unsafe {
+            if launch_kernel(
+                self.kernels.moe_route_products,
+                (n_expert as u32, blocks_y, 1),
+                (256, 1, 1),
+                0,
+                self.stream,
+                &mut params1,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+        let mut q_prod = prod_ptr;
+        let mut q_b = bias_dev;
+        let mut q_out = act_ptr + logits;
+        let mut q_hidden = hidden as u32;
+        let mut q_nexp = n_expert as u32;
+        let mut params2 = [
+            &mut q_prod as *mut _ as *mut c_void,
+            &mut q_b as *mut _ as *mut c_void,
+            &mut q_out as *mut _ as *mut c_void,
+            &mut q_hidden as *mut _ as *mut c_void,
+            &mut q_nexp as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch_kernel(
+                self.kernels.moe_route_sum,
+                (1, 1, 1),
+                (n_expert as u32, 1, 1),
+                0,
+                self.stream,
+                &mut params2,
+            )
+            .is_ok()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_moe_grouped_impl(
+        &mut self,
+        kv: &KvState,
+        pos: usize,
+        x: Act,
+        gate: TensorRef,
+        up: TensorRef,
+        down: TensorRef,
+        gate_bias: Option<TensorRef>,
+        up_bias: Option<TensorRef>,
+        down_bias: Option<TensorRef>,
+        sel: &[(usize, f32)],
+        ff: usize,
+        hidden: usize,
+        acc: Act,
+        tail: &[Op],
+    ) -> bool {
+        let k = sel.len();
         if kv.buf.is_none() || k == 0 || k > 8 || !self.ops_supported(tail) {
             return false;
         }
@@ -738,6 +897,14 @@ impl Runtime {
         let slot_m = self.grp_slot_m.as_ref().unwrap().ptr;
         let slot_o = self.grp_slot_o.as_ref().unwrap().ptr;
         let sel_ptr = self.grp_sel.as_ref().unwrap().ptr;
+        let arena_ptr = match self.arena.as_ref() {
+            Some(a) => a.ptr,
+            None => return false,
+        };
+        let act_ptr = match self.act.as_ref() {
+            Some(a) => a.ptr,
+            None => return false,
+        };
         // Stage the selection: [u32 ids x8][f32 weights x8].
         let mut host = [0u8; 64];
         for (i, &(id, w)) in sel.iter().enumerate() {
@@ -753,14 +920,6 @@ impl Runtime {
                 self.stream,
             );
         }
-        let arena_ptr = match self.arena.as_ref() {
-            Some(a) => a.ptr,
-            None => return false,
-        };
-        let act_ptr = match self.act.as_ref() {
-            Some(a) => a.ptr,
-            None => return false,
-        };
         let bias_ptr =
             |b: Option<TensorRef>| b.map(|t| arena_ptr + t.off).unwrap_or(0);
         unsafe {

@@ -31,6 +31,7 @@ pub fn build_core_ptx() -> String {
     s.push_str(PTX_ATTN_FLASH_SINKS);
     s.push_str(PTX_MXFP4_GROUPED);
     s.push_str(PTX_MXFP4_GROUPED_LUT);
+    s.push_str(PTX_MOE_ROUTE);
     s.push_str(PTX_EMBED_ARGMAX);
     s.push_str(PTX_KV_OPS);
     s.push_str(crate::cuda_ptx_opt::PTX_OPT_KERNELS);
@@ -4170,6 +4171,149 @@ L_cb_st:
     add.u64 %rd3, %rd2, %rd3;
     st.global.f32 [%rd3], %f0;
 L_cb_exit:
+    ret;
+}
+"#;
+
+const PTX_MOE_ROUTE: &str = r#"
+// =========================================================================
+// MoE router logits (OPT3), split in two kernels so ptxas
+// cannot contract the multiply into the add: the CPU router
+// rounds every product before adding (separate mul/add), and a
+// fused fma on the GPU side shifts most logits by ~1 ulp --
+// enough to flip this model's knife-edge greedy generations
+// (measured: 80% of logits off by 1 ulp class, max rel 8e-3 on
+// near-zero logits). Kernel 1 computes pure products (nothing
+// to contract), kernel 2 sums them in the CPU's exact ascending
+// order (nothing to contract), so the logits are bitwise the
+// CPU's. The softmax/top-k stays on the CPU (the literal
+// route_topk over these logits), which keeps the selection
+// weights bitwise -- PTX's ex2.approx cannot reproduce the CPU
+// expf's rounding, and the full-GPU variant of this router
+// diverged on the byte-identical gate for exactly that reason
+// (see RAZER-GPTOSS-OPT3.md).
+// Products grid: (n_expert, ceil(hidden/256)), block 256.
+// Sum grid: (1, 1, 1), block (n_expert, 1, 1).
+// =========================================================================
+.visible .entry moe_route_products(
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u64 p_prod,
+    .param .u32 p_hidden,
+    .param .u32 p_nexp
+) {
+    .reg .u64 %rd<8>;
+    .reg .u32 %r<6>;
+    .reg .f32 %f<3>;
+    .reg .pred %p<2>;
+
+    ld.param.u64 %rd0, [p_w];
+    ld.param.u64 %rd1, [p_x];
+    ld.param.u64 %rd2, [p_prod];
+    ld.param.u32 %r0, [p_hidden];
+    ld.param.u32 %r1, [p_nexp];
+
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ctaid.y;
+    mov.u32 %r4, %tid.x;
+    mul.lo.u32 %r5, %r3, 256;
+    add.u32 %r4, %r4, %r5;
+    setp.ge.u32 %p0, %r2, %r1;
+    setp.ge.u32 %p1, %r4, %r0;
+    or.pred %p0, %p0, %p1;
+    @%p0 bra L_rp_done;
+    mul.wide.u32 %rd3, %r2, %r0;
+    cvt.u64.u32 %rd4, %r4;
+    add.u64 %rd3, %rd3, %rd4;
+    shl.b64 %rd3, %rd3, 2;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f0, [%rd4];
+    mul.wide.u32 %rd5, %r4, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f1, [%rd6];
+    mul.f32 %f0, %f0, %f1;
+    add.u64 %rd7, %rd2, %rd3;
+    st.global.f32 [%rd7], %f0;
+L_rp_done:
+    ret;
+}
+
+.visible .entry moe_route_sum(
+    .param .u64 p_prod,
+    .param .u64 p_bias,
+    .param .u64 p_out,
+    .param .u32 p_hidden,
+    .param .u32 p_nexp
+) {
+    .reg .u64 %rd<10>;
+    .reg .u32 %r<6>;
+    .reg .f32 %f<13>;
+    .reg .pred %p<5>;
+
+    ld.param.u64 %rd0, [p_prod];
+    ld.param.u64 %rd1, [p_bias];
+    ld.param.u64 %rd2, [p_out];
+    ld.param.u32 %r0, [p_hidden];
+    ld.param.u32 %r1, [p_nexp];
+
+    mov.u32 %r2, %tid.x;
+    setp.ge.u32 %p0, %r2, %r1;
+    @%p0 bra L_rs_done;
+    mul.wide.u32 %rd4, %r2, %r0;
+    shl.b64 %rd4, %rd4, 2;
+    add.u64 %rd4, %rd0, %rd4;
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r3, 0;
+    // Chunked main loop: prefetch 8 products, then add them in
+    // strictly ascending order -- the adds are the CPU's exact
+    // sequence; only the loads run ahead.
+    setp.lt.u32 %p3, %r0, 8;
+    @%p3 bra L_rs_rem;
+    add.u32 %r4, %r0, -8;
+L_rs_chunk:
+    setp.gt.u32 %p1, %r3, %r4;
+    @%p1 bra L_rs_rem;
+    mul.wide.u32 %rd5, %r3, 4;
+    add.u64 %rd6, %rd4, %rd5;
+    ld.global.f32 %f4, [%rd6];
+    ld.global.f32 %f5, [%rd6+4];
+    ld.global.f32 %f6, [%rd6+8];
+    ld.global.f32 %f7, [%rd6+12];
+    ld.global.f32 %f8, [%rd6+16];
+    ld.global.f32 %f9, [%rd6+20];
+    ld.global.f32 %f10, [%rd6+24];
+    ld.global.f32 %f11, [%rd6+28];
+    add.f32 %f1, %f1, %f4;
+    add.f32 %f1, %f1, %f5;
+    add.f32 %f1, %f1, %f6;
+    add.f32 %f1, %f1, %f7;
+    add.f32 %f1, %f1, %f8;
+    add.f32 %f1, %f1, %f9;
+    add.f32 %f1, %f1, %f10;
+    add.f32 %f1, %f1, %f11;
+    add.u32 %r3, %r3, 8;
+    bra L_rs_chunk;
+L_rs_rem:
+    setp.ge.u32 %p1, %r3, %r0;
+    @%p1 bra L_rs_sum_done;
+    mul.wide.u32 %rd5, %r3, 4;
+    add.u64 %rd6, %rd4, %rd5;
+    ld.global.f32 %f2, [%rd6];
+    add.f32 %f1, %f1, %f2;
+    add.u32 %r3, %r3, 1;
+    bra L_rs_rem;
+L_rs_sum_done:
+    setp.eq.u64 %p2, %rd1, 0;
+    @%p2 bra L_rs_nobias;
+    mul.wide.u32 %rd5, %r2, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f2, [%rd6];
+    add.f32 %f1, %f1, %f2;
+L_rs_nobias:
+    mul.wide.u32 %rd5, %r2, 4;
+    add.u64 %rd6, %rd2, %rd5;
+    st.global.f32 [%rd6], %f1;
+L_rs_done:
     ret;
 }
 "#;
