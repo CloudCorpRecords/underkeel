@@ -5740,7 +5740,7 @@ pub struct Runtime {
     keel_q4k_dual_v_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
     keel_q4k_dual_sel_v_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, usize), ComputePipelineState>>,
     keel_q4k_grp_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
-    keel_grp_b_pipes: std::cell::RefCell<std::collections::HashMap<(u8, usize, usize, u32), ComputePipelineState>>, // PHASE37: grouped-expert DIRECT_B MMA pipes, per (fmt tag, out, inn, cap bits)
+    keel_grp_b_pipes: std::cell::RefCell<std::collections::HashMap<(u8, usize, usize, u32, bool), ComputePipelineState>>, // PHASE37: grouped-expert DIRECT_B MMA pipes, per (fmt tag, out, inn, cap bits, PHASE40 exit flag)
     keel_q4k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_q6k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
     moe_route_pipe: std::cell::RefCell<Option<(ComputePipelineState, ComputePipelineState)>>,
@@ -5767,6 +5767,7 @@ pub struct Runtime {
     keel_q5k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_q8_0_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_mxfp4_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_mxfp4_grp_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize, u8), ComputePipelineState>>, // PHASE26: grouped MXFP4 MoE (rows, cols, nsg, nr, kind 0=gateup 1=down)
     keel_q8_0_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_f16_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_f16_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
@@ -5786,6 +5787,13 @@ pub struct Runtime {
     fa_sel: u32, // PHASE22: env-selected FA version that set_fa_decode(true) restores
     untracked_on: bool,
     concurrent_on: bool,
+    /// PHASE27: shared-event chain for async submission — the core
+    /// buffers are hazard-untracked, so command buffers on the queue
+    /// do NOT serialize against each other; chained buffers wait /
+    /// signal this event to restore exact ordering (see
+    /// chain_cmd_begin). chain_val = last signaled value (0 = none).
+    chain_event: Option<SharedEvent>,
+    chain_val: u64,
     arena: Option<Buffer>,
     arena_cap: u64,
     arena_cur: u64,
@@ -5856,7 +5864,39 @@ fn indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64, groups
 /// expert projections; the only new arithmetic is index arithmetic.
 /// Reduction order per output is the DIRECT_B order (KL-class, the
 /// Phase 36 class), not the indexed kernel's.
+/// PHASE40: fagate override for the grouped-body early exit
+/// (-1 = env, 0 = off, 1 = on). Mirrors the Phase 39 hybrid
+/// override pattern, but lives here: the flag is consumed at
+/// grouped-pipe build time in this module.
+static P40_EXIT_OVERRIDE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_p40_exit_override(v: i32) {
+    P40_EXIT_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn p40_exit_override() -> i32 {
+    P40_EXIT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// PHASE40 (promoted): override wins; otherwise the env
+/// (UNDERKEEL_P40_EXIT defaults ON as the scoped MoE prefill
+/// default; =0 opts out to the Phase 39 class exactly, since the
+/// exit only skips threadgroups that write nothing).
+fn p40_exit_enabled() -> bool {
+    match p40_exit_override() {
+        0 => false,
+        1 => true,
+        _ => std::env::var("UNDERKEEL_P40_EXIT").map(|v| v != "0").unwrap_or(true),
+    }
+}
+
 fn grouped_expert_mma_msl(src: String, stride: u64) -> String {
+    // PHASE40: when enabled, add an early return for threadgroups
+    // whose token tile starts beyond the group count (they would
+    // otherwise run the full dequant+MMA loop and write nothing;
+    // n_lim == 0 in the epilogue, so this is bit-identical).
+    let p40_exit = p40_exit_enabled();
     let needle = "    constant uint2& kp [[buffer(3)]],";
     assert!(src.contains(needle), "grouped MMA: kp buffer needle");
     let src = src.replacen(
@@ -5872,9 +5912,14 @@ fn grouped_expert_mma_msl(src: String, stride: u64) -> String {
     let src = src.replacen(needle, "    uint3 tid2 [[thread_position_in_threadgroup]])", 1);
     let needle = "    const uint k_len = kp.x;";
     assert!(src.contains(needle), "grouped MMA: k_len needle");
+    let exit_line = if p40_exit {
+        "\n    if (tg.y * 64u >= k_len) return;"
+    } else {
+        ""
+    };
     let src = src.replacen(
         needle,
-        "    const uint grp = tg.z;\n    const uint eid = groups[grp * 3u];\n    const uint tok_base = groups[grp * 3u + 1u];\n    const uint k_len = groups[grp * 3u + 2u];",
+        &format!("    const uint grp = tg.z;\n    const uint eid = groups[grp * 3u];\n    const uint tok_base = groups[grp * 3u + 1u];\n    const uint k_len = groups[grp * 3u + 2u];{exit_line}"),
         1,
     );
     let needle = "    device const uchar* row_p = w + ulong(min(tg_row + r_loc,";
@@ -5924,6 +5969,254 @@ fn indexed_expert_msl_gsw(src: String, stride: u64, rows: u64, x_stride: u64, sl
     );
     src.replacen(needle, &insert, 1)
 }
+
+/// PHASE26: geometry for the grouped MXFP4 MoE kernels (simdgroups per
+/// threadgroup, rows per simdgroup). UNDERKEEL_MXFP4_GEO="nsg,nr"
+/// overrides the default for screening. Per-row math is independent
+/// of (nsg, nr) — see mxfp4_grp_src.
+/// PHASE27: default flipped (4, 4) -> (2, 2). On the chained async
+/// path, three paired rotations (11/11 pairs positive for every
+/// sub-16-rows/TG variant) priced fewer rows per threadgroup at
+/// ~+1.5%: (2,2) paired deltas +0.84/+1.04 (median +0.94) over the
+/// (4,4) control. Phase 26's sync-path screen could not separate
+/// these cells from drift; the async path's rotations could.
+pub(crate) fn mxfp4_grp_geo() -> (usize, usize) {
+    static G: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *G.get_or_init(|| {
+        let raw = std::env::var("UNDERKEEL_MXFP4_GEO").unwrap_or_default();
+        let mut it = raw.split(',').filter_map(|s| s.trim().parse::<usize>().ok());
+        match (it.next(), it.next()) {
+            (Some(a), Some(b)) if (1..=8).contains(&a) && (1..=16).contains(&b) => (a, b),
+            _ => (2, 2),
+        }
+    })
+}
+
+/// PHASE26: MSL for the grouped MXFP4 MoE kernels. kind 0 = gateup
+/// (dual matrix + biases + clamped SwigluOAI), kind 1 = down (single
+/// matrix + bias, slot-strided x/y). The accumulation body is a
+/// line-mirror of keel's msl_mxfp4: lane>>2 block stride 8, 4 lanes per
+/// block, per-row simd_sum — bit-identical per-row results.
+fn mxfp4_grp_src(rows: usize, cols: usize, nsg: usize, nr: usize, kind: u8) -> String {
+    let nb = cols / 32;
+    let row_bytes = nb * 17;
+    // PHASE27 (screened, REJECTED): an integer decode of this table
+    // (v = m0 for e=0, (2+m0)<<(e-1) for e>=1) is bit-exact but
+    // measured ~19% SLOWER than the select chain (49.4-50.8 vs
+    // 61.7-63.6 paired) — the uint->float conversions cost more
+    // than the selects they replaced. Do not re-attempt without a
+    // conversion-free form.
+    // PHASE28 (timing-only ablation arms, output garbage by design):
+    // UNDERKEEL_MXFP4_ABLATE=decode swaps the select-chain tab for a
+    // bare conversion (prices the decode ALU share); =loads pins
+    // every block load to block 0 (prices the DRAM weight-traffic
+    // share). Never set outside a pricing run.
+    let ablate = std::env::var("UNDERKEEL_MXFP4_ABLATE").unwrap_or_default();
+    // PHASE28 candidate C2: UNDERKEEL_MXFP4_TAB=lut stages the 16
+    // unscaled table constants in threadgroup memory once per
+    // threadgroup; keel_mxfp4_tab becomes a single TG load. The
+    // per-block scale d stays outside the dot, so values and
+    // accumulation order are unchanged (bit-identical by
+    // construction). (A simd_shuffle register table was rejected
+    // at design time: the b-loop trip count is per-lane, and a
+    // shuffle sourcing an exited lane is undefined.)
+    // PHASE28: the LUT decode is the grouped kernels' DEFAULT
+    // (paired screen: +11.2 tok/s median over the select chain,
+    // 15/15 runs separated; bit-identical per-row math, greedy
+    // md5 unchanged). UNDERKEEL_MXFP4_TAB=stock restores the
+    // select-chain tab for A/B purposes.
+    let lut_tab = ablate != "decode"
+        && std::env::var("UNDERKEEL_MXFP4_TAB").map(|v| v != "stock").unwrap_or(true);
+    let lut_fill = if lut_tab {
+        "    threadgroup float mxfp4_lut[16];\n    { uint tid_tg = sg * 32u + lane; if (tid_tg < 16u) { mxfp4_lut[tid_tg] = keel_mxfp4_tab_scalar(tid_tg); } threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+    } else {
+        ""
+    };
+    let tab = if ablate == "decode" {
+        r#"inline float keel_mxfp4_tab(uint nib) {
+    return float(nib);
+}
+"#
+    } else if lut_tab {
+        r#"inline float keel_mxfp4_tab_scalar(uint nib) {
+    uint m = nib & 7u;
+    float v = m <= 4u ? float(m) : (m == 5u ? 6.0f : (m == 6u ? 8.0f : 12.0f));
+    return (nib & 8u) != 0u ? -v : v;
+}
+inline float keel_mxfp4_tab(uint nib, threadgroup float* lut) {
+    return lut[nib];
+}
+"#
+    } else {
+        r#"inline float keel_mxfp4_tab(uint nib) {
+    uint m = nib & 7u;
+    float v = m <= 4u ? float(m) : (m == 5u ? 6.0f : (m == 6u ? 8.0f : 12.0f));
+    return (nib & 8u) != 0u ? -v : v;
+}
+"#
+    };
+    let blkoff = if ablate == "loads" { "0ul" } else { "ulong(b) * 17ul" };
+    // Per-row body for one matrix whose row-block base is `rows_v`
+    // (a device uchar* at first_row), accumulating into sum{sfx}{r}.
+    let row_body = |rows_v: &str, sfx: &str| -> String {
+        let mut s = String::new();
+        for r in 0..nr {
+            s.push_str(&format!(
+                r#"        {{
+            device const uchar* rb = {rows_v} + {r}ul * {row_bytes}ul + {blkoff};
+            uint e = rb[0];
+            float d = e < 2u ? as_type<float>(0x00200000u << e) : as_type<float>((e - 1u) << 23u);
+            packed_uchar4 q0 = *(device const packed_uchar4*)(rb + 1u + qoff);
+            packed_uchar4 q1 = *(device const packed_uchar4*)(rb + 5u + qoff);
+            float4 t0 = float4(keel_mxfp4_tab((uint(q0.x) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.y) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.z) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q0.w) >> qsh) & 0xFu));
+            float4 t1 = float4(keel_mxfp4_tab((uint(q1.x) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.y) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.z) >> qsh) & 0xFu),
+                               keel_mxfp4_tab((uint(q1.w) >> qsh) & 0xFu));
+            sum{sfx}{r} += d * (dot(t0, x0) + dot(t1, x1));
+        }}
+"#
+            ));
+        }
+        if lut_tab {
+            s = s.replace("& 0xFu)", "& 0xFu, mxfp4_lut)");
+        }
+        s
+    };
+    let sums_decl = |sfx: &str| -> String {
+        let parts: Vec<String> = (0..nr).map(|r| format!("sum{sfx}{r} = 0.0f")).collect();
+        format!("    float {};\n", parts.join(", "))
+    };
+    let simd_sums = |sfx: &str| -> String {
+        (0..nr)
+            .map(|r| format!("    float t{sfx}{r} = simd_sum(sum{sfx}{r});\n"))
+            .collect()
+    };
+    if kind == 0 {
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+{tab}// Keel MXFP4 grouped gate+up (PHASE26): slot-major grid over the
+// selected experts; per-row accumulation identical to msl_mxfp4.
+// y[slot] = SwigluOAI(gate_e . x + gbias_e, up_e . x + ubias_e).
+struct GrpP {{ uint groups; uint has_gb; uint has_ub; }};
+kernel void keel_mxfp4_gateup(
+    device const uchar* wg [[buffer(0)]],
+    device const uchar* wu [[buffer(1)]],
+    device const float* x [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    device const uint* eid [[buffer(4)]],
+    device const float* gb [[buffer(5)]],
+    device const float* ub [[buffer(6)]],
+    constant GrpP& prm [[buffer(7)]],
+    uint tg_lin [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint slot = tg_lin / prm.groups;
+    const uint tg = tg_lin - slot * prm.groups;
+    const uint e = eid[slot];
+    device const uchar* wgs = wg + ulong(e) * {erows}ul;
+    device const uchar* wus = wu + ulong(e) * {erows}ul;
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 3u;
+    const uint qoff = il & 15u;
+    const uint qsh = il >= 16u ? 4u : 0u;
+{lut_fill}    device const uchar* rows_g = wgs + ulong(first_row) * {row_bytes}ul;
+    device const uchar* rows_u = wus + ulong(first_row) * {row_bytes}ul;
+{sg_decl}{su_decl}    for (uint b = ix; b < {nb}u; b += 8u) {{
+        device const float* xb = x + b * 32u + il;
+        float4 x0 = *(device const float4*)(xb);
+        float4 x1 = *(device const float4*)(xb + 4u);
+{body_g}{body_u}    }}
+{simd_g}{simd_u}    if (lane == 0u) {{
+{writes}    }}
+}}
+"#,
+            tab = tab,
+            lut_fill = lut_fill,
+            erows = rows * row_bytes,
+            nsg = nsg,
+            nr = nr,
+            row_bytes = row_bytes,
+            nb = nb,
+            sg_decl = sums_decl("g"),
+            su_decl = sums_decl("u"),
+            body_g = row_body("rows_g", "g"),
+            body_u = row_body("rows_u", "u"),
+            simd_g = simd_sums("g"),
+            simd_u = simd_sums("u"),
+            writes = (0..nr)
+                .map(|r| format!(
+                    "        {{ uint row = first_row + {r}u; float gv = tg{r} + (prm.has_gb ? gb[ulong(e) * {rows}u + row] : 0.0f); float uv = tu{r} + (prm.has_ub ? ub[ulong(e) * {rows}u + row] : 0.0f); float xx = min(gv, 7.0f); float yy = clamp(uv, -7.0f, 7.0f); y[ulong(slot) * {rows}u + row] = (xx / (1.0f + exp(-1.702f * xx))) * (yy + 1.0f); }}\n",
+                    rows = rows
+                ))
+                .collect::<String>()
+        )
+    } else {
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+{tab}// Keel MXFP4 grouped down (PHASE26): slot-major grid; x/y are
+// slot-strided (x = slot_m, y = slot_o). y[slot] = down_e . x[slot]
+// + dbias_e.
+struct GrpP {{ uint groups; uint has_b; uint pad; }};
+kernel void keel_mxfp4_down(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    device const uint* eid [[buffer(3)]],
+    device const float* db [[buffer(4)]],
+    constant GrpP& prm [[buffer(5)]],
+    uint tg_lin [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint slot = tg_lin / prm.groups;
+    const uint tg = tg_lin - slot * prm.groups;
+    const uint e = eid[slot];
+    device const uchar* ws = w + ulong(e) * {erows}ul;
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 3u;
+    const uint qoff = il & 15u;
+    const uint qsh = il >= 16u ? 4u : 0u;
+{lut_fill}    device const uchar* rows_w = ws + ulong(first_row) * {row_bytes}ul;
+    device const float* xs = x + ulong(slot) * {cols}u;
+{s_decl}    for (uint b = ix; b < {nb}u; b += 8u) {{
+        device const float* xb = xs + b * 32u + il;
+        float4 x0 = *(device const float4*)(xb);
+        float4 x1 = *(device const float4*)(xb + 4u);
+{body}    }}
+{simd}    if (lane == 0u) {{
+{writes}    }}
+}}
+"#,
+            tab = tab,
+            lut_fill = lut_fill,
+            erows = rows * row_bytes,
+            nsg = nsg,
+            nr = nr,
+            row_bytes = row_bytes,
+            nb = nb,
+            cols = cols,
+            s_decl = sums_decl(""),
+            body = row_body("rows_w", ""),
+            simd = simd_sums(""),
+            writes = (0..nr)
+                .map(|r| format!(
+                    "        {{ uint row = first_row + {r}u; y[ulong(slot) * {rows}u + row] = t{r} + (prm.has_b ? db[ulong(e) * {rows}u + row] : 0.0f); }}\n",
+                    rows = rows
+                ))
+                .collect::<String>()
+        )
+    }
+}
+
 
 #[cfg(target_os = "macos")]
 fn pipe(device: &Device, lib_src: &str, func: &str) -> Result<ComputePipelineState, String> {
@@ -7062,6 +7355,7 @@ impl Runtime {
             keel_q5k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q8_0_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_mxfp4_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_mxfp4_grp_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q8_0_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_f16_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_f16_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -7081,6 +7375,8 @@ impl Runtime {
             fa_sel,
             untracked_on,
             concurrent_on,
+            chain_event: None,
+            chain_val: 0,
             arena: None,
             arena_cap: 0,
             arena_cur: 0,
@@ -7111,7 +7407,33 @@ impl Runtime {
     /// (Re)allocate the weight and activation arenas for a model build.
     /// Called once per model per process in practice; a rebuild (after
     /// a failed build, or a different model) starts from clean buffers.
-    pub fn begin_model(&mut self, weight_bytes: u64, act_bytes: u64) {
+    pub fn begin_model(&mut self, weight_bytes: u64, act_bytes: u64) -> Result<(), String> {
+        // Metal refuses any single buffer larger than the device's
+        // max_buffer_length, and the metal crate surfaces that refusal
+        // silently: the arena slot comes back None, or holding a buffer
+        // that reports length 0. Before this check, the first stage()
+        // then panicked with the misleading "stage before begin_model".
+        // The limit is a fixed per-device property (9,534,832,640 bytes
+        // on a 16 GB M1 Pro), not a free-RAM threshold: a 12.2 GB weight
+        // arena can never be a single buffer there, however much memory
+        // is free. Refuse up front, in plain words, instead.
+        let max_buffer = self.device.max_buffer_length();
+        let gb = |b: u64| b as f64 / 1_000_000_000.0;
+        if weight_bytes > max_buffer || act_bytes > max_buffer {
+            let (what, need) = if weight_bytes > max_buffer {
+                ("weights", weight_bytes)
+            } else {
+                ("activations", act_bytes)
+            };
+            return Err(format!(
+                "model too large for this GPU: its {what} need a single {:.2} GB Metal buffer \
+                 ({need} bytes), but {} allows at most {:.2} GB per buffer ({max_buffer} bytes). \
+                 This model cannot be loaded on this device.",
+                gb(need),
+                self.device.name(),
+                gb(max_buffer),
+            ));
+        }
         let arena_opts = if self.arena_private_on {
             let mut o = MTLResourceOptions::StorageModePrivate;
             if self.untracked_on {
@@ -7133,6 +7455,30 @@ impl Runtime {
         self.act = Some(self.device.new_buffer(act_bytes.max(1), self.buf_opts()));
         self.act_cap = act_bytes;
         self.act_cur = 0;
+        // At or under the limit an allocation can still come back
+        // unusable (see above). Verify the arenas really hold what was
+        // requested instead of letting a later stage() trip over it.
+        let usable = |slot: &Option<Buffer>, need: u64| {
+            slot.as_ref().map(|b| b.length() >= need.max(1)).unwrap_or(false)
+        };
+        if !usable(&self.arena, weight_bytes) || !usable(&self.act, act_bytes) {
+            let (what, need) = if !usable(&self.arena, weight_bytes) {
+                ("weights", weight_bytes)
+            } else {
+                ("activations", act_bytes)
+            };
+            self.arena = None;
+            self.act = None;
+            return Err(format!(
+                "GPU buffer allocation failed: Metal could not provide a usable {:.2} GB buffer \
+                 for the model's {what} on {} (device per-buffer limit {:.2} GB). \
+                 This model cannot be loaded on this device.",
+                gb(need),
+                self.device.name(),
+                gb(max_buffer),
+            ));
+        }
+        Ok(())
     }
 
     /// Free the temporary blit-staging buffer after model weight staging completes.
@@ -9510,20 +9856,26 @@ impl Runtime {
         true
     }
 
-    /// Encode and run one SEGMENT of ops as its own command buffer
-    /// (commit + wait). Whole-token graphs use this once per token;
-    /// the Qwen3.5-122B driver uses it per layer phase because its
-    /// expert staging is data-dependent on router logits that only
-    /// exist after the dense segment completes (scheduler delta,
-    /// logged in the experiment log 2026-11-29). Returns false —
-    /// encoding nothing — when the segment is unsupported.
-    pub fn encode_segment(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> bool {
+    /// PHASE27: encode one SEGMENT of ops into a fresh command buffer
+    /// WITHOUT committing it. Returns None — encoding nothing — when
+    /// the segment is unsupported. The caller owns commit/wait policy:
+    /// encode_segment (commit+wait, the standing behavior) and
+    /// encode_segment_async (commit, no wait) are both built on this.
+    fn build_segment_buffer(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> Option<CommandBuffer> {
+        use metal::foreign_types::ForeignTypeRef as _;
         self.arena_stage = None;
         if kv.buf.is_none() || !self.ops_supported(ops) {
-            return false;
+            return None;
         }
+        let cmd = self.queue.new_command_buffer().to_owned();
+        self.encode_ops_into(&cmd, ops, kv, pos);
+        Some(cmd)
+    }
+
+    /// PHASE27: the encode half of build_segment_buffer, against a
+    /// caller-provided command buffer (used by the chained submit).
+    fn encode_ops_into(&mut self, cmd: &CommandBufferRef, ops: &[Op], kv: &KvState, pos: usize) {
         let t_enc0 = std::time::Instant::now();
-        let cmd = self.queue.new_command_buffer();
         if self.concurrent_on {
             // Concurrent dispatch (diagnostic sequence): encode the
             // segment grouped by dependency level (op_levels), with
@@ -9569,12 +9921,220 @@ impl Runtime {
             enc.end_encoding();
         }
         self.stat_enc += t_enc0.elapsed().as_secs_f64();
+    }
+
+    /// Encode and run one SEGMENT of ops as its own command buffer
+    /// (commit + wait). Whole-token graphs use this once per token;
+    /// the Qwen3.5-122B driver uses it per layer phase because its
+    /// expert staging is data-dependent on router logits that only
+    /// exist after the dense segment completes (scheduler delta,
+    /// logged in the experiment log 2026-11-29). Returns false —
+    /// encoding nothing — when the segment is unsupported.
+    pub fn encode_segment(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> bool {
+        let Some(cmd) = self.build_segment_buffer(ops, kv, pos) else {
+            return false;
+        };
         let t0 = std::time::Instant::now();
         cmd.commit();
         cmd.wait_until_completed();
         self.stat_wall += t0.elapsed().as_secs_f64();
         self.stat_n += 1;
         true
+    }
+
+    /// PHASE27: encode a segment and commit it WITHOUT waiting.
+    /// Returns the owned command buffer so the caller can wait on
+    /// it later. NOTE: with hazard-untracked core buffers this
+    /// provides NO ordering against other in-flight buffers — a
+    /// later buffer's GPU work may start before this one finishes.
+    /// Callers that need ordering must use the chained variants
+    /// (encode_segment_chained / submit_encoder_chained). Returns
+    /// None — encoding nothing — when the segment is unsupported.
+    pub fn encode_segment_async(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> Option<CommandBuffer> {
+        let cmd = self.build_segment_buffer(ops, kv, pos)?;
+        cmd.commit();
+        self.stat_n += 1;
+        Some(cmd)
+    }
+
+    /// PHASE27: begin a chained command buffer — it waits on the
+    /// chain event's last signaled value, so its GPU work cannot
+    /// start until the previous chained buffer's GPU work has
+    /// finished. Measured necessity (Phase 27 bisect): with
+    /// hazard-untracked core buffers, an unchained later buffer
+    /// starts on the GPU while the previous one is still running
+    /// (23/23 layers overlapped), corrupting every buffer handoff.
+    /// Pair with chain_cmd_commit.
+    fn chain_cmd_begin(&mut self) -> CommandBuffer {
+        use metal::foreign_types::ForeignTypeRef as _;
+        if self.chain_event.is_none() {
+            self.chain_event = Some(self.device.new_shared_event());
+        }
+        let cmd = self.queue.new_command_buffer().to_owned();
+        if self.chain_val > 0 {
+            let ev = self.chain_event.as_ref().unwrap();
+            cmd.encode_wait_for_event(ev, self.chain_val);
+        }
+        cmd
+    }
+
+    /// PHASE27: signal the chain event at the end of a chained
+    /// buffer, commit it, and return it for later CPU waits.
+    fn chain_cmd_commit(&mut self, cmd: CommandBuffer) -> CommandBuffer {
+        let val = self.chain_val + 1;
+        {
+            let ev = self.chain_event.as_ref().expect("chain event");
+            cmd.encode_signal_event(ev, val);
+        }
+        cmd.commit();
+        self.chain_val = val;
+        self.stat_n += 1;
+        cmd
+    }
+
+    /// PHASE29 (harness-only): micro-price of the command-buffer
+    /// handoff components on this runtime, decomposed. Variants
+    /// (k buffers each, reps+1 runs, first discarded as warmup;
+    /// medians reported in µs per unit):
+    ///   E  — chained empty buffers (event wait + signal, no
+    ///        encoder): the chain's fixed per-buffer floor.
+    ///   EE — chained buffers with ONE empty compute encoder:
+    ///        E + encoder lifecycle inside a chained buffer.
+    ///   U  — unchained empty buffers committed back to back:
+    ///        E − U isolates the event wait/signal share.
+    ///   S  — k empty encoders inside ONE buffer: per-encoder
+    ///        cost with no buffer boundary at all.
+    /// GPU-timestamp handoff gaps (start[i+1] − end[i]) are
+    /// reported for E/EE/U. No model work is encoded; these are
+    /// floors the real path's per-handoff price is read against.
+    pub fn chain_probe(&mut self, k: usize, reps: usize) {
+        use metal::foreign_types::ForeignTypeRef as _;
+        fn med(v: &mut Vec<f64>) -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            if v.is_empty() { -1.0 } else { v[v.len() / 2] }
+        }
+        let wall_us = |t0: std::time::Instant| t0.elapsed().as_secs_f64() / k as f64 * 1e6;
+        // E: chained, no encoder.
+        let (mut es, mut egaps) = (Vec::new(), Vec::new());
+        for r in 0..=reps {
+            let t0 = std::time::Instant::now();
+            let mut bufs: Vec<CommandBuffer> = Vec::with_capacity(k);
+            for _ in 0..k {
+                let cmd = self.chain_cmd_begin();
+                bufs.push(self.chain_cmd_commit(cmd));
+            }
+            bufs.last().unwrap().wait_until_completed();
+            if r == 0 { continue; }
+            es.push(wall_us(t0));
+            let times: Vec<(f64, f64)> = bufs.iter().map(|b| Self::cmd_gpu_times(b)).collect();
+            let mut gaps: Vec<f64> = times
+                .windows(2)
+                .filter(|w| w[0].1 > 0.0 && w[1].0 > 0.0)
+                .map(|w| (w[1].0 - w[0].1) * 1e6)
+                .collect();
+            egaps.push(med(&mut gaps));
+        }
+        // EE: chained, one empty encoder per buffer.
+        let (mut ees, mut eegaps) = (Vec::new(), Vec::new());
+        for r in 0..=reps {
+            let t0 = std::time::Instant::now();
+            let mut bufs: Vec<CommandBuffer> = Vec::with_capacity(k);
+            for _ in 0..k {
+                let cmd = self.chain_cmd_begin();
+                {
+                    let enc = cmd.new_compute_command_encoder();
+                    enc.end_encoding();
+                }
+                bufs.push(self.chain_cmd_commit(cmd));
+            }
+            bufs.last().unwrap().wait_until_completed();
+            if r == 0 { continue; }
+            ees.push(wall_us(t0));
+            let times: Vec<(f64, f64)> = bufs.iter().map(|b| Self::cmd_gpu_times(b)).collect();
+            let mut gaps: Vec<f64> = times
+                .windows(2)
+                .filter(|w| w[0].1 > 0.0 && w[1].0 > 0.0)
+                .map(|w| (w[1].0 - w[0].1) * 1e6)
+                .collect();
+            eegaps.push(med(&mut gaps));
+        }
+        // U: unchained, no encoder.
+        let (mut us, mut ugaps) = (Vec::new(), Vec::new());
+        for r in 0..=reps {
+            let t0 = std::time::Instant::now();
+            let mut bufs: Vec<CommandBuffer> = Vec::with_capacity(k);
+            for _ in 0..k {
+                let cmd = self.queue.new_command_buffer().to_owned();
+                cmd.commit();
+                bufs.push(cmd);
+            }
+            bufs.last().unwrap().wait_until_completed();
+            if r == 0 { continue; }
+            us.push(wall_us(t0));
+            let times: Vec<(f64, f64)> = bufs.iter().map(|b| Self::cmd_gpu_times(b)).collect();
+            let mut gaps: Vec<f64> = times
+                .windows(2)
+                .filter(|w| w[0].1 > 0.0 && w[1].0 > 0.0)
+                .map(|w| (w[1].0 - w[0].1) * 1e6)
+                .collect();
+            ugaps.push(med(&mut gaps));
+        }
+        // S: one buffer, k empty encoders.
+        let mut ss = Vec::new();
+        for r in 0..=reps {
+            let t0 = std::time::Instant::now();
+            let cmd = self.queue.new_command_buffer().to_owned();
+            for _ in 0..k {
+                let enc = cmd.new_compute_command_encoder();
+                enc.end_encoding();
+            }
+            cmd.commit();
+            cmd.wait_until_completed();
+            if r == 0 { continue; }
+            ss.push(wall_us(t0));
+        }
+        println!(
+            "CHAINPROBE k={k} reps={reps} (median µs per unit): E chained-empty={:.2} (gpu-gap {:.2}) | EE chained+enc={:.2} (gpu-gap {:.2}) | U unchained-empty={:.2} (gpu-gap {:.2}) | S per-encoder-in-one-buffer={:.2}",
+            med(&mut es),
+            med(&mut egaps),
+            med(&mut ees),
+            med(&mut eegaps),
+            med(&mut us),
+            med(&mut ugaps),
+            med(&mut ss),
+        );
+    }
+
+    /// PHASE27: encode_segment on the shared-event chain — commit
+    /// without waiting, GPU-ordered against the previous chained
+    /// buffer by the event. Returns None — encoding nothing and
+    /// leaving the chain untouched — when the segment is
+    /// unsupported (the caller's sync fallback is then responsible
+    /// for draining ordering itself, which its wait does).
+    pub fn encode_segment_chained(&mut self, ops: &[Op], kv: &KvState, pos: usize) -> Option<CommandBuffer> {
+        self.arena_stage = None;
+        if kv.buf.is_none() || !self.ops_supported(ops) {
+            return None;
+        }
+        let cmd = self.chain_cmd_begin();
+        self.encode_ops_into(&cmd, ops, kv, pos);
+        Some(self.chain_cmd_commit(cmd))
+    }
+
+    /// PHASE27: wait for a previously committed async buffer and
+    /// apply the standing error policy (a failed MoE command buffer
+    /// is fatal, same message as submit_encoder).
+    pub fn wait_cmd(&self, cmd: &CommandBufferRef) {
+        cmd.wait_until_completed();
+        if cmd.status() == MTLCommandBufferStatus::Error {
+            panic!("MoE command buffer failed");
+        }
+    }
+
+    /// PHASE27: non-blocking error check for an async buffer whose
+    /// completion is already implied by a later buffer's wait.
+    pub fn cmd_errored(cmd: &CommandBufferRef) -> bool {
+        cmd.status() == MTLCommandBufferStatus::Error
     }
 
 
@@ -9662,6 +10222,152 @@ impl Runtime {
         }
         self.stat_n += 1;
         true
+    }
+
+    /// PHASE27: submit_encoder without the wait — encode via the
+    /// closure, commit, and return the owned command buffer so the
+    /// caller can overlap further CPU encode with this buffer's GPU
+    /// execution and wait later (see wait_cmd). Error status is the
+    /// caller's responsibility at its wait point.
+    pub fn submit_encoder_async<F>(&mut self, f: F) -> Option<CommandBuffer>
+    where
+        F: FnOnce(&Runtime, &ComputeCommandEncoderRef),
+    {
+        self.arena_stage = None;
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.queue.new_command_buffer().to_owned();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            f(self, &enc);
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        cmd.commit();
+        self.stat_n += 1;
+        Some(cmd)
+    }
+
+    /// PHASE27: submit_encoder on the shared-event chain — encode
+    /// via the closure into a chained buffer (waits on the previous
+    /// chained buffer's signal, signals its own at the end), commit
+    /// without a CPU wait, and return the buffer.
+    pub fn submit_encoder_chained<F>(&mut self, f: F) -> Option<CommandBuffer>
+    where
+        F: FnOnce(&Runtime, &ComputeCommandEncoderRef),
+    {
+        self.arena_stage = None;
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.chain_cmd_begin();
+        {
+            let enc = cmd.new_compute_command_encoder();
+            f(self, &enc);
+            enc.end_encoding();
+        }
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        Some(self.chain_cmd_commit(cmd))
+    }
+
+    /// PHASE29: encode a segment's ops into a CALLER-PROVIDED
+    /// command buffer (one serial encoder), for merged submits.
+    /// Returns false — encoding nothing — when the segment is
+    /// unsupported, so callers pre-check every segment before
+    /// opening a merged buffer. Does not touch the chain.
+    pub fn encode_segment_into(&mut self, cmd: &CommandBufferRef, ops: &[Op], kv: &KvState, pos: usize) -> bool {
+        if kv.buf.is_none() || !self.ops_supported(ops) {
+            return false;
+        }
+        self.encode_ops_into(cmd, ops, kv, pos);
+        true
+    }
+
+    /// PHASE29 (v2): encode a segment's ops onto a CALLER-OWNED
+    /// serial encoder (shared with whatever the caller encodes
+    /// next on the same encoder). The merged submit shapes put
+    /// the attention segment and the experts body on ONE encoder
+    /// because cross-encoder order inside a buffer is NOT a
+    /// serialization mechanism for hazard-untracked resources
+    /// (measured: two-encoder merge corrupts output while
+    /// running faster — the encoders overlapped). Returns false
+    /// — encoding nothing — when the segment is unsupported or
+    /// the concurrent-encoder diagnostic is active (whose
+    /// level/barrier structure this flat loop does not
+    /// reproduce); callers pre-check with merged_segment_ok.
+    pub fn encode_segment_on(&self, enc: &ComputeCommandEncoderRef, ops: &[Op], kv: &KvState, pos: usize) -> bool {
+        if self.concurrent_on || kv.buf.is_none() || !self.ops_supported(ops) {
+            return false;
+        }
+        for op in ops {
+            self.encode_op(enc, op, kv, pos);
+        }
+        true
+    }
+
+    /// PHASE29: admission predicate for the merged submit
+    /// shapes — every segment must be flat-encodable on a shared
+    /// serial encoder (see encode_segment_on).
+    pub fn merged_segment_ok(&self, ops: &[Op], kv: &KvState) -> bool {
+        !self.concurrent_on && kv.buf.is_some() && self.ops_supported(ops)
+    }
+
+    /// PHASE29: ONE chained command buffer whose contents the
+    /// closure builds — any mix of encode_segment_into calls and
+    /// caller-created encoders, in order. Ordering against the
+    /// previous chained buffer is the shared-event chain, exactly
+    /// as submit_encoder_chained; ordering WITHIN the buffer is
+    /// the serial-encoder model every sync path relies on. The
+    /// caller must only encode pre-checked segments
+    /// (encode_segment_into reports false for unsupported ones):
+    /// a partial encode followed by a fallback would execute the
+    /// encoded prefix twice.
+    pub fn submit_chained_multi<F>(&mut self, f: F) -> Option<CommandBuffer>
+    where
+        F: FnOnce(&mut Runtime, &CommandBufferRef),
+    {
+        self.arena_stage = None;
+        let t_enc0 = std::time::Instant::now();
+        let cmd = self.chain_cmd_begin();
+        f(self, &cmd);
+        self.stat_enc += t_enc0.elapsed().as_secs_f64();
+        Some(self.chain_cmd_commit(cmd))
+    }
+
+    /// PHASE27 (harness-only): absolute GPU (start, end) timestamps
+    /// of a completed command buffer. (0, -1) when unavailable.
+    pub fn cmd_gpu_times(cmd: &CommandBufferRef) -> (f64, f64) {
+        unsafe {
+            #[allow(unused_imports)]
+            use metal::foreign_types::{ForeignType as _, ForeignTypeRef as _};
+            use metal::objc::{msg_send, sel, sel_impl};
+            let p = cmd.as_ptr() as *mut metal::objc::runtime::Object;
+            let ok: bool = msg_send![p, respondsToSelector: sel!(GPUStartTime)];
+            if ok {
+                let gs: f64 = msg_send![p, GPUStartTime];
+                let ge: f64 = msg_send![p, GPUEndTime];
+                (gs, ge)
+            } else {
+                (0.0, -1.0)
+            }
+        }
+    }
+
+    /// PHASE27 (harness-only): GPU execution span (seconds) of a
+    /// completed command buffer, via the same GPUStartTime/GPUEndTime
+    /// properties the BARE probe reads. -1.0 when unavailable.
+    pub fn cmd_gpu_span(cmd: &CommandBufferRef) -> f64 {
+        unsafe {
+            #[allow(unused_imports)]
+            use metal::foreign_types::{ForeignType as _, ForeignTypeRef as _};
+            use metal::objc::{msg_send, sel, sel_impl};
+            let p = cmd.as_ptr() as *mut metal::objc::runtime::Object;
+            let ok: bool = msg_send![p, respondsToSelector: sel!(GPUStartTime)];
+            if ok {
+                let gs: f64 = msg_send![p, GPUStartTime];
+                let ge: f64 = msg_send![p, GPUEndTime];
+                if ge > gs { ge - gs } else { -1.0 }
+            } else {
+                -1.0
+            }
+        }
     }
 
 
@@ -10372,6 +11078,58 @@ impl Runtime {
         true
     }
 
+    /// PHASE28: ONLY the topk3 half of encode_moe_route (selection
+    /// from precomputed logits). Pairs with encode_moe_route_dot2
+    /// so a caller can interpose work (the gpt-oss router-bias add)
+    /// between the dot and the selection. Returns false when the
+    /// route2 path is not active or the shape escapes topk3's
+    /// envelope, so the caller falls back to the stock route.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_moe_route_topk3_only(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        logits_off: Act,
+        ids_off: Act,
+        scales_off: Act,
+        n_expert: usize,
+        hidden: usize,
+        k: usize,
+        norm: bool,
+        scale: f32,
+    ) -> bool {
+        #[repr(C)]
+        struct RouteP {
+            n_expert: u32,
+            hidden: u32,
+            k: u32,
+            norm: u32,
+            scale: f32,
+        }
+        static ROUTE2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let route2 = *ROUTE2.get_or_init(|| std::env::var("UNDERKEEL_ROUTE2").map(|v| v != "0").unwrap_or(true));
+        if !route2 || k == 0 || k > 8 || n_expert == 0 || n_expert > 128 {
+            return false;
+        }
+        let p = RouteP {
+            n_expert: n_expert as u32,
+            hidden: hidden as u32,
+            k: k as u32,
+            norm: u32::from(norm),
+            scale,
+        };
+        let act = self.act.as_ref().expect("act arena");
+        let topk3 = self.moe_topk3_pipeline();
+        enc.set_compute_pipeline_state(&topk3);
+        enc.set_buffer(0, Some(act), logits_off);
+        enc.set_buffer(1, Some(act), ids_off);
+        enc.set_buffer(2, Some(act), scales_off);
+        enc.set_bytes(3, std::mem::size_of::<RouteP>() as u64, &p as *const RouteP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 32, height: 1, depth: 1 },
+        );
+        true
+    }
 
     // ROUND9c (copy-only): strided-x variant of the fused dual
     // gate+up+SiLU indexed kernel for grouped prefill rows: slot =
@@ -10606,6 +11364,115 @@ impl Runtime {
             MTLSize { width: threads as u64, height: 1, depth: 1 },
         );
     }
+    // PHASE26: grouped MXFP4 MoE kernels (gpt-oss Milestone B lever 1).
+    // One dispatch covers all k selected experts of a layer: threadgroup
+    // tg_lin maps to (slot = tg_lin / groups, tg = tg_lin % groups) and
+    // the slot's expert row-block base is eid[slot] * rows * row_bytes
+    // into the stacked expert tensor. The per-row accumulation mirrors
+    // keel's msl_mxfp4 EXACTLY (same block stride-8 lane split, same
+    // simd_sum tree), so per-row results are bit-identical to the plain
+    // per-expert matvecs; geometry (nsg, nr) does not change per-row
+    // math. gateup fuses the gate/up bias adds and the clamped
+    // SwigluOAI activation (the exact silu_mul_oai_g formula); down
+    // fuses the down bias add. Bias adds happen at the same point as
+    // the generic path's separate AddBias ops (on the rounded matvec
+    // output, before activation / combine).
+    fn mxfp4_grp_pipe(&self, rows: usize, cols: usize, nsg: usize, nr: usize, kind: u8) -> ComputePipelineState {
+        let key = (rows, cols, nsg, nr, kind);
+        if let Some(p) = self.keel_mxfp4_grp_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = mxfp4_grp_src(rows, cols, nsg, nr, kind);
+        let name = if kind == 0 { "keel_mxfp4_gateup" } else { "keel_mxfp4_down" };
+        let p = pipe(&self.device, &src, name).expect("mxfp4 grouped pipeline");
+        self.keel_mxfp4_grp_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mxfp4_gateup(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate: &TensorRef,
+        up: &TensorRef,
+        gate_bias: Option<&TensorRef>,
+        up_bias: Option<&TensorRef>,
+        ids: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+    ) -> bool {
+        let (nsg, nr) = mxfp4_grp_geo();
+        if rows % (nsg * nr) != 0 || cols % 32 != 0 || k == 0 || k > 8 {
+            return false;
+        }
+        #[repr(C)]
+        struct GrpP { groups: u32, b0: u32, b1: u32 }
+        let groups = rows / (nsg * nr);
+        let prm = GrpP {
+            groups: groups as u32,
+            b0: gate_bias.is_some() as u32,
+            b1: up_bias.is_some() as u32,
+        };
+        let pipe = self.mxfp4_grp_pipe(rows, cols, nsg, nr, 0);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(arena), gate.off);
+        enc.set_buffer(1, Some(arena), up.off);
+        enc.set_buffer(2, Some(act), x);
+        enc.set_buffer(3, Some(act), y);
+        enc.set_buffer(4, Some(act), ids);
+        enc.set_buffer(5, Some(arena), gate_bias.map(|b| b.off).unwrap_or(0));
+        enc.set_buffer(6, Some(arena), up_bias.map(|b| b.off).unwrap_or(0));
+        enc.set_bytes(7, std::mem::size_of::<GrpP>() as u64, &prm as *const GrpP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: (nsg * 32) as u64, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mxfp4_down(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        down: &TensorRef,
+        down_bias: Option<&TensorRef>,
+        ids: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        k: usize,
+    ) -> bool {
+        let (nsg, nr) = mxfp4_grp_geo();
+        if rows % (nsg * nr) != 0 || cols % 32 != 0 || k == 0 || k > 8 {
+            return false;
+        }
+        #[repr(C)]
+        struct GrpP { groups: u32, b0: u32, b1: u32 }
+        let groups = rows / (nsg * nr);
+        let prm = GrpP { groups: groups as u32, b0: down_bias.is_some() as u32, b1: 0 };
+        let pipe = self.mxfp4_grp_pipe(rows, cols, nsg, nr, 1);
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(arena), down.off);
+        enc.set_buffer(1, Some(act), x);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_buffer(3, Some(act), ids);
+        enc.set_buffer(4, Some(arena), down_bias.map(|b| b.off).unwrap_or(0));
+        enc.set_bytes(5, std::mem::size_of::<GrpP>() as u64, &prm as *const GrpP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (groups * k) as u64, height: 1, depth: 1 },
+            MTLSize { width: (nsg * 32) as u64, height: 1, depth: 1 },
+        );
+        true
+    }
+
     // ROUND7 (copy-only): indexed-expert variant of the gemma Q6_K v5
     // matvec (ggml geometry, float4 x loads), env UNDERKEEL_Q6V5_IDX=1.
     // Same slot semantics as indexed_expert_msl: slot = tg_lin / groups,
@@ -12463,7 +13330,7 @@ kernel void moe_bcombine_k(
             Fmt::Q6_K if cols % 256 == 0 => (6, (rows * (cols / 256) * 210) as u64),
             _ => return None,
         };
-        let key = (tag, rows, cols, cap.to_bits());
+        let key = (tag, rows, cols, cap.to_bits(), p40_exit_enabled());
         if let Some(p) = self.keel_grp_b_pipes.borrow().get(&key) {
             return Some(p.clone());
         }
@@ -14649,7 +15516,7 @@ mod kv_tests {
         let fr_bytes = unsafe {
             std::slice::from_raw_parts(fr_vec.as_ptr() as *const u8, fr_vec.len() * 4)
         };
-        rt.begin_model(align256(fr_bytes.len() as u64) + 1024, 65536);
+        rt.begin_model(align256(fr_bytes.len() as u64) + 1024, 65536).unwrap();
         let fr_ref = rt.stage(fr_bytes, Fmt::F32, 1, hf as u64);
         rt.finish_staging();
 

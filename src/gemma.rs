@@ -3773,7 +3773,10 @@ fn build_core_graph(m: &GemmaModel, rt: &mut crate::core::Runtime) -> Option<cra
         cfg.vocab * MAX_SPEC_BATCH,
     ];
     let atotal: u64 = slot_floats.iter().map(|f| crate::core::align256((f * 4) as u64)).sum();
-    rt.begin_model(wtotal, atotal);
+    if let Err(e) = rt.begin_model(wtotal, atotal) {
+        eprintln!("underkeel: {e}");
+        return None;
+    }
     // ---- activation slots (sized for MAX_BATCH=64; logits sized for MAX_SPEC_BATCH=8) ----
     let bx = rt.act_alloc((cfg.hidden * 4 * MAX_BATCH) as u64);
     let bh = rt.act_alloc((cfg.hidden * 4 * MAX_BATCH) as u64);

@@ -152,7 +152,7 @@ pub fn run_eval_ppl(
         ));
     }
     let ctx = (ids.len() + 64).max(512);
-    let mut llm = GgufLlm::load_with_kv(model_path, ctx, kv_fmt);
+    let mut llm = GgufLlm::load_with_kv(model_path, ctx, kv_fmt)?;
     llm.reset();
 
     let t0 = std::time::Instant::now();
@@ -227,7 +227,7 @@ pub fn run_eval_kl(
     let eval_seq = &ids[prefix_len..prefix_len + eval_len + 1];
 
     let max_ctx = (need + 64).max(512);
-    let mut llm = GgufLlm::load_with_kv(model_path, max_ctx, KvFmt::F32);
+    let mut llm = GgufLlm::load_with_kv(model_path, max_ctx, KvFmt::F32)?;
 
     // Reference pass: F32 KV + pure-FP32 prefill (`prefill_fp16_mma = false`)
     llm.set_kv_fmt(KvFmt::F32);
