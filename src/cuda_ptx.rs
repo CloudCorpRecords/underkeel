@@ -3335,6 +3335,147 @@ L_am_fin:
 L_am_exit:
     ret;
 }
+
+// =========================================================================
+// GPU Argmax with CPU-exact tie-breaking (OPT5). Single-block 1024-thread
+// reduction over vocab for each token t; writes (u32 idx, f32 val) pairs
+// to out + 8t. The combine is the total order (value desc, index asc)
+// over non-NaN candidates, which is exactly the CPU greedy scan's
+// semantics (strict >, first index wins):
+//   - per-thread state starts at the scan's phantom (-inf, 0): strict >
+//     never fires for a -inf or NaN element, so an all--inf / all-NaN
+//     row resolves to index 0 with value -inf, like the scan;
+//   - a NaN partner never wins (both setp.gt and setp.eq are false);
+//   - setp.eq.f32 treats -0.0 == +0.0 as equal, matching the CPU's IEEE
+//     compare, so signed-zero ties also fall to the smaller index;
+//   - values are only loaded and selected, never operated on, so the
+//     winning value is bit-exact.
+// Grid: (1, batch, 1), Block: (1024, 1, 1)
+// =========================================================================
+.visible .entry argmax_tie_f32(
+    .param .u64 p_logits,
+    .param .u64 p_out,
+    .param .u32 p_vocab
+) {
+    .shared .align 4 .f32 sm_v[32];
+    .shared .align 4 .u32 sm_i[32];
+    .reg .u64 %rd<8>;
+    .reg .u32 %r<12>;
+    .reg .f32 %f<8>;
+    .reg .pred %p<8>;
+
+    ld.param.u64 %rd0, [p_logits];
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r0, [p_vocab];
+
+    mov.u32 %r1, %ctaid.y; // token t
+    mov.u32 %r2, %tid.x;   // 0..1023
+    mul.wide.u32 %rd2, %r1, %r0;
+    shl.b64 %rd2, %rd2, 2;
+    add.u64 %rd0, %rd0, %rd2;
+
+    mov.f32 %f0, 0fFF800000;
+    mov.u32 %r3, 0;
+    mov.u32 %r4, %r2;
+L_at_loop:
+    setp.ge.u32 %p0, %r4, %r0;
+    @%p0 bra L_at_wred;
+    mul.wide.u32 %rd3, %r4, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    setp.gt.f32 %p1, %f1, %f0;
+    selp.f32 %f0, %f1, %f0, %p1;
+    selp.u32 %r3, %r4, %r3, %p1;
+    add.u32 %r4, %r4, 1024;
+    bra L_at_loop;
+
+L_at_wred:
+    shfl.sync.bfly.b32 %f2, %f0, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r5, %r3, 16, 31, 0xffffffff;
+    setp.gt.f32 %p1, %f2, %f0;
+    setp.eq.f32 %p2, %f2, %f0;
+    setp.lt.u32 %p3, %r5, %r3;
+    and.pred %p2, %p2, %p3;
+    or.pred %p1, %p1, %p2;
+    selp.f32 %f0, %f2, %f0, %p1;
+    selp.u32 %r3, %r5, %r3, %p1;
+
+    shfl.sync.bfly.b32 %f2, %f0, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r5, %r3, 8, 31, 0xffffffff;
+    setp.gt.f32 %p1, %f2, %f0;
+    setp.eq.f32 %p2, %f2, %f0;
+    setp.lt.u32 %p3, %r5, %r3;
+    and.pred %p2, %p2, %p3;
+    or.pred %p1, %p1, %p2;
+    selp.f32 %f0, %f2, %f0, %p1;
+    selp.u32 %r3, %r5, %r3, %p1;
+
+    shfl.sync.bfly.b32 %f2, %f0, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r5, %r3, 4, 31, 0xffffffff;
+    setp.gt.f32 %p1, %f2, %f0;
+    setp.eq.f32 %p2, %f2, %f0;
+    setp.lt.u32 %p3, %r5, %r3;
+    and.pred %p2, %p2, %p3;
+    or.pred %p1, %p1, %p2;
+    selp.f32 %f0, %f2, %f0, %p1;
+    selp.u32 %r3, %r5, %r3, %p1;
+
+    shfl.sync.bfly.b32 %f2, %f0, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r5, %r3, 2, 31, 0xffffffff;
+    setp.gt.f32 %p1, %f2, %f0;
+    setp.eq.f32 %p2, %f2, %f0;
+    setp.lt.u32 %p3, %r5, %r3;
+    and.pred %p2, %p2, %p3;
+    or.pred %p1, %p1, %p2;
+    selp.f32 %f0, %f2, %f0, %p1;
+    selp.u32 %r3, %r5, %r3, %p1;
+
+    shfl.sync.bfly.b32 %f2, %f0, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r5, %r3, 1, 31, 0xffffffff;
+    setp.gt.f32 %p1, %f2, %f0;
+    setp.eq.f32 %p2, %f2, %f0;
+    setp.lt.u32 %p3, %r5, %r3;
+    and.pred %p2, %p2, %p3;
+    or.pred %p1, %p1, %p2;
+    selp.f32 %f0, %f2, %f0, %p1;
+    selp.u32 %r3, %r5, %r3, %p1;
+
+    and.b32 %r6, %r2, 31;
+    shr.u32 %r7, %r2, 5;
+    setp.eq.u32 %p2, %r6, 0;
+    @%p2 mul.wide.u32 %rd3, %r7, 4;
+    @%p2 mov.u64 %rd5, sm_v; @%p2 add.u64 %rd5, %rd5, %rd3; @%p2 st.shared.f32 [%rd5], %f0;
+    @%p2 mov.u64 %rd5, sm_i; @%p2 add.u64 %rd5, %rd5, %rd3; @%p2 st.shared.u32 [%rd5], %r3;
+    bar.sync 0;
+
+    setp.ne.u32 %p3, %r2, 0;
+    @%p3 bra L_at_exit;
+    ld.shared.f32 %f0, [sm_v];
+    ld.shared.u32 %r3, [sm_i];
+    mov.u32 %r8, 1;
+L_at_fin:
+    mul.wide.u32 %rd3, %r8, 4;
+    mov.u64 %rd5, sm_v; add.u64 %rd5, %rd5, %rd3; ld.shared.f32 %f2, [%rd5];
+    mov.u64 %rd6, sm_i; add.u64 %rd6, %rd6, %rd3; ld.shared.u32 %r5, [%rd6];
+    setp.gt.f32 %p1, %f2, %f0;
+    setp.eq.f32 %p2, %f2, %f0;
+    setp.lt.u32 %p3, %r5, %r3;
+    and.pred %p2, %p2, %p3;
+    or.pred %p1, %p1, %p2;
+    selp.f32 %f0, %f2, %f0, %p1;
+    selp.u32 %r3, %r5, %r3, %p1;
+    add.u32 %r8, %r8, 1;
+    setp.lt.u32 %p4, %r8, 32;
+    @%p4 bra L_at_fin;
+
+    mul.wide.u32 %rd7, %r1, 8;
+    add.u64 %rd7, %rd1, %rd7;
+    st.global.u32 [%rd7], %r3;
+    add.u64 %rd7, %rd7, 4;
+    st.global.f32 [%rd7], %f0;
+L_at_exit:
+    ret;
+}
 "#;
 
 const PTX_KV_OPS: &str = r#"

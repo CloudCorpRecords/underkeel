@@ -3295,8 +3295,23 @@ impl GgufLlm {
 
     #[cfg(not(target_os = "macos"))]
     fn moe_token(&self) -> u32 {
-        // No GPU-argmax fast path off macOS: copy the logits out and
-        // scan on CPU - the Metal body's own fallback math.
+        // OPT5: GPU argmax over the logits (argmax_tie_f32, whose
+        // combine is the CPU scan's total order, so ties resolve
+        // first-index-wins exactly); only the winning index + its
+        // logit come back (8 B instead of the full vocab copy +
+        // CPU scan). UNDERKEEL_CUDA_GPTOSS_GPUARGMAX=0 restores
+        // the stock copy + scan below, exactly.
+        static GA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ga = *GA.get_or_init(|| {
+            std::env::var("UNDERKEEL_CUDA_GPTOSS_GPUARGMAX").map(|v| v != "0").unwrap_or(true)
+        });
+        if ga {
+            if let Some((idx, _logit)) = self.rt.moe_gpu_argmax(self.graph.logits, self.graph.vocab) {
+                return idx;
+            }
+        }
+        // Stock fallback: copy the logits out and scan on CPU -
+        // the Metal body's own fallback math.
         let logits = self.act_vec(self.graph.logits, self.graph.vocab);
         let mut best_i = 0u32;
         let mut best = f32::NEG_INFINITY;

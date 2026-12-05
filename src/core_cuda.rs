@@ -105,6 +105,7 @@ struct CudaKernels {
     attn_prefill_tiled_hd128: CUfunction,
     embed_lookup: CUfunction,
     argmax_f32: CUfunction,
+    argmax_tie_f32: CUfunction,
     kv_shift_rope: CUfunction,
     set_u32: CUfunction,
     gemm_mma_q4_k: Option<CUfunction>,
@@ -154,6 +155,7 @@ pub struct Runtime {
     grp_sel: Option<CudaBuffer>,
     grp_bias: Option<CudaBuffer>,
     route_prod: Option<CudaBuffer>,
+    argmax_out: std::cell::RefCell<Option<CudaBuffer>>,
     f16_w_buf: std::cell::RefCell<Option<CudaBuffer>>,
     f16_x_buf: std::cell::RefCell<Option<CudaBuffer>>,
 
@@ -342,6 +344,7 @@ impl Runtime {
                     attn_prefill_tiled_hd128: get_kernel(module, "attn_prefill_tiled_hd128")?,
                     embed_lookup: get_kernel(module, "embed_lookup")?,
                     argmax_f32: get_kernel(module, "argmax_f32")?,
+                    argmax_tie_f32: get_kernel(module, "argmax_tie_f32")?,
                     kv_shift_rope: get_kernel(module, "kv_shift_rope")?,
                     set_u32: get_kernel(module, "set_u32")?,
                     gemm_mma_q4_k,
@@ -407,6 +410,7 @@ impl Runtime {
                 grp_sel: None,
                 grp_bias: None,
                 route_prod: None,
+                argmax_out: std::cell::RefCell::new(None),
                 f16_w_buf: std::cell::RefCell::new(None),
                 f16_x_buf: std::cell::RefCell::new(None),
                 decode_graph: None,
@@ -2678,6 +2682,68 @@ impl Runtime {
         }
     }
 
+    /// OPT5: launch the tie-exact argmax (see cuda_ptx.rs
+    /// argmax_tie_f32). Output layout per token t: (u32 idx,
+    /// f32 val) at out_dev_ptr + 8t.
+    fn launch_argmax_tie(&self, logits_act: Act, out_dev_ptr: u64, vocab: usize, batch: usize) -> Result<(), String> {
+        let act_ptr = self.act.as_ref().ok_or("no act")?.ptr;
+        let mut p_logits = act_ptr + logits_act;
+        let mut p_out = out_dev_ptr;
+        let mut p_vocab = vocab as u32;
+        let mut params = [
+            &mut p_logits as *mut _ as *mut c_void,
+            &mut p_out as *mut _ as *mut c_void,
+            &mut p_vocab as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch_kernel(
+                self.kernels.argmax_tie_f32,
+                (1, batch as u32, 1),
+                (1024, 1, 1),
+                0,
+                self.stream,
+                &mut params,
+            )
+        }
+    }
+
+    /// OPT5: greedy winner over a logits row, computed on the GPU
+    /// with the CPU scan's exact tie-breaking (argmax_tie_f32).
+    /// Only 8 bytes come back (winning index + its logit) instead
+    /// of the full vocab row. The readback is the blocking D2H of
+    /// read_act's contract: it orders after the kernel on the
+    /// engine stream. None on any failure; the caller falls back
+    /// to the CPU scan.
+    pub fn moe_gpu_argmax(&self, logits: Act, vocab: usize) -> Option<(u32, f32)> {
+        if vocab == 0 {
+            return None;
+        }
+        self.bind_ctx();
+        let out_ptr = {
+            let mut slot = self.argmax_out.borrow_mut();
+            if slot.as_ref().map(|b| b.len) < Some(8) {
+                *slot = Some(CudaBuffer::alloc(8).ok()?);
+            }
+            slot.as_ref().unwrap().ptr
+        };
+        self.launch_argmax_tie(logits, out_ptr, vocab, 1).ok()?;
+        let mut host = [0u8; 8];
+        unsafe {
+            let rc = (self.api.cuMemcpyDtoH_v2)(
+                host.as_mut_ptr() as *mut c_void,
+                out_ptr,
+                8,
+            );
+            if rc != CUDA_SUCCESS {
+                return None;
+            }
+        }
+        Some((
+            u32::from_le_bytes(host[0..4].try_into().unwrap()),
+            f32::from_le_bytes(host[4..8].try_into().unwrap()),
+        ))
+    }
+
     pub fn encode_token(&mut self, g: &Graph, kv: &KvState, pos: usize) -> Option<Vec<f32>> {
         self.bind_ctx();
         let t0 = Instant::now();
@@ -3692,6 +3758,124 @@ mod tests {
             rt.read_act(output, &mut result);
             let actual: Vec<usize> = result.iter().map(|value| value.to_bits() as usize).collect();
             assert_eq!(actual, winners, "vocab={vocab}");
+        }
+    }
+
+    #[test]
+    fn cuda_argmax_tie_matches_cpu_scan_on_adversarial_rows() {
+        // OPT5: argmax_tie_f32 must reproduce the CPU greedy scan
+        // (strict >, first index wins) exactly -- index and value
+        // bits -- on ties, 1-ulp near-ties, NaN / -inf plateaus
+        // and signed zeros, where a plain max reduction diverges.
+        fn cpu_scan(row: &[f32]) -> (u32, f32) {
+            let mut best_i = 0u32;
+            let mut best = f32::NEG_INFINITY;
+            for (i, &v) in row.iter().enumerate() {
+                if v > best {
+                    best = v;
+                    best_i = i as u32;
+                }
+            }
+            (best_i, best)
+        }
+        let mut rt = Runtime::new().expect("CUDA runtime");
+        rt.begin_model(4096, 4 * 1024 * 1024);
+        let logits = rt.act_alloc((201_088 * 4) as u64);
+        let out = rt.act_alloc(8);
+        let check = |rt: &mut Runtime, row: &[f32], label: &str| {
+            rt.write_act(logits, row);
+            let out_ptr = rt.act.as_ref().unwrap().ptr + out;
+            rt.launch_argmax_tie(logits, out_ptr, row.len(), 1).expect("argmax_tie");
+            rt.sync_stream();
+            let mut host = vec![0.0f32; 2];
+            rt.read_act(out, &mut host);
+            let want = cpu_scan(row);
+            assert_eq!(host[0].to_bits(), want.0, "{label}: index");
+            assert_eq!(host[1].to_bits(), want.1.to_bits(), "{label}: value bits");
+        };
+        let neg = f32::NEG_INFINITY;
+        let nan = f32::NAN;
+        let mut cases: Vec<(String, Vec<f32>)> = Vec::new();
+        for (v, at) in [(4usize, 0usize), (4, 3), (255, 254), (1024, 1023), (1025, 1024), (201_088, 201_087), (201_088, 100_000)] {
+            let mut row = vec![-100.0f32; v];
+            row[at] = -1.0;
+            cases.push((format!("unique v={v} at={at}"), row));
+        }
+        for (v, a, b) in [(1000usize, 5usize, 900usize), (2048, 1023, 1024), (2048, 0, 2047), (201_088, 40_000, 160_000), (3000, 7, 1031)] {
+            let mut row = vec![-100.0f32; v];
+            row[a] = 3.25;
+            row[b] = 3.25;
+            cases.push((format!("tie v={v} {a}/{b}"), row));
+        }
+        {
+            let mut row = vec![-100.0f32; 5000];
+            row[4999] = 1.0;
+            row[2500] = 1.0;
+            row[3] = 1.0;
+            cases.push(("tie3".into(), row));
+        }
+        {
+            let x = 2.5f32;
+            let dn = f32::from_bits(x.to_bits() - 1);
+            let mut r1 = vec![-100.0f32; 4096];
+            r1[2000] = x;
+            r1[100] = dn;
+            cases.push(("ulp hi-late".into(), r1));
+            let mut r2 = vec![-100.0f32; 4096];
+            r2[100] = x;
+            r2[2000] = dn;
+            cases.push(("ulp hi-early".into(), r2));
+        }
+        cases.push(("all -inf".into(), vec![neg; 4096]));
+        cases.push(("all nan".into(), vec![nan; 4096]));
+        cases.push(("all -fltmax".into(), vec![-f32::MAX; 4096]));
+        cases.push(("all equal".into(), vec![7.0f32; 4096]));
+        {
+            let mut row = vec![-100.0f32; 4096];
+            row[0] = nan;
+            row[2048] = 1.0;
+            row[4095] = nan;
+            cases.push(("nan edges".into(), row));
+        }
+        {
+            let mut row = vec![nan; 4096];
+            row[1234] = -50.0;
+            cases.push(("nan sea one finite".into(), row));
+        }
+        {
+            let mut row = vec![neg; 100];
+            row[7] = -0.0;
+            row[3] = 0.0;
+            cases.push(("zeros +-".into(), row));
+        }
+        {
+            let mut row = vec![neg; 100];
+            row[3] = -0.0;
+            row[7] = 0.0;
+            cases.push(("zeros -+".into(), row));
+        }
+        {
+            let mut row = vec![-100.0f32; 3000];
+            row[20] = f32::INFINITY;
+            row[10] = f32::INFINITY;
+            cases.push(("inf tie".into(), row));
+        }
+        cases.push(("one nan".into(), vec![nan]));
+        cases.push(("one -inf".into(), vec![neg]));
+        cases.push(("one val".into(), vec![42.0f32]));
+        {
+            let mut row = vec![0.0f32; 201_088];
+            let mut s = 0x1234_5678u32;
+            for v in row.iter_mut() {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = ((s >> 8) as f32) * (1.0 / 16_777_216.0) - 20.0;
+            }
+            row[999] = 50.0;
+            row[200_000] = 50.0;
+            cases.push(("random + planted tie".into(), row));
+        }
+        for (label, row) in &cases {
+            check(&mut rt, row, label);
         }
     }
 
