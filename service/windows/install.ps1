@@ -2,9 +2,13 @@
 #
 # Registers one named Task Scheduler task (default TreeUnderkeelServer) in
 # the interactive logon session -- the session must own the server because a
-# process started over SSH is reaped when the session ends. The task runs
+# process started over SSH is reaped when the session ends. The task action
+# is wscript.exe running run-hidden.vbs, a windowless shim that launches
 # run-server.cmd (which redirects the server's output to
-# %USERPROFILE%\.underkeel\logs\) at logon, with restart-on-failure
+# %USERPROFILE%\.underkeel\logs\) hidden and waits for it; a plain
+# "cmd.exe /c run-server.cmd" action materializes a visible console window
+# on Windows 11 (inside Windows Terminal when that is the default terminal
+# handler). The task runs at logon, with restart-on-failure
 # (1 minute, 3 attempts) as the KeepAlive analogue. One named supervisor
 # owns the port; consumers probe and adopt, never bind a second instance.
 #
@@ -58,8 +62,9 @@ function Render([string]$Template, [string]$Out) {
 
 $RunCmd = Join-Path $CtlDir "run-server.cmd"
 $CtlCmd = Join-Path $CtlDir "underkeel-server.cmd"
+$ShimVbs = Join-Path $CtlDir "run-hidden.vbs"
 $changed = $false
-foreach ($pair in @(@("$ScriptDir\run-server.cmd", $RunCmd), @("$ScriptDir\underkeel-server.cmd", $CtlCmd))) {
+foreach ($pair in @(@("$ScriptDir\run-server.cmd", $RunCmd), @("$ScriptDir\underkeel-server.cmd", $CtlCmd), @("$ScriptDir\run-hidden.vbs", $ShimVbs))) {
   $tmp = [System.IO.Path]::GetTempFileName()
   Render $pair[0] $tmp
   if ((Test-Path $pair[1]) -and ((Get-FileHash $tmp).Hash -eq (Get-FileHash $pair[1]).Hash)) {
@@ -76,17 +81,21 @@ $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 $actionMatches = $false
 if ($existing) {
   $action = $existing.Actions | Select-Object -First 1
-  if ($action.Execute -match "cmd(\.exe)?$" -and $action.Arguments -match [regex]::Escape($RunCmd)) {
+  if ($action.Execute -match "wscript(\.exe)?$" -and $action.Arguments -match [regex]::Escape($ShimVbs)) {
     $actionMatches = $true
   }
 }
 
+# An install whose task action is the pre-shim "cmd.exe /c run-server.cmd"
+# is not a match: it falls through and is re-registered with the windowless
+# action (the migration path), and the newly rendered shim file makes
+# $changed true as well, so the migration is never skipped as "unchanged".
 if ($existing -and $actionMatches -and -not $changed) {
   Write-Host "task $TaskName`: unchanged -- already installed; the running service was left untouched."
   exit 0
 }
 
-$action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$RunCmd`"" -WorkingDirectory $WorkingDir
+$action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$ShimVbs`"" -WorkingDirectory $WorkingDir
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
