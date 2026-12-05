@@ -4093,7 +4093,7 @@ impl GgufLlm {
             self.rt.write_act(pbscales, &scales_f);
             let mut groups: Vec<(usize, usize, usize)> = Vec::new();
             let rows_used = moe_group_rows(
-                &ids_f, t, topk, n_expert, pidx, pslotrow, peid, &self.rt, &mut groups,
+                &ids_f, t, topk, n_expert, pidx, pslotrow, peid, &self.rt, &mut groups, 0,
             );
             let mut groups_f: Vec<f32> = Vec::with_capacity(groups.len() * 3);
             let mut total_mtiles = 0usize;
