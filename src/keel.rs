@@ -6121,6 +6121,137 @@ pub fn dequant_q4_0_row(row: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Dequantize one GGUF Q2_K row (`cols % 256 == 0`) into `dst[..cols]`.
+/// Block = 84 bytes per 256 elements: scales[16], qs[64], then the f16
+/// super-block scale `d` and min scale `dmin`. Faithful port of ggml's
+/// `dequantize_row_q2_K` (ggml-quants.c): each scales byte packs a
+/// 4-bit scale (low nibble) and a 4-bit min (high nibble) for one
+/// 16-element group; the 2-bit quants of each 128-element half are read
+/// from its 32 qs bytes at shifts 0, 2, 4, 6 (low 16 bytes, then high
+/// 16 bytes, per shift step).
+pub fn dequant_q2k_row(row: &[u8], dst: &mut [f32]) {
+    let nb = dst.len() / 256;
+    for b in 0..nb {
+        let blk = &row[b * 84..(b + 1) * 84];
+        let scales = &blk[0..16];
+        let qs = &blk[16..80];
+        let d = f16_bits_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+        let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+        let out = &mut dst[b * 256..(b + 1) * 256];
+        let mut is = 0usize;
+        let mut y = 0usize;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            let mut shift = 0u32;
+            for _j in 0..4 {
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0xF) as f32;
+                let ml = dmin * (sc >> 4) as f32;
+                for l in 0..16 {
+                    out[y] = dl * ((q[l] >> shift) & 3) as f32 - ml;
+                    y += 1;
+                }
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0xF) as f32;
+                let ml = dmin * (sc >> 4) as f32;
+                for l in 0..16 {
+                    out[y] = dl * ((q[l + 16] >> shift) & 3) as f32 - ml;
+                    y += 1;
+                }
+                shift += 2;
+            }
+        }
+    }
+}
+
+/// Dequantize one GGUF Q3_K row (`cols % 256 == 0`) into `dst[..cols]`.
+/// Block = 110 bytes per 256 elements: hmask[32], qs[64], scales[12],
+/// then the f16 super-block scale `d`. Faithful port of ggml's
+/// `dequantize_row_q3_K` (ggml-quants.c): the 12 scale bytes unpack
+/// into 16 6-bit scales through the u32 aux shuffle below (the last 4
+/// bytes carry the high 2 bits of every scale); each element is
+/// `d * (scale - 32) * (q2 - (hmask_bit ? 0 : 4))`, where the hmask
+/// bit for element e is bit (e / 32) of hmask[e % 32] — the mask
+/// counter `m` therefore runs 1, 2, 4, ..., 128 across BOTH halves
+/// against the same 32 hmask bytes.
+pub fn dequant_q3k_row(row: &[u8], dst: &mut [f32]) {
+    const KMASK1: u32 = 0x03030303;
+    const KMASK2: u32 = 0x0f0f0f0f;
+    let nb = dst.len() / 256;
+    for b in 0..nb {
+        let blk = &row[b * 110..(b + 1) * 110];
+        let hmask = &blk[0..32];
+        let qs = &blk[32..96];
+        let d_all = f16_bits_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+        let mut aux = [0u32; 4];
+        for t in 0..3 {
+            aux[t] = u32::from_le_bytes([
+                blk[96 + 4 * t],
+                blk[97 + 4 * t],
+                blk[98 + 4 * t],
+                blk[99 + 4 * t],
+            ]);
+        }
+        let tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+        aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+        aux[0] = (aux[0] & KMASK2) | (((tmp >> 0) & KMASK1) << 4);
+        aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+        let mut scales = [0u8; 16];
+        for t in 0..4 {
+            scales[4 * t..4 * t + 4].copy_from_slice(&aux[t].to_le_bytes());
+        }
+        let out = &mut dst[b * 256..(b + 1) * 256];
+        let mut is = 0usize;
+        let mut m: u8 = 1;
+        let mut y = 0usize;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            let mut shift = 0u32;
+            for _j in 0..4 {
+                let dl = d_all * (scales[is] as i8 as f32 - 32.0);
+                is += 1;
+                for l in 0..16 {
+                    let sub = if hmask[l] & m != 0 { 0 } else { 4 };
+                    out[y] = dl * (((q[l] >> shift) & 3) as i32 - sub) as f32;
+                    y += 1;
+                }
+                let dl = d_all * (scales[is] as i8 as f32 - 32.0);
+                is += 1;
+                for l in 0..16 {
+                    let sub = if hmask[l + 16] & m != 0 { 0 } else { 4 };
+                    out[y] = dl * (((q[l + 16] >> shift) & 3) as i32 - sub) as f32;
+                    y += 1;
+                }
+                shift += 2;
+                m = m.wrapping_shl(1);
+            }
+        }
+    }
+}
+
+/// Dequantize one GGUF Q8_1 row (`cols % 32 == 0`) into `dst[..cols]`.
+/// Block = 36 bytes per 32 elements: f16 scale `d`, f16 sum `s`, then
+/// 32 int8 quants. ggml master has no `dequantize_row_q8_1` (the
+/// declaration in ggml-quants.h is commented out — Q8_1 is an
+/// activation-side quant); the dequant semantics are the block
+/// semantics, identical to the historical ggml body: `y = d * qs`.
+/// The `s` field (d * sum(qs)) is a dot-product accelerator and is
+/// deliberately not read here.
+pub fn dequant_q8_1_row(row: &[u8], dst: &mut [f32]) {
+    let nb = dst.len() / 32;
+    for b in 0..nb {
+        let blk = &row[b * 36..(b + 1) * 36];
+        let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for i in 0..32 {
+            out[i] = d * (blk[4 + i] as i8) as f32;
+        }
+    }
+}
+
 /// The GGUF Q4_K Keel program: a single block_q4_K matvec.
 pub fn q4k_matvec_program() -> KernelProgram {
     KernelBuilder::new("q4k_matvec")
@@ -6868,6 +6999,172 @@ mod tests {
         let w2: Vec<i8> = (0..rows * cols).map(|_| (next() % 3) as i8 - 1).collect();
         let x: Vec<f32> = (0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02).collect();
         (w, w2, x)
+    }
+
+    // Q4-D prep: Q2_K / Q3_K / Q8_1 CPU row dequantizers, verified
+    // against an independent Python port of ggml's dequantize
+    // (~/workspace/qwen4-trial/dequant_ref.py; vectors generated by
+    // that script, expected outputs as f32 bit patterns). Cases cover
+    // zero scales, sub-block min/scale packing extremes, hmask sign
+    // bits, subnormal/zero/negative f16 scales, and one encoder-made
+    // block per format (ggml ref quantizer port).
+    include!("keel_dequant_test_vectors.rs");
+
+    fn check_dequant_cases(
+        cases: &[(&str, &[u8], &[u32])],
+        block_bytes: usize,
+        elems: usize,
+        dequant: fn(&[u8], &mut [f32]),
+    ) {
+        for (name, block, expected) in cases {
+            assert_eq!(block.len(), block_bytes, "case {name}: block size");
+            assert_eq!(expected.len(), elems, "case {name}: output size");
+            let mut out = vec![0f32; elems];
+            dequant(block, &mut out);
+            for (i, (&got, &want)) in out.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    want,
+                    "case {name} elem {i}: got {got} (bits {:#010x}), want bits {want:#010x}",
+                    got.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dequant_q2k_matches_ggml_reference() {
+        check_dequant_cases(Q2K_CASES, 84, 256, dequant_q2k_row);
+        // two-block row: block independence (offsets must not leak)
+        let mut row = Vec::new();
+        row.extend_from_slice(Q2K_CASES[0].1);
+        row.extend_from_slice(Q2K_CASES[3].1);
+        let mut out = vec![0f32; 512];
+        dequant_q2k_row(&row, &mut out);
+        for i in 0..256 {
+            assert_eq!(out[i].to_bits(), Q2K_CASES[0].2[i], "block0[{i}]");
+            assert_eq!(out[256 + i].to_bits(), Q2K_CASES[3].2[i], "block1[{i}]");
+        }
+    }
+
+    #[test]
+    fn dequant_q3k_matches_ggml_reference() {
+        check_dequant_cases(Q3K_CASES, 110, 256, dequant_q3k_row);
+        let mut row = Vec::new();
+        row.extend_from_slice(Q3K_CASES[0].1);
+        row.extend_from_slice(Q3K_CASES[2].1);
+        let mut out = vec![0f32; 512];
+        dequant_q3k_row(&row, &mut out);
+        for i in 0..256 {
+            assert_eq!(out[i].to_bits(), Q3K_CASES[0].2[i], "block0[{i}]");
+            assert_eq!(out[256 + i].to_bits(), Q3K_CASES[2].2[i], "block1[{i}]");
+        }
+    }
+
+    /// Faithful port of ggml's quantize_row_q8_1_ref for one 32-block
+    /// (the TQ1_0 test in gguf_llm.rs uses the same in-test-port pattern).
+    fn quantize_q8_1_ref_block(x: &[f32; 32]) -> [u8; 36] {
+        let amax = x.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let mut out = [0u8; 36];
+        out[0..2].copy_from_slice(&f32_to_f16_bits(d));
+        let mut sum: i32 = 0;
+        let mut qs = [0i8; 32];
+        for j in 0..16 {
+            qs[j] = (x[j] * id).round() as i8;
+            qs[16 + j] = (x[16 + j] * id).round() as i8;
+            sum += qs[j] as i32 + qs[16 + j] as i32;
+        }
+        out[2..4].copy_from_slice(&f32_to_f16_bits(sum as f32 * d));
+        for j in 0..32 {
+            out[4 + j] = qs[j] as u8;
+        }
+        out
+    }
+
+    fn f32_to_f16_bits(v: f32) -> [u8; 2] {
+        // Round-to-nearest-even f32 -> f16, via the f32 bit layout.
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 112;
+        let frac = bits & 0x7FFFFF;
+        let h: u16 = if exp >= 31 {
+            sign | 0x7C00
+        } else if exp <= 0 {
+            if exp < -10 {
+                sign
+            } else {
+                let m = frac | 0x800000;
+                let shift = 14 - exp;
+                let mut h = (m >> shift) as u16;
+                let rem = m & ((1u32 << shift) - 1);
+                let half = 1u32 << (shift - 1);
+                if rem > half || (rem == half && h & 1 == 1) {
+                    h += 1;
+                }
+                sign | h
+            }
+        } else {
+            let mut h = ((exp as u32) << 10) | (frac >> 13);
+            let rem = frac & 0x1FFF;
+            if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
+                h += 1;
+            }
+            sign | (h as u16)
+        };
+        h.to_le_bytes()
+    }
+
+    #[test]
+    fn dequant_q8_1_matches_ggml_reference() {
+        check_dequant_cases(Q8_1_CASES, 36, 32, dequant_q8_1_row);
+    }
+
+    #[test]
+    fn dequant_q8_1_quantize_roundtrip() {
+        // Exact case: values that are exact multiples of the block
+        // scale (amax = 127 * 0.25, so d = 0.25 exactly in f16) must
+        // round-trip bit-exactly.
+        let mut x = [0f32; 32];
+        x[0] = 31.75; // amax -> qs 127
+        x[1] = -31.75;
+        for (i, v) in x.iter_mut().enumerate().skip(2) {
+            *v = ((i * 37 % 61) as f32 - 30.0) * 0.25;
+        }
+        let block = quantize_q8_1_ref_block(&x);
+        let mut out = [0f32; 32];
+        dequant_q8_1_row(&block, &mut out);
+        for i in 0..32 {
+            assert_eq!(out[i], x[i], "exact roundtrip[{i}]");
+        }
+        // Bounded case: arbitrary values reconstruct within one stored
+        // scale step (half-step rounding + f16 scale error), checked
+        // against the d the block actually stores.
+        let mut state = 0x1B2C3D4Eu32;
+        let mut rnd = move || {
+            state = state.wrapping_mul(1103515245).wrapping_add(12345);
+            ((state >> 8) & 0xFFFF) as f32 / 65535.0
+        };
+        for _ in 0..16 {
+            let mut v = [0f32; 32];
+            for e in v.iter_mut() {
+                *e = rnd() * 8.0 - 4.0;
+            }
+            v[0] = 4.0; // pin amax away from 0
+            let block = quantize_q8_1_ref_block(&v);
+            let d = f16_bits_to_f32(u16::from_le_bytes([block[0], block[1]]));
+            let mut out = [0f32; 32];
+            dequant_q8_1_row(&block, &mut out);
+            for i in 0..32 {
+                assert!(
+                    (out[i] - v[i]).abs() <= d,
+                    "bounded roundtrip[{i}]: src {} got {} (d {d})",
+                    v[i],
+                    out[i]
+                );
+            }
+        }
     }
 
     // ROUND8 (copy-only): isolated streaming-rate bench for the plain

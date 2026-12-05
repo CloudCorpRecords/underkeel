@@ -55,6 +55,14 @@ enum Backend {
         cache: GemmaCache,
         cached_tokens: Vec<u32>,
     },
+    /// Q4-B/C: qwen4exp runs on the platform-independent f32 forward
+    /// driver (crate::qwen4_fwd) — verified against an independent
+    /// reference on synthetic fixtures; the device graph wiring is the
+    /// staged follow-on (see QWEN4-BC-FORWARD.md).
+    Qwen4 {
+        model: crate::qwen4_fwd::Qwen4Model,
+        cached_tokens: Vec<u32>,
+    },
 }
 
 pub struct UnderkeelEngine {
@@ -87,6 +95,44 @@ impl UnderkeelEngine {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown")
             .to_string();
+        if arch == "qwen4exp" {
+            // Q4-A loader admission + Q4-B/C forward driver: the
+            // (possibly split) file is fully parsed and every tensor
+            // accounted for, then the f32 forward driver
+            // (crate::qwen4_fwd) takes it. If the driver refuses (a
+            // named structural gap or a weight dtype with no CPU row
+            // dequantizer), the error carries the Q4-A admission report
+            // plus the driver's exact refusal — never a generic
+            // unsupported-architecture message.
+            let model = crate::gguf_llm::GgufModel::open(p)?;
+            let plan = crate::qwen4::build_plan(&model.hdr).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+            })?;
+            match crate::qwen4_fwd::Qwen4Model::load(p) {
+                Ok(qm) => {
+                    let tokenizer = Tokenizer::from_gguf(p)?;
+                    return Ok(Self {
+                        model_name: model_name.to_string(),
+                        model_path: p.to_path_buf(),
+                        arch,
+                        weight_bytes: plan.total_bytes - plan.unsupported_bytes,
+                        max_ctx: max_ctx.max(256),
+                        kv_fmt: KvFmt::F32,
+                        tokenizer,
+                        backend: Backend::Qwen4 { model: qm, cached_tokens: Vec::new() },
+                    });
+                }
+                Err(e) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        format!(
+                            "{}\nForward driver (Q4-B/C) refused this file: {e}",
+                            crate::qwen4::admission_message(&plan)
+                        ),
+                    ));
+                }
+            }
+        }
         if arch != "gemma4" {
             let has_attn = hdr.tensor("blk.0.attn_q.weight").is_some()
                 || hdr.tensor("blk.0.attn_qkv.weight").is_some();
@@ -160,6 +206,7 @@ impl UnderkeelEngine {
         match &mut self.backend {
             Backend::Standard(llm) => Some(llm),
             Backend::Gemma4 { .. } => None,
+            Backend::Qwen4 { .. } => None,
         }
     }
 
@@ -173,6 +220,7 @@ impl UnderkeelEngine {
         match &self.backend {
             Backend::Standard(llm) => llm.kv_shifts,
             Backend::Gemma4 { .. } => 0,
+            Backend::Qwen4 { .. } => 0,
         }
     }
 
@@ -180,6 +228,7 @@ impl UnderkeelEngine {
         match &self.backend {
             Backend::Standard(llm) => llm.pos,
             Backend::Gemma4 { cache, .. } => cache.len,
+            Backend::Qwen4 { model, .. } => model.pos(),
         }
     }
 
@@ -187,6 +236,7 @@ impl UnderkeelEngine {
         match &self.backend {
             Backend::Standard(llm) => llm.last_prefix_hits,
             Backend::Gemma4 { .. } => 0,
+            Backend::Qwen4 { .. } => 0,
         }
     }
 
@@ -212,6 +262,10 @@ impl UnderkeelEngine {
             Backend::Standard(llm) => llm.reset(),
             Backend::Gemma4 { cache, cached_tokens, .. } => {
                 cache.len = 0;
+                cached_tokens.clear();
+            }
+            Backend::Qwen4 { model, cached_tokens } => {
+                model.reset();
                 cached_tokens.clear();
             }
         }
@@ -433,6 +487,104 @@ impl UnderkeelEngine {
                         break;
                     };
                     cached_tokens.push(cur);
+                    if stop_ids.contains(&pred) {
+                        finish_reason = "stop".to_string();
+                        break;
+                    }
+                    gen_count += 1;
+                    history.push(pred);
+                    cur = pred;
+                    let piece = decoder.push(&self.tokenizer, pred, true);
+                    if !piece.is_empty() {
+                        full_text.push_str(&piece);
+                        if !opts.stop_strings.is_empty()
+                            && opts.stop_strings.iter().any(|s| !s.is_empty() && full_text.ends_with(s))
+                        {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                        if !on_text(&piece) {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                    }
+                    if json_fsm.as_ref().map(|f| f.is_done()).unwrap_or(false) {
+                        finish_reason = "stop".to_string();
+                        break;
+                    }
+                }
+                let tail = decoder.flush();
+                if !tail.is_empty() {
+                    full_text.push_str(&tail);
+                    let _ = on_text(&tail);
+                }
+                let decode_s = t1.elapsed().as_secs_f64();
+                StreamReport {
+                    prompt_tokens: prompt_ids.len(),
+                    generated_tokens: gen_count,
+                    prefix_hits: lcp,
+                    prefill_s,
+                    decode_s,
+                    text: full_text,
+                    finish_reason,
+                    compacted: false,
+                    kv_shifts: 0,
+                }
+            }
+            Backend::Qwen4 { model, cached_tokens } => {
+                // The recurrent state cannot rewind: a prompt that does
+                // not extend the cached token stream forces a reset and
+                // a full replay of the prompt prefix.
+                let want = &prompt_ids[..prompt_ids.len().saturating_sub(1)];
+                let mut lcp = cached_tokens
+                    .iter()
+                    .zip(want.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if lcp < cached_tokens.len() {
+                    model.reset();
+                    cached_tokens.clear();
+                    lcp = 0;
+                }
+                let t0 = std::time::Instant::now();
+                let mut feed_failed = false;
+                for &t in &want[lcp..] {
+                    if model.forward_token(t).is_err() {
+                        feed_failed = true;
+                        break;
+                    }
+                    cached_tokens.push(t);
+                }
+                let prefill_s = t0.elapsed().as_secs_f64();
+
+                let t1 = std::time::Instant::now();
+                let mut cur = *prompt_ids.last().unwrap_or(&2);
+                let mut history = prompt_ids.to_vec();
+                let mut gen_count = 0usize;
+                let mut sampler = Sampler::new(opts.sampling.clone());
+                let greedy = opts.sampling.is_greedy();
+                let json_vocab = if opts.json_mode { Some(self.tokenizer.decoded_vocab_bytes()) } else { None };
+                let mut json_fsm = if opts.json_mode { Some(crate::sampler::JsonConstraint::new()) } else { None };
+
+                while !feed_failed && gen_count < opts.max_tokens {
+                    let logits = match model.forward_token(cur) {
+                        Ok(l) => l.to_vec(),
+                        Err(_) => break,
+                    };
+                    cached_tokens.push(cur);
+                    let pred = if let (Some(vb), Some(ref mut fsm)) = (json_vocab.as_ref(), &mut json_fsm) {
+                        let id = sampler.sample_with_filter(&logits, &history, |cand| {
+                            vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
+                        });
+                        if let Some(bytes) = vb.get(id as usize) {
+                            fsm.advance(bytes);
+                        }
+                        id
+                    } else if greedy {
+                        crate::sampler::argmax(&logits)
+                    } else {
+                        sampler.sample(&logits, &history)
+                    };
                     if stop_ids.contains(&pred) {
                         finish_reason = "stop".to_string();
                         break;
@@ -1547,7 +1699,7 @@ impl UnderkeelEngine {
                 }
                 (st.prefill_s, st.decode_s, st.tokens.len())
             }
-            Backend::Gemma4 { .. } => {
+            Backend::Gemma4 { .. } | Backend::Qwen4 { .. } => {
                 let opts = GenerateOptions {
                     max_tokens: gen,
                     sampling: SamplingParams::greedy(),
