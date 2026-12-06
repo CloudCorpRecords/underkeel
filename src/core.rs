@@ -982,6 +982,27 @@ impl KvFmt {
         }
         KvFmt::F32
     }
+
+    /// The KV format explicitly requested via env, if any: `Some` only
+    /// when UNDERKEEL_KV/LLM_KV is set and parses, or LLM_KV_F16 asks for
+    /// f16. `from_env` deliberately collapses "no request" and "f32
+    /// requested" into the same F32 value; callers that treat an explicit
+    /// f32 as a hard requirement (the exact reference regime) need the
+    /// distinction this preserves.
+    pub fn from_env_explicit() -> Option<Self> {
+        if let Ok(v) = std::env::var("UNDERKEEL_KV").or_else(|_| std::env::var("LLM_KV")) {
+            if let Some(f) = Self::parse(&v) {
+                return Some(f);
+            }
+        }
+        if std::env::var("LLM_KV_F16")
+            .map(|v| v != "0" && v != "off" && v != "false")
+            .unwrap_or(false)
+        {
+            return Some(KvFmt::F16);
+        }
+        None
+    }
 }
 
 /// Per-cache GPU KV state owned by the core path. The buffer holds all

@@ -3665,9 +3665,26 @@ fn gemma_graph_decode_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("UNDERKEEL_GEMMA_GRAPH_DECODE").map(|v| v != "0").unwrap_or(true))
 }
 
-fn core_kv_f16_enabled() -> bool {
-    std::env::var("GEMMA_CORE_KV_F16").map(|v| v == "1").unwrap_or(false)
-        || crate::core::KvFmt::from_env() == crate::core::KvFmt::F16
+pub(crate) fn core_kv_f16_enabled() -> bool {
+    // GEMMA_CORE_KV_F16, when set, is authoritative (1 = f16, anything
+    // else = f32): the exact opt-out that restores the reference regime.
+    if let Ok(v) = std::env::var("GEMMA_CORE_KV_F16") {
+        return v == "1";
+    }
+    match crate::core::KvFmt::from_env_explicit() {
+        // An explicit f32 request is the exact reference; honor it exactly.
+        Some(crate::core::KvFmt::F32) => false,
+        // f16 requested, or q8_0 requested: the core does not store q8_0
+        // yet, and f16 is the widest format it honors. It is strictly
+        // smaller and faster than the old silent f32 fallback a q8_0
+        // request used to land on.
+        Some(_) => true,
+        // No request at all: default to f16, matching llama.cpp. The old
+        // default silently ran f32, the largest and slowest format, and
+        // cost a measured ~2% of decode at every depth on Gemma-4-12B
+        // (2026-12-06 A/B, RAZER-GEMMA4-KV-DEFAULT-2026-12-06).
+        None => true,
+    }
 }
 
 /// DIAGNOSTIC sequence (2026-11-30): stacked-row matvecs in the core

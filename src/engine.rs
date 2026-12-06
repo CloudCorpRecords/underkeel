@@ -328,7 +328,15 @@ impl UnderkeelEngine {
             let m = GemmaModel::load(p.to_str().unwrap_or(""));
             let cache = GemmaCache::with_max_ctx(m.cfg.layers, max_ctx);
             let wb = std::fs::metadata(p).map(|md| md.len()).unwrap_or(0);
-            let gfmt = if kv_fmt == KvFmt::F16 { KvFmt::F16 } else { KvFmt::F32 };
+            // Report the format the core will actually run (its own
+            // selection predicate), not the clamped request: with the
+            // f16-by-default core, reporting from the request alone
+            // mislabels live f16 caches as f32.
+            let gfmt = if crate::gemma::core_kv_f16_enabled() {
+                KvFmt::F16
+            } else {
+                KvFmt::F32
+            };
             (
                 Backend::Gemma4 {
                     model: m,
