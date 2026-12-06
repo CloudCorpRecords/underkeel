@@ -152,7 +152,7 @@ fn bf16_to_f32(h: u16) -> f32 {
 }
 
 /// Dequantize a byte slice holding whole rows of `row_len` elements.
-fn dequant_bytes_rows(
+pub(crate) fn dequant_bytes_rows(
     bytes: &[u8],
     dtype: u32,
     row_len: usize,

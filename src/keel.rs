@@ -70,6 +70,11 @@ pub enum Stage {
     /// GGUF Q8_0 matvec: y = W x, W in raw GGUF block_q8_0 layout
     /// (34 bytes per 32 elements: f16 d, 32 int8 quants).
     Q8_0MatVec,
+    /// GGUF Q2_K matvec: y = W x, W in raw GGUF block_q2_K layout
+    /// (84 bytes per 256 elements: 16 packed scale/min bytes, 64
+    /// 2-bit quant bytes, f16 d, f16 dmin). The low-bit K-quant
+    /// format (expert stacks in Q2_K-class files).
+    Q2KMatVec,
     /// GGUF MXFP4 matvec: y = W x, W in raw GGUF block_mxfp4 layout
     /// (17 bytes per 32 elements: 1 E8M0 scale byte, then 16 packed
     /// FP4 nibble bytes; elements 0..15 are the low nibbles, elements
@@ -154,6 +159,9 @@ impl KernelBuilder {
                 | Stage::Q4KMatVec
                 | Stage::Q5KMatVec
                 | Stage::Q8_0MatVec
+
+                | Stage::Q2KMatVec
+
                 | Stage::Mxfp4MatVec
                 | Stage::F16MatVec
                 | Stage::BF16MatVec
@@ -179,6 +187,9 @@ impl KernelBuilder {
                 | Stage::Q4KMatVec
                 | Stage::Q5KMatVec
                 | Stage::Q8_0MatVec
+
+                | Stage::Q2KMatVec
+
                 | Stage::Mxfp4MatVec
                 | Stage::F16MatVec
                 | Stage::BF16MatVec
@@ -207,6 +218,9 @@ impl KernelBuilder {
                         | Stage::Q4KMatVec
                         | Stage::Q5KMatVec
                         | Stage::Q8_0MatVec
+
+                        | Stage::Q2KMatVec
+
                         | Stage::Mxfp4MatVec
                         | Stage::F16MatVec
                         | Stage::BF16MatVec
@@ -320,6 +334,7 @@ impl KernelProgram {
                 Stage::Q4KMatVec => "q4k_matvec(gguf-block256)".to_string(),
                 Stage::Q5KMatVec => "q5k_matvec(gguf-block256)".to_string(),
                 Stage::Q8_0MatVec => "q8_0_matvec(gguf-block32)".to_string(),
+                Stage::Q2KMatVec => "q2k_matvec(gguf-block256)".to_string(),
                 Stage::Mxfp4MatVec => "mxfp4_matvec(gguf-block32)".to_string(),
                 Stage::F16MatVec => "f16_matvec".to_string(),
                 Stage::BF16MatVec => "bf16_matvec".to_string(),
@@ -612,6 +627,71 @@ impl KernelProgram {
     }
 
     /// CPU reference for GGUF MXFP4 (17 bytes per 32 elements).
+    /// CPU reference for a program whose matvec stage is Q2KMatVec:
+    /// GGUF Q2_K dequantize-and-dot, one row at a time, with the
+    /// optional RmsNorm stage applied first (same contract as
+    /// `run_cpu_q8_0`). `packed` is the raw GGUF block stream
+    /// (rows * (cols/256) * 84 bytes). The row dequantizer is the
+    /// ggml-verified `dequant_q2k_row`; the generated MSL kernel is
+    /// written independently from the same block spec.
+    pub fn run_cpu_q2k(
+        &self,
+        x_in: &[f32],
+        norm_w: Option<&[f32]>,
+        packed: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if !self.stages.iter().any(|s| matches!(s, Stage::Q2KMatVec)) {
+            return Err(KeelError::BadStageOrder(
+                "run_cpu_q2k needs a Q2KMatVec stage".into(),
+            ));
+        }
+        if rows == 0 || cols == 0 || cols % 256 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "q2k needs rows > 0 and cols % 256 == 0, got rows={rows} cols={cols}"
+            )));
+        }
+        if x_in.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!(
+                "x len {} != cols {}",
+                x_in.len(),
+                cols
+            )));
+        }
+        let row_bytes = (cols / 256) * 84;
+        if packed.len() != rows * row_bytes {
+            return Err(KeelError::ShapeMismatch(format!(
+                "packed len {} != rows*row_bytes {}",
+                packed.len(),
+                rows * row_bytes
+            )));
+        }
+        let normed: Vec<f32>;
+        let x: &[f32] = match self.eps() {
+            Some(eps) => {
+                let w = norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+                if w.len() != cols {
+                    return Err(KeelError::ShapeMismatch("norm_w len != cols".into()));
+                }
+                normed = kernels::rmsnorm(x_in, w, eps);
+                &normed
+            }
+            None => x_in,
+        };
+        let mut y = vec![0f32; rows];
+        let mut rowbuf = vec![0f32; cols];
+        for row in 0..rows {
+            dequant_q2k_row(&packed[row * row_bytes..(row + 1) * row_bytes], &mut rowbuf);
+            let mut acc = 0f32;
+            for j in 0..cols {
+                acc += rowbuf[j] * x[j];
+            }
+            y[row] = acc;
+        }
+        Ok(y)
+    }
+
     pub fn run_cpu_mxfp4(
         &self,
         x: &[f32],
@@ -4005,6 +4085,179 @@ kernel void {fn_name}(
         )
     }
 
+    /// Lower a Q2KMatVec program (GGUF block_q2_K, 84 bytes per 256
+    /// elements: 16 packed scale/min bytes, 64 2-bit quant bytes,
+    /// f16 d, f16 dmin) to a statically specialized Metal kernel.
+    /// Geometry: 4 simdgroups x 1 row = 4 rows/TG; each lane owns 8
+    /// consecutive elements of every 256-block, which is exactly one
+    /// (scale, min, shift) group in ggml's dequantize_row_q2_K walk,
+    /// so a lane's partial is dl * sum(q_i * x_i) - ml * sum(x_i).
+    /// Correctness-grade. Dispatch: `q2k_grid(rows)`.
+    pub fn msl_q2k(&self, rows: usize, cols: usize) -> String {
+        assert!(cols % 256 == 0, "q2k cols must be a multiple of 256");
+        assert!(rows > 0, "q2k rows must be > 0");
+        assert!(self.eps().is_none(), "msl_q2k does not yet lower RmsNorm");
+        let nb = cols / 256;
+        let row_bytes = nb * 84;
+        let fn_name = format!("keel_{}_q2k", self.name);
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q2_K v1: 4 simdgroups x 1 row (4 rows/TG); each lane owns 8
+// consecutive elements per 256-block (a single scale group).
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint row = tg * 4u + sg;
+    const uint rr = min(row, {rows}u - 1u);
+    device const uchar* rp = w + ulong(rr) * {row_bytes}ul;
+    const uint e0 = lane * 8u;
+    const uint hf = e0 >> 7u;
+    const uint rem = e0 & 127u;
+    const uint jj = rem >> 5u;
+    const uint grp = (rem >> 4u) & 1u;
+    const uint ll = rem & 15u;
+    const uint sc_idx = hf * 8u + jj * 2u + grp;
+    const uint shift = jj * 2u;
+    const uint qoff = 16u + hf * 32u + grp * 16u + ll;
+    float sum = 0.0f;
+    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = rp + ulong(b) * 84ul;
+        float d = float(*(device const half*)(blk + 80u));
+        float dmin = float(*(device const half*)(blk + 82u));
+        const uint sc = blk[sc_idx];
+        const float dl = d * float(sc & 0xFu);
+        const float ml = dmin * float(sc >> 4u);
+        device const uchar* qb = blk + qoff;
+        device const float* xb = x + b * 256u + e0;
+        float4 x0 = *(device const float4*)(xb);
+        float4 x1 = *(device const float4*)(xb + 4u);
+        float qd = float((qb[0] >> shift) & 3u) * x0.x + float((qb[1] >> shift) & 3u) * x0.y
+                 + float((qb[2] >> shift) & 3u) * x0.z + float((qb[3] >> shift) & 3u) * x0.w
+                 + float((qb[4] >> shift) & 3u) * x1.x + float((qb[5] >> shift) & 3u) * x1.y
+                 + float((qb[6] >> shift) & 3u) * x1.z + float((qb[7] >> shift) & 3u) * x1.w;
+        float xs = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+        sum += dl * qd - ml * xs;
+    }}
+    const float t = simd_sum(sum);
+    if (lane == 0u && row < {rows}u) y[row] = t;
+}}
+"#
+        )
+    }
+
+    /// Lower an F32MatVec program (dense f32 row-major weights) to a
+    /// statically specialized Metal kernel. Same geometry as Q8_0:
+    /// 4 simdgroups x 4 rows = 16 rows/TG, 4 lanes per 32-element
+    /// block (8 blocks per simdgroup/iter), float4 weight loads.
+    /// Dispatch: `f32_grid(rows)`.
+    pub fn msl_f32(&self, rows: usize, cols: usize) -> String {
+        assert!(rows > 0, "f32 rows must be > 0");
+        assert!(self.eps().is_none(), "msl_f32 does not yet lower RmsNorm");
+        if cols % 32 != 0 {
+            // Narrow tensors (small ranks, gates) take the scalar
+            // variant: one thread per row, sequential dot. The
+            // wide path below stays the fast path; the choice is
+            // a shape rule of the lowering, not a model rule.
+            let fn_name = format!("keel_{}_f32s", self.name);
+            return format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(device const float* w [[buffer(0)]],
+                       device const float* x [[buffer(1)]],
+                       device float* y [[buffer(2)]],
+                       uint row [[thread_position_in_grid]]) {{
+    if (row >= {rows}u) return;
+    device const float* wr = w + (ulong)row * {cols}u;
+    float acc = 0.0f;
+    for (uint j = 0; j < {cols}u; j++) acc += wr[j] * x[j];
+    y[row] = acc;
+}}
+"#
+            );
+        }
+        let nb = cols / 32;
+        let nsg = 4usize;
+        let nr = 4usize;
+        let fn_name = format!("keel_{}_f32", self.name);
+        let exact_rows = rows % 16 == 0;
+
+        let mut row_body = String::new();
+        let mut s_write = String::new();
+        for r in 0..nr {
+            let rb_expr = if exact_rows {
+                format!("device const float* rb = blk + {}ul;", r * cols)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const float* rb = w + ulong(rr_{r}) * {cols}ul + ulong(b) * 32ul;",
+                    rows - 1
+                )
+            };
+            row_body.push_str(&format!(
+                r#"        {{
+            {rb_expr}
+            float4 w0 = *(device const float4*)(rb + il);
+            float4 w1 = *(device const float4*)(rb + il + 4u);
+            sum{r} += dot(x0, w0) + dot(x1, w1);
+        }}
+"#
+            ));
+            if exact_rows {
+                s_write.push_str(&format!("        y[first_row + {r}u] = t{r};\n"));
+            } else {
+                s_write.push_str(&format!(
+                    "        if (first_row + {r}u < {rows}u) y[first_row + {r}u] = t{r};\n"
+                ));
+            }
+        }
+        let blk_decl = if exact_rows {
+            "        device const float* blk = rows_p + ulong(b) * 32ul;\n".to_string()
+        } else {
+            String::new()
+        };
+        let rows_p_decl = if exact_rows {
+            format!("    device const float* rows_p = w + ulong(first_row) * {cols}ul;\n")
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel F32 v1: 4 simdgroups x 4 rows (16 rows/TG), 4 lanes/block
+// (8 blocks/iter), float4 loads, 4x activation reuse.
+kernel void {fn_name}(
+    device const float* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 3u;
+{rows_p_decl}    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint b = ix; b < {nb}u; b += 8u) {{
+        device const float* xb = x + b * 32u + il;
+        float4 x0 = *(device const float4*)(xb);
+        float4 x1 = *(device const float4*)(xb + 4u);
+{blk_decl}{row_body}    }}
+    float t0 = simd_sum(sum0);
+    float t1 = simd_sum(sum1);
+    float t2 = simd_sum(sum2);
+    float t3 = simd_sum(sum3);
+    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
     /// Lower a Mxfp4MatVec program (GGUF block_mxfp4, 17 bytes per 32
     /// elements) to a statically specialized Metal kernel. Same geometry
     /// as Q8_0: 4 simdgroups x 4 rows = 16 rows/TG, 4 lanes per block
@@ -7009,6 +7262,28 @@ pub fn q8_0_grid(rows: usize) -> (usize, usize) {
     (rows.div_ceil(16), 128)
 }
 
+/// The GGUF Q2_K Keel program: a single block_q2_K matvec.
+pub fn q2k_matvec_program() -> KernelProgram {
+    KernelBuilder::new("q2k_matvec")
+        .stage(Stage::Q2KMatVec)
+        .build()
+        .expect("q2k program is valid")
+}
+
+/// Dispatch geometry for `KernelProgram::msl_q2k`: 4 simdgroups x 1 row = 4 rows/TG.
+pub fn q2k_grid(rows: usize) -> (usize, usize) {
+    (rows.div_ceil(4), 128)
+}
+
+/// Dispatch geometry for `KernelProgram::msl_f32`: 4 simdgroups x 4 rows = 16 rows/TG.
+pub fn f32_grid(rows: usize, cols: usize) -> (usize, usize) {
+    if cols % 32 != 0 {
+        (rows.div_ceil(256), 256)
+    } else {
+        (rows.div_ceil(16), 128)
+    }
+}
+
 /// The GGUF MXFP4 Keel program: a single block_mxfp4 matvec.
 pub fn mxfp4_matvec_program() -> KernelProgram {
     KernelBuilder::new("mxfp4_matvec")
@@ -9020,6 +9295,131 @@ mod tests {
                     "case {name} elem {i}: got {got} (bits {:#010x}), want bits {want:#010x}",
                     got.to_bits()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn q2k_program_cpu_matches_independent_dequant_dot() {
+        // Build a deterministic packed Q2_K tensor (3 rows x 512
+        // cols) from an LCG byte stream, then check the program's
+        // CPU runner against an independent dequant+dot computed
+        // straight from dequant_q2k_row.
+        let (rows, cols) = (3usize, 512usize);
+        let row_bytes = (cols / 256) * 84;
+        let mut packed = vec![0u8; rows * row_bytes];
+        let mut state = 0x1234_5678u32;
+        for b in packed.iter_mut() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (state >> 24) as u8;
+        }
+        // d / dmin slots (bytes 80..84 of each 84-byte block) get
+        // sane f16 values: 0.5 (0x3800) and 0.25 (0x3400).
+        for blk in packed.chunks_mut(84) {
+            blk[80..82].copy_from_slice(&0x3800u16.to_le_bytes());
+            blk[82..84].copy_from_slice(&0x3400u16.to_le_bytes());
+        }
+        let x: Vec<f32> = (0..cols).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.05).collect();
+        let prog = q2k_matvec_program();
+        let got = prog.run_cpu_q2k(&x, None, &packed, rows, cols).unwrap();
+        let mut rowbuf = vec![0f32; cols];
+        for r in 0..rows {
+            dequant_q2k_row(&packed[r * row_bytes..(r + 1) * row_bytes], &mut rowbuf);
+            let mut acc = 0f32;
+            for j in 0..cols {
+                acc += rowbuf[j] * x[j];
+            }
+            assert_eq!(got[r], acc, "row {r}: program runner vs independent dequant+dot");
+        }
+        // Shape discipline: bad cols / bad packed length refuse.
+        assert!(prog.run_cpu_q2k(&x, None, &packed, rows, 384).is_err());
+        assert!(prog.run_cpu_q2k(&x, None, &packed[..packed.len() - 84], rows, cols).is_err());
+    }
+
+    #[test]
+    fn q2k_and_f32_msl_generate() {
+        let q = q2k_matvec_program().msl_q2k(256, 2048);
+        assert!(q.contains("kernel void keel_q2k_matvec_q2k"), "q2k kernel name");
+        assert!(q.contains("84ul"), "q2k block stride baked");
+        let f = f32_matvec_program("f32_matvec").msl_f32(256, 2048);
+        assert!(f.contains("kernel void keel_f32_matvec_f32"), "f32 kernel name");
+        // Dispatch geometries line up with the generators.
+        assert_eq!(q2k_grid(256), (64, 128));
+        assert_eq!(f32_grid(256, 512), (16, 128));
+        assert_eq!(f32_grid(256, 24), (1, 256));
+        assert_eq!(q2k_grid(5), (2, 128));
+    }
+
+    #[test]
+    fn q2k_and_f32_cpu_and_metal_match() {
+        // Q2_K: rows=5 (non-multiple of the 4-row TG), cols=512.
+        // F32: rows=20 (non-multiple of 16), cols=256.
+        let mut s: u64 = 0x9e3779b97f4a7c15;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (rows2, cols2) = (5usize, 512usize);
+        let rb2 = (cols2 / 256) * 84;
+        let mut w2 = vec![0u8; rows2 * rb2];
+        for b in w2.iter_mut() {
+            *b = (next() & 0xFF) as u8;
+        }
+        for blk in w2.chunks_mut(84) {
+            blk[80..82].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+            blk[82..84].copy_from_slice(&0x3400u16.to_le_bytes()); // dmin = 0.25
+        }
+        let x2: Vec<f32> = (0..cols2).map(|i| ((i * 11 % 29) as f32 - 14.0) * 0.04).collect();
+        let p2 = q2k_matvec_program();
+        let want2 = p2.run_cpu_q2k(&x2, None, &w2, rows2, cols2).unwrap();
+
+        let (rowsf, colsf) = (20usize, 256usize);
+        let wf: Vec<f32> = (0..rowsf * colsf).map(|i| ((i * 13 % 31) as f32 - 15.0) * 0.03).collect();
+        let xf: Vec<f32> = (0..colsf).map(|i| ((i * 17 % 23) as f32 - 11.0) * 0.05).collect();
+        let wantf: Vec<f32> = (0..rowsf)
+            .map(|r| wf[r * colsf..(r + 1) * colsf].iter().zip(&xf).map(|(a, b)| a * b).sum())
+            .collect();
+        let wfb: Vec<u8> = wf.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        #[cfg(target_os = "macos")]
+        {
+            use metal::*;
+            if let Some(dev) = Device::system_default() {
+                let q = dev.new_command_queue();
+                let run_msl = |src: &str, fn_name: &str, wb: &[u8], xb: &[f32], out_len: usize, grid: (usize, usize)| -> Vec<f32> {
+                    let lib = dev.new_library_with_source(src, &CompileOptions::new()).expect(fn_name);
+                    let f = lib.get_function(fn_name, None).expect(fn_name);
+                    let pipe = dev.new_compute_pipeline_state_with_function(&f).expect(fn_name);
+                    let bw = dev.new_buffer_with_data(wb.as_ptr() as *const _, wb.len() as u64, MTLResourceOptions::StorageModeShared);
+                    let bx = dev.new_buffer_with_data(xb.as_ptr() as *const _, (xb.len() * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let by = dev.new_buffer((out_len * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let cmd = q.new_command_buffer();
+                    let enc = cmd.new_compute_command_encoder();
+                    enc.set_compute_pipeline_state(&pipe);
+                    enc.set_buffer(0, Some(&bw), 0);
+                    enc.set_buffer(1, Some(&bx), 0);
+                    enc.set_buffer(2, Some(&by), 0);
+                    enc.dispatch_thread_groups(MTLSize::new(grid.0 as u64, 1, 1), MTLSize::new(grid.1 as u64, 1, 1));
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    let mut out = vec![0f32; out_len];
+                    unsafe { std::ptr::copy_nonoverlapping(by.contents() as *const f32, out.as_mut_ptr(), out_len); }
+                    out
+                };
+                let got2 = run_msl(&p2.msl_q2k(rows2, cols2), "keel_q2k_matvec_q2k", &w2, &x2, rows2, q2k_grid(rows2));
+                for r in 0..rows2 {
+                    let tol = 1e-2 + 1e-3 * want2[r].abs();
+                    assert!((got2[r] - want2[r]).abs() < tol, "q2k row {r}: metal {} vs cpu {}", got2[r], want2[r]);
+                }
+                let pf = f32_matvec_program("f32_matvec");
+                let gotf = run_msl(&pf.msl_f32(rowsf, colsf), "keel_f32_matvec_f32", &wfb, &xf, rowsf, f32_grid(rowsf, colsf));
+                for r in 0..rowsf {
+                    let tol = 1e-2 + 1e-3 * wantf[r].abs();
+                    assert!((gotf[r] - wantf[r]).abs() < tol, "f32 row {r}: metal {} vs cpu {}", gotf[r], wantf[r]);
+                }
             }
         }
     }

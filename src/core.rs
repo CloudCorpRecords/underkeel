@@ -50,6 +50,10 @@ pub enum Fmt {
     Q5_K,
     Q6_K,
     Q8_0,
+    /// GGUF Q2_K (dtype 10): 84 bytes per 256 elements (16 packed
+    /// scale/min bytes, 64 2-bit quant bytes, f16 d, f16 dmin).
+    /// Only Op::Matvec consumes it (Keel Q2KMatVec lowering).
+    Q2K,
     /// GGUF MXFP4 (dtype 39): 17 bytes per 32 elements (E8M0 scale
     /// byte + 16 packed FP4 nibble bytes). gpt-oss expert weights.
     Mxfp4,
@@ -507,6 +511,142 @@ pub enum Op {
         v: Act,
         b: TensorRef,
         n: usize,
+    },
+    /// Q4-D stage 6: parameterized DeltaNet step — the device
+    /// lowering of Keel's DeltaNetProgram. Same state layout as
+    /// DeltaStep (conv history [(conv_kernel-1) * conv_dim], then
+    /// per-head state [v_heads][lin_dim][lin_dim], at `state_off`, a
+    /// BYTE offset into the state buffer), but the conv width, the
+    /// L2-norm eps, the output-gate mode and the K-head pairing are
+    /// parameters, and the decay reads `ssm_a` in the CPU driver's
+    /// stored form (-exp(A_log)): g = exp(softplus(a + dt) * ssm_a).
+    /// `qkv` holds [q | k | v] (conv applied in place over the first
+    /// conv_dim elements); `z` is the gate vector right after it;
+    /// `a`/`b` are the alpha/beta projection halves.
+    DeltaStepX {
+        qkv: Act,
+        z: Act,
+        a: Act,
+        b: Act,
+        out: Act,
+        state_off: u64,
+        conv_w: TensorRef,
+        ssm_a: TensorRef,
+        dt_bias: TensorRef,
+        norm_w: TensorRef,
+        k_heads: u32,
+        v_heads: u32,
+        lin_dim: u32,
+        conv_kernel: u32,
+        eps: f32,
+        sigmoid_gate: bool,
+        tiled: bool,
+    },
+    /// HC mix low-rank epilogue: lo[i] = silu(li[i] / streams) for
+    /// i < low_rank; inject[s] = li[low_rank + s] / streams when the
+    /// module scatters (inject present).
+    HcMixLo {
+        li: Act,
+        lo: Act,
+        inject: Option<Act>,
+        low_rank: u32,
+        streams: u32,
+    },
+    /// HC mix gated mean: out[i] = (1/streams) * sum_s xn[s*H+i] *
+    /// sigmoid(gate[s*H+i]).
+    HcMixMean {
+        xn: Act,
+        gate: Act,
+        out: Act,
+        hidden: u32,
+        streams: u32,
+    },
+    /// HC combine: res[s*H+i] += out[i] * 2 * sigmoid(inject[s]).
+    HcCombine {
+        res: Act,
+        out: Act,
+        inject: Act,
+        hidden: u32,
+        streams: u32,
+    },
+    /// PLE per-stream gate: gated[s*H+i] = value[i] *
+    /// sigmoid(sign(sc_s) * sqrt(max(|sc_s|, 1e-6))) with
+    /// sc_s = dot(key_s, query_s) / sqrt(H).
+    PleGate {
+        key: Act,
+        query: Act,
+        value: Act,
+        gated: Act,
+        hidden: u32,
+        streams: u32,
+    },
+    /// PLE depthwise causal conv + residual add: res[c] += gated[c]
+    /// + silu(sum_k conv_w[c*K+k] * src(lag (K-1-k)*dilation)); the
+    /// conv history [(kernel-1)*dilation][channels] lives at
+    /// `state_off` (BYTE offset into the state buffer) and shifts in
+    /// place.
+    PleConv {
+        normed: Act,
+        gated: Act,
+        res: Act,
+        state_off: u64,
+        conv_w: TensorRef,
+        channels: u32,
+        kernel: u32,
+        dilation: u32,
+    },
+    /// Per-head RMS norm + partial NEOX rope, in place over
+    /// [heads][n] rows (indexer query prep).
+    NormRope {
+        x: Act,
+        w: TensorRef,
+        fr: TensorRef,
+        heads: u32,
+        n: u32,
+        rope_dim: u32,
+        eps: f32,
+    },
+    /// Gated-attention head prep with the rope width as a parameter
+    /// (head_prep_g generalized): q heads take [q|gate] pairs from
+    /// `qp` (norm+rope into `q`, raw gate into `gate`); KV heads
+    /// norm+rope `kk` into the layer's KV K rows at pos and copy
+    /// `vv` raw into the V rows.
+    HeadPrepX {
+        qp: Act,
+        q: Act,
+        gate: Act,
+        kk: Act,
+        vv: Act,
+        layer: usize,
+        q_norm: TensorRef,
+        k_norm: TensorRef,
+        fr: TensorRef,
+        heads: u32,
+        kvh: u32,
+        hd: u32,
+        rope_dim: u32,
+        eps: f32,
+    },
+    /// Sparse attention over an explicit position list: positions
+    /// are f32 values in the act arena (exact below 2^24), gathered
+    /// from the layer's F32 KV rows with online softmax.
+    AttnGather {
+        q: Act,
+        layer: usize,
+        out: Act,
+        heads: u32,
+        hd: u32,
+        kvh: u32,
+        scale: f32,
+        idx: Act,
+        n_idx: u32,
+    },
+    /// Replicate an [H] embedding row into every residual stream.
+    StreamEmbedX {
+        emb: Act,
+        res: Act,
+        hidden: u32,
+        streams: u32,
     },
 }
 
@@ -2075,6 +2215,391 @@ kernel void delta_gnorm_g(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = 1.0f / sqrt(bc[0] / float(prm.lin_dim) + 1e-6f);
     y[base + tid] = v * inv * nw[tid] * silu_f(z[base + tid]);
+}
+"#;
+
+// ---------------------------------------------------------------------
+// Q4-D stage 6: parameterized graph epilogues for stream-residual /
+// recurrent / sparse-attention archs (the device lowerings of the
+// general Keel programs: HcMix/HcCombine, PleInject, DeltaNet with
+// parameter pairing/gate/eps/conv-width, indexer norm+rope, gated
+// head prep with parameterized rope width, gather attention).
+// Conventions mirror MSL_DELTA / MSL_SMALL2: operands are the act
+// arena bound per-operand at byte offsets, weights are the weight
+// arena, recurrent state is the state buffer, params via set_bytes.
+// ---------------------------------------------------------------------
+#[cfg(target_os = "macos")]
+const MSL_Q4X: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+inline float q4x_silu(float v) { return v / (1.0f + exp(-v)); }
+inline float q4x_sigmoid(float v) { return 1.0f / (1.0f + exp(-v)); }
+inline float q4x_softplus(float v) { return v > 20.0f ? v : log(1.0f + exp(-fabs(v))) + max(v, 0.0f); }
+
+struct Q4xHcLoP { uint lr; uint streams; float inv; uint has_inj; };
+kernel void q4x_hc_lo(device const float* li [[buffer(0)]],
+                      device float* lo [[buffer(1)]],
+                      device float* inj [[buffer(2)]],
+                      constant Q4xHcLoP& p [[buffer(3)]],
+                      uint i [[thread_position_in_grid]])
+{
+    if (i < p.lr) {
+        float v = li[i] * p.inv;
+        lo[i] = q4x_silu(v);
+    } else if (p.has_inj != 0u && i < p.lr + p.streams) {
+        inj[i - p.lr] = li[i] * p.inv;
+    }
+}
+
+struct Q4xHcMeanP { uint hidden; uint streams; float inv; };
+kernel void q4x_hc_mean(device const float* xn [[buffer(0)]],
+                        device const float* gate [[buffer(1)]],
+                        device float* out [[buffer(2)]],
+                        constant Q4xHcMeanP& p [[buffer(3)]],
+                        uint i [[thread_position_in_grid]])
+{
+    if (i >= p.hidden) return;
+    float acc = 0.0f;
+    for (uint s = 0; s < p.streams; s++) {
+        acc += xn[s * p.hidden + i] * q4x_sigmoid(gate[s * p.hidden + i]);
+    }
+    out[i] = acc * p.inv;
+}
+
+struct Q4xHcCombP { uint hidden; uint streams; };
+kernel void q4x_hc_combine(device float* res [[buffer(0)]],
+                           device const float* out [[buffer(1)]],
+                           device const float* inj [[buffer(2)]],
+                           constant Q4xHcCombP& p [[buffer(3)]],
+                           uint i [[thread_position_in_grid]])
+{
+    if (i >= p.hidden * p.streams) return;
+    uint s = i / p.hidden;
+    res[i] += out[i - s * p.hidden] * 2.0f * q4x_sigmoid(inj[s]);
+}
+
+kernel void q4x_stream_embed(device const float* emb [[buffer(0)]],
+                             device float* res [[buffer(1)]],
+                             constant Q4xHcCombP& p [[buffer(2)]],
+                             uint i [[thread_position_in_grid]])
+{
+    if (i >= p.hidden * p.streams) return;
+    res[i] = emb[i % p.hidden];
+}
+
+struct Q4xPleGateP { uint hidden; };
+kernel void q4x_ple_gate(device const float* key [[buffer(0)]],
+                         device const float* query [[buffer(1)]],
+                         device const float* value [[buffer(2)]],
+                         device float* gated [[buffer(3)]],
+                         constant Q4xPleGateP& p [[buffer(4)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_position_in_threadgroup]])
+{
+    device const float* k = key + tg * p.hidden;
+    device const float* q = query + tg * p.hidden;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.hidden; i += 256u) ss += k[i] * q[i];
+    ss = simd_sum(ss);
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    if (tid % 32u == 0u) red[tid / 32u] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (uint i = 0; i < 8u; i++) t += red[i];
+        float sc = t / sqrt(float(p.hidden));
+        bc[0] = q4x_sigmoid(sign(sc) * sqrt(max(fabs(sc), 1e-6f)));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float g = bc[0];
+    for (uint i = tid; i < p.hidden; i += 256u) gated[tg * p.hidden + i] = value[i] * g;
+}
+
+struct Q4xPleConvP { uint ch; uint kern; uint dil; uint hist; };
+kernel void q4x_ple_conv(device const float* normed [[buffer(0)]],
+                         device const float* gated [[buffer(1)]],
+                         device float* res [[buffer(2)]],
+                         device float* st [[buffer(3)]],
+                         device const float* cw [[buffer(4)]],
+                         constant Q4xPleConvP& p [[buffer(5)]],
+                         uint c [[thread_position_in_grid]])
+{
+    if (c >= p.ch) return;
+    device float* s0 = st + c;
+    float acc = 0.0f;
+    for (uint k = 0; k < p.kern; k++) {
+        uint lag = (p.kern - 1u - k) * p.dil;
+        float srcv = (lag == 0u) ? normed[c] : s0[(p.hist - lag) * p.ch];
+        acc += cw[c * p.kern + k] * srcv;
+    }
+    res[c] += gated[c] + q4x_silu(acc);
+    for (uint pl = 0; pl + 1u < p.hist; pl++) s0[pl * p.ch] = s0[(pl + 1u) * p.ch];
+    if (p.hist > 0u) s0[(p.hist - 1u) * p.ch] = normed[c];
+}
+
+struct Q4xDConvP { uint conv_dim; uint kern; };
+kernel void q4x_delta_conv(device float* qkv [[buffer(0)]],
+                           device float* st [[buffer(1)]],
+                           device const float* cw [[buffer(2)]],
+                           constant Q4xDConvP& p [[buffer(3)]],
+                           uint j [[thread_position_in_grid]])
+{
+    if (j >= p.conv_dim) return;
+    device float* s0 = st + j;
+    float cur = qkv[j];
+    float o = 0.0f;
+    for (uint t = 0; t < p.kern; t++) {
+        float srcv = (t + 1u < p.kern) ? s0[t * p.conv_dim] : cur;
+        o += cw[j * p.kern + t] * srcv;
+    }
+    for (uint t = 0; t + 2u < p.kern; t++) s0[t * p.conv_dim] = s0[(t + 1u) * p.conv_dim];
+    if (p.kern >= 2u) s0[(p.kern - 2u) * p.conv_dim] = cur;
+    qkv[j] = q4x_silu(o);
+}
+
+struct Q4xDNormP { uint k_heads; uint lin_dim; float eps; };
+kernel void q4x_delta_norm_qk(device float* qkv [[buffer(0)]],
+                              constant Q4xDNormP& p [[buffer(1)]],
+                              uint tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_position_in_threadgroup]])
+{
+    bool is_q = tg < p.k_heads;
+    uint head = is_q ? tg : tg - p.k_heads;
+    ulong base = (is_q ? 0ul : ulong(p.k_heads) * p.lin_dim) + ulong(head) * p.lin_dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.lin_dim; i += 128u) { float v = qkv[base + i]; ss += v * v; }
+    ss = simd_sum(ss);
+    threadgroup float red[4];
+    threadgroup float bc[1];
+    if (tid % 32u == 0u) red[tid / 32u] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) bc[0] = red[0] + red[1] + red[2] + red[3];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = 1.0f / sqrt(bc[0] + p.eps);
+    float f = is_q ? inv / sqrt(float(p.lin_dim)) : inv;
+    for (uint i = tid; i < p.lin_dim; i += 128u) qkv[base + i] *= f;
+}
+
+struct Q4xDStepP { ulong state_off; uint k_base; uint v_base; uint nk; uint ratio; uint lin_dim; uint tiled; };
+kernel void q4x_delta_step(device const float* qkv [[buffer(0)]],
+                           device const float* a [[buffer(1)]],
+                           device const float* b [[buffer(2)]],
+                           device float* st [[buffer(3)]],
+                           device const float* sa [[buffer(4)]],
+                           device const float* dtb [[buffer(5)]],
+                           device float* y [[buffer(6)]],
+                           constant Q4xDStepP& p [[buffer(7)]],
+                           uint tg [[threadgroup_position_in_grid]],
+                           uint tid [[thread_position_in_threadgroup]])
+{
+    uint hv = tg / p.lin_dim;
+    uint dv = tg % p.lin_dim;
+    uint kh = (p.tiled != 0u) ? (hv % p.nk) : (hv / p.ratio);
+    float g = exp(q4x_softplus(a[hv] + dtb[hv]) * sa[hv]);
+    float beta = q4x_sigmoid(b[hv]);
+    threadgroup float red[4];
+    threadgroup float bc[1];
+    float part = 0.0f;
+    for (uint i = tid; i < p.lin_dim; i += 128u) {
+        ulong sidx = p.state_off + (ulong(hv) * p.lin_dim + dv) * p.lin_dim + i;
+        part += st[sidx] * g * qkv[p.k_base + kh * p.lin_dim + i];
+    }
+    part = simd_sum(part);
+    if (tid % 32u == 0u) red[tid / 32u] = part;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) bc[0] = red[0] + red[1] + red[2] + red[3];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float delta = (qkv[p.v_base + hv * p.lin_dim + dv] - bc[0]) * beta;
+    float po = 0.0f;
+    for (uint i = tid; i < p.lin_dim; i += 128u) {
+        ulong sidx = p.state_off + (ulong(hv) * p.lin_dim + dv) * p.lin_dim + i;
+        float s = st[sidx] * g + qkv[p.k_base + kh * p.lin_dim + i] * delta;
+        st[sidx] = s;
+        po += s * qkv[kh * p.lin_dim + i];
+    }
+    po = simd_sum(po);
+    if (tid % 32u == 0u) red[tid / 32u] = po;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        bc[0] = red[0] + red[1] + red[2] + red[3];
+        y[hv * p.lin_dim + dv] = bc[0];
+    }
+}
+
+struct Q4xDGnormP { uint lin_dim; float eps; uint sigmoid_gate; };
+kernel void q4x_delta_gnorm(device float* y [[buffer(0)]],
+                            device const float* z [[buffer(1)]],
+                            device const float* nw [[buffer(2)]],
+                            constant Q4xDGnormP& p [[buffer(3)]],
+                            uint tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_position_in_threadgroup]])
+{
+    ulong base = ulong(tg) * p.lin_dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.lin_dim; i += 128u) { float v = y[base + i]; ss += v * v; }
+    ss = simd_sum(ss);
+    threadgroup float red[4];
+    threadgroup float bc[1];
+    if (tid % 32u == 0u) red[tid / 32u] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) bc[0] = red[0] + red[1] + red[2] + red[3];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = 1.0f / sqrt(bc[0] / float(p.lin_dim) + p.eps);
+    for (uint i = tid; i < p.lin_dim; i += 128u) {
+        float gv = (p.sigmoid_gate != 0u) ? q4x_sigmoid(z[base + i]) : q4x_silu(z[base + i]);
+        y[base + i] *= inv * nw[i] * gv;
+    }
+}
+
+struct Q4xNrP { uint n; uint rope_dim; float eps; uint pos; };
+kernel void q4x_norm_rope(device float* x [[buffer(0)]],
+                          device const float* w [[buffer(1)]],
+                          device const float* fr [[buffer(2)]],
+                          constant Q4xNrP& p [[buffer(3)]],
+                          uint tg [[threadgroup_position_in_grid]],
+                          uint tid [[thread_position_in_threadgroup]])
+{
+    device float* row = x + tg * p.n;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.n; i += 256u) ss += row[i] * row[i];
+    ss = simd_sum(ss);
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    if (tid % 32u == 0u) red[tid / 32u] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (uint i = 0; i < 8u; i++) t += red[i];
+        bc[0] = 1.0f / sqrt(t / float(p.n) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = bc[0];
+    for (uint i = tid; i < p.n; i += 256u) row[i] *= inv * w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint half_rd = p.rope_dim / 2u;
+    if (tid < half_rd) {
+        float ang = float(p.pos) * fr[tid];
+        float sn = sin(ang), cs = cos(ang);
+        float a = row[tid], bb = row[tid + half_rd];
+        row[tid] = a * cs - bb * sn;
+        row[tid + half_rd] = a * sn + bb * cs;
+    }
+}
+
+inline void q4x_norm_rope_row(device const float* src,
+                              device const float* w,
+                              device const float* fr,
+                              float eps, uint hd, uint rope_dim, uint pos,
+                              uint tid, uint nt,
+                              threadgroup float* red,
+                              threadgroup float* bc,
+                              threadgroup float* rowbuf)
+{
+    float ss = 0.0f;
+    for (uint i = tid; i < hd; i += nt) { float v = src[i]; rowbuf[i] = v; ss += v * v; }
+    float sg = simd_sum(ss);
+    if (tid % 32u == 0u) red[tid / 32u] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (uint i = 0; i < 8u; i++) t += red[i];
+        bc[0] = 1.0f / sqrt(t / float(hd) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = bc[0];
+    for (uint i = tid; i < hd; i += nt) rowbuf[i] *= inv * w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint half_rd = rope_dim / 2u;
+    if (tid < half_rd) {
+        float ang = float(pos) * fr[tid];
+        float sn = sin(ang), cs = cos(ang);
+        float a = rowbuf[tid], bb = rowbuf[tid + half_rd];
+        rowbuf[tid] = a * cs - bb * sn;
+        rowbuf[tid + half_rd] = a * sn + bb * cs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+struct Q4xHpP { uint pos; uint heads; uint kvh; uint hd; uint qkv_dim; float eps; uint rope_dim; };
+kernel void q4x_head_prep(device const float* qp [[buffer(0)]],
+                          device float* q [[buffer(1)]],
+                          device float* gate [[buffer(2)]],
+                          device const float* kk [[buffer(3)]],
+                          device const float* vv [[buffer(4)]],
+                          device float* kb [[buffer(5)]],
+                          device float* vb [[buffer(6)]],
+                          device const float* qw [[buffer(7)]],
+                          device const float* kw [[buffer(8)]],
+                          device const float* fr [[buffer(9)]],
+                          constant Q4xHpP& p [[buffer(10)]],
+                          uint tg [[threadgroup_position_in_grid]],
+                          uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup float rowbuf[512];
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    if (tg < p.heads) {
+        q4x_norm_rope_row(qp + tg * 2u * p.hd, qw, fr, p.eps, p.hd, p.rope_dim, p.pos, tid, 256u, red, bc, rowbuf);
+        for (uint i = tid; i < p.hd; i += 256u) {
+            q[tg * p.hd + i] = rowbuf[i];
+            gate[tg * p.hd + i] = qp[tg * 2u * p.hd + p.hd + i];
+        }
+    } else {
+        uint kvh = tg - p.heads;
+        q4x_norm_rope_row(kk + kvh * p.hd, kw, fr, p.eps, p.hd, p.rope_dim, p.pos, tid, 256u, red, bc, rowbuf);
+        ulong dst = ulong(p.pos) * p.qkv_dim + kvh * p.hd;
+        for (uint i = tid; i < p.hd; i += 256u) {
+            kb[dst + i] = rowbuf[i];
+            vb[dst + i] = vv[kvh * p.hd + i];
+        }
+    }
+}
+
+struct Q4xAgP { uint n_idx; uint hd; uint kvh; uint grp; float scale; };
+kernel void q4x_attn_gather(device const float* q [[buffer(0)]],
+                            device const float* kb [[buffer(1)]],
+                            device const float* vb [[buffer(2)]],
+                            device const float* idx [[buffer(3)]],
+                            device float* out [[buffer(4)]],
+                            constant Q4xAgP& p [[buffer(5)]],
+                            uint tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_position_in_threadgroup]])
+{
+    // One threadgroup per query head; online softmax over the
+    // explicit position list (two reductions per position).
+    // bc[0] = running max, bc[1] = running sum; red[0]/red[1]
+    // carry the per-position (corr, w) pair to every thread.
+    uint kvh = tg / p.grp;
+    device const float* qh = q + tg * p.hd;
+    threadgroup float red[8];
+    threadgroup float bc[2];
+    if (tid == 0u) { bc[0] = -1e30f; bc[1] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc = 0.0f;
+    for (uint t = 0; t < p.n_idx; t++) {
+        uint posn = uint(idx[t] + 0.5f);
+        ulong krow_off = (ulong(posn) * p.kvh + kvh) * p.hd;
+        float part = (tid < p.hd) ? qh[tid] * kb[krow_off + tid] : 0.0f;
+        part = simd_sum(part);
+        if (tid % 32u == 0u) red[tid / 32u] = part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float d = 0.0f;
+            for (uint i = 0; i < 8u; i++) d += red[i];
+            d *= p.scale;
+            float mn = max(bc[0], d);
+            float corr = exp(bc[0] - mn);
+            bc[1] = bc[1] * corr + exp(d - mn);
+            bc[0] = mn;
+            red[0] = corr;
+            red[1] = exp(d - mn);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        acc = acc * red[0] + red[1] * ((tid < p.hd) ? vb[krow_off + tid] : 0.0f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < p.hd) out[tg * p.hd + tid] = acc / bc[1];
 }
 "#;
 
@@ -5766,6 +6291,9 @@ pub struct Runtime {
     keel_q5k_geo_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), ComputePipelineState>>, // ROUND12: per-(out,inn,nsg,nr) Q5_K geometry-variant pipelines
     keel_q5k_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
     keel_q8_0_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_q2k_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    keel_f32_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
+    q4x_pipes: std::cell::RefCell<std::collections::HashMap<&'static str, ComputePipelineState>>,
     keel_mxfp4_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_mxfp4_grp_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize, u8), ComputePipelineState>>, // PHASE26: grouped MXFP4 MoE (rows, cols, nsg, nr, kind 0=gateup 1=down)
     keel_q8_0_b_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), ComputePipelineState>>,
@@ -6875,6 +7403,71 @@ fn op_access(op: &Op, pos: usize, v: &mut Vec<Acc>) -> bool {
             acc_act(v, *slot, (*n * 4) as u64, true);
             false
         }
+        Op::DeltaStepX { qkv, z, a, b, out, k_heads, v_heads, lin_dim, .. } => {
+            let conv_dim = (2 * k_heads + v_heads) * lin_dim;
+            acc_act(v, *qkv, (conv_dim * 4) as u64, true);
+            acc_act(v, *z, (v_heads * lin_dim * 4) as u64, false);
+            acc_act(v, *a, (*v_heads * 4) as u64, false);
+            acc_act(v, *b, (*v_heads * 4) as u64, false);
+            acc_act(v, *out, (v_heads * lin_dim * 4) as u64, true);
+            false
+        }
+        Op::HcMixLo { li, lo, inject, low_rank, streams } => {
+            acc_act(v, *li, ((low_rank + streams) * 4) as u64, false);
+            acc_act(v, *lo, (*low_rank * 4) as u64, true);
+            if let Some(inj) = inject {
+                acc_act(v, *inj, (*streams * 4) as u64, true);
+            }
+            false
+        }
+        Op::HcMixMean { xn, gate, out, hidden, streams } => {
+            acc_act(v, *xn, (*streams * *hidden * 4) as u64, false);
+            acc_act(v, *gate, (*streams * *hidden * 4) as u64, false);
+            acc_act(v, *out, (*hidden * 4) as u64, true);
+            false
+        }
+        Op::HcCombine { res, out, inject, hidden, streams } => {
+            acc_act(v, *res, (*streams * *hidden * 4) as u64, true);
+            acc_act(v, *out, (*hidden * 4) as u64, false);
+            acc_act(v, *inject, (*streams * 4) as u64, false);
+            false
+        }
+        Op::PleGate { key, query, value, gated, hidden, streams } => {
+            acc_act(v, *key, (*streams * *hidden * 4) as u64, false);
+            acc_act(v, *query, (*streams * *hidden * 4) as u64, false);
+            acc_act(v, *value, (*hidden * 4) as u64, false);
+            acc_act(v, *gated, (*streams * *hidden * 4) as u64, true);
+            false
+        }
+        Op::PleConv { normed, gated, res, channels, .. } => {
+            acc_act(v, *normed, (*channels * 4) as u64, false);
+            acc_act(v, *gated, (*channels * 4) as u64, false);
+            acc_act(v, *res, (*channels * 4) as u64, true);
+            false
+        }
+        Op::NormRope { x, heads, n, .. } => {
+            acc_act(v, *x, (*heads * *n * 4) as u64, true);
+            false
+        }
+        Op::HeadPrepX { qp, q, gate, kk, vv, heads, kvh, hd, .. } => {
+            acc_act(v, *qp, (*heads * 2 * *hd * 4) as u64, false);
+            acc_act(v, *q, (*heads * *hd * 4) as u64, true);
+            acc_act(v, *gate, (*heads * *hd * 4) as u64, true);
+            acc_act(v, *kk, (*kvh * *hd * 4) as u64, false);
+            acc_act(v, *vv, (*kvh * *hd * 4) as u64, false);
+            false
+        }
+        Op::AttnGather { q, out, heads, hd, idx, n_idx, .. } => {
+            acc_act(v, *q, (*heads * *hd * 4) as u64, false);
+            acc_act(v, *idx, (*n_idx * 4) as u64, false);
+            acc_act(v, *out, (*heads * *hd * 4) as u64, true);
+            false
+        }
+        Op::StreamEmbedX { emb, res, hidden, streams } => {
+            acc_act(v, *emb, (*hidden * 4) as u64, false);
+            acc_act(v, *res, (*streams * *hidden * 4) as u64, true);
+            false
+        }
         Op::Act { g, u, o, n } | Op::SiluMul { g, u, o, n } | Op::SiluMulOai { g, u, o, n } => {
             let bytes = (*n * 4) as u64;
             acc_act(v, *g, bytes, false);
@@ -7354,6 +7947,9 @@ impl Runtime {
             keel_q5k_geo_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q5k_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q8_0_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q2k_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_f32_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            q4x_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_mxfp4_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_mxfp4_grp_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q8_0_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -7794,6 +8390,38 @@ impl Runtime {
         p
     }
 
+    fn keel_q2k_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_q2k_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::q2k_matvec_program().msl_q2k(rows, cols);
+        let p = pipe(&self.device, &src, "keel_q2k_matvec_q2k").expect("keel q2k pipeline");
+        self.keel_q2k_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    fn keel_f32_pipe(&self, rows: usize, cols: usize) -> ComputePipelineState {
+        if let Some(p) = self.keel_f32_pipes.borrow().get(&(rows, cols)) {
+            return p.clone();
+        }
+        let src = crate::keel::f32_matvec_program("f32_matvec").msl_f32(rows, cols);
+        let fn_name = if cols % 32 != 0 { "keel_f32_matvec_f32s" } else { "keel_f32_matvec_f32" };
+        let p = pipe(&self.device, &src, fn_name).expect("keel f32 pipeline");
+        self.keel_f32_pipes.borrow_mut().insert((rows, cols), p.clone());
+        p
+    }
+
+    /// Lazy pipelines for the Q4-D stage-6 parameterized graph
+    /// epilogues (MSL_Q4X): one compile per kernel name, cached.
+    fn q4x_pipe(&self, name: &'static str) -> ComputePipelineState {
+        if let Some(p) = self.q4x_pipes.borrow().get(name) {
+            return p.clone();
+        }
+        let p = pipe(&self.device, MSL_Q4X, name).expect("q4x pipeline");
+        self.q4x_pipes.borrow_mut().insert(name, p.clone());
+        p
+    }
+
     fn keel_q8_0_b_pipe(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> ComputePipelineState {
         let k_key = if k >= 9 && fp16_mma { 64 } else { k };
         let key = (rows, cols, k_key, fp16_mma);
@@ -7958,7 +8586,7 @@ impl Runtime {
                                     return false;
                                 }
                             }
-                            Fmt::Q4_K | Fmt::Q5_K | Fmt::Q8_0 | Fmt::Mxfp4 | Fmt::F16 | Fmt::BF16 => return false,
+                            Fmt::Q4_K | Fmt::Q5_K | Fmt::Q8_0 | Fmt::Q2K | Fmt::Mxfp4 | Fmt::F16 | Fmt::BF16 => return false,
                             Fmt::MlxQ4 => return false,
                             Fmt::MlxQ2 => return false,
                             Fmt::F32 => return false,
@@ -7990,8 +8618,13 @@ impl Runtime {
                                 return false;
                             }
                         }
+                        Fmt::Q2K => {
+                            if *inn % 256 != 0 {
+                                return false;
+                            }
+                        }
                         Fmt::Q6_K => {}
-                        Fmt::F32 => return false,
+                        Fmt::F32 => {}
                         Fmt::MlxQ4 => return false,
                         Fmt::MlxQ2 => return false,
                     }
@@ -8011,6 +8644,19 @@ impl Runtime {
                         return false;
                     }
                 }
+                Op::DeltaStepX { .. } | Op::PleConv { .. } => {
+                    if self.state_buf.is_none() {
+                        return false;
+                    }
+                }
+                Op::HcMixLo { .. }
+                | Op::HcMixMean { .. }
+                | Op::HcCombine { .. }
+                | Op::PleGate { .. }
+                | Op::NormRope { .. }
+                | Op::HeadPrepX { .. }
+                | Op::AttnGather { .. }
+                | Op::StreamEmbedX { .. } => {}
                 Op::Attn { prep, .. } => {
                     if prep.is_some() && self.pipes.attn_prep.is_none() {
                         return false;
@@ -8654,6 +9300,16 @@ impl Runtime {
             Op::Fma { .. } => "Fma".to_string(),
             Op::Zero { .. } => "Zero".to_string(),
             Op::AddBias { .. } => "AddBias".to_string(),
+            Op::DeltaStepX { .. } => "DeltaStepX".to_string(),
+            Op::HcMixLo { .. } => "HcMixLo".to_string(),
+            Op::HcMixMean { .. } => "HcMixMean".to_string(),
+            Op::HcCombine { .. } => "HcCombine".to_string(),
+            Op::PleGate { .. } => "PleGate".to_string(),
+            Op::PleConv { .. } => "PleConv".to_string(),
+            Op::NormRope { .. } => "NormRope".to_string(),
+            Op::HeadPrepX { .. } => "HeadPrepX".to_string(),
+            Op::AttnGather { .. } => "AttnGather".to_string(),
+            Op::StreamEmbedX { .. } => "StreamEmbedX".to_string(),
         }
     }
 
@@ -13851,6 +14507,36 @@ kernel void moe_route1(
             Op::AddBias { v, b, n } => {
                 self.enc_add_bias(enc, *v, *b, *n);
             }
+            Op::DeltaStepX { qkv, z, a, b, out, state_off, conv_w, ssm_a, dt_bias, norm_w, k_heads, v_heads, lin_dim, conv_kernel, eps, sigmoid_gate, tiled } => {
+                self.enc_delta_x(enc, *qkv, *z, *a, *b, *out, *state_off, conv_w, ssm_a, dt_bias, norm_w, *k_heads, *v_heads, *lin_dim, *conv_kernel, *eps, *sigmoid_gate, *tiled);
+            }
+            Op::HcMixLo { li, lo, inject, low_rank, streams } => {
+                self.enc_hc_lo(enc, *li, *lo, *inject, *low_rank, *streams);
+            }
+            Op::HcMixMean { xn, gate, out, hidden, streams } => {
+                self.enc_hc_mean(enc, *xn, *gate, *out, *hidden, *streams);
+            }
+            Op::HcCombine { res, out, inject, hidden, streams } => {
+                self.enc_hc_combine(enc, *res, *out, *inject, *hidden, *streams);
+            }
+            Op::PleGate { key, query, value, gated, hidden, streams } => {
+                self.enc_ple_gate(enc, *key, *query, *value, *gated, *hidden, *streams);
+            }
+            Op::PleConv { normed, gated, res, state_off, conv_w, channels, kernel, dilation } => {
+                self.enc_ple_conv(enc, *normed, *gated, *res, *state_off, conv_w, *channels, *kernel, *dilation);
+            }
+            Op::NormRope { x, w, fr, heads, n, rope_dim, eps } => {
+                self.enc_norm_rope(enc, *x, w, fr, *heads, *n, *rope_dim, *eps, pos);
+            }
+            Op::HeadPrepX { qp, q, gate, kk, vv, layer, q_norm, k_norm, fr, heads, kvh, hd, rope_dim, eps } => {
+                self.enc_head_prep_x(enc, *qp, *q, *gate, *kk, *vv, kv, *layer, q_norm, k_norm, fr, *heads, *kvh, *hd, *rope_dim, *eps, pos);
+            }
+            Op::AttnGather { q, layer, out, heads, hd, kvh, scale, idx, n_idx } => {
+                self.enc_attn_gather(enc, *q, kv, *layer, *out, *heads, *hd, *kvh, *scale, *idx, *n_idx);
+            }
+            Op::StreamEmbedX { emb, res, hidden, streams } => {
+                self.enc_stream_embed(enc, *emb, *res, *hidden, *streams);
+            }
         }
     }
 
@@ -13951,6 +14637,238 @@ kernel void moe_route1(
         enc.set_bytes(4, std::mem::size_of::<P>() as u64, &prm as *const _ as *const _);
         enc.dispatch_thread_groups(
             MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    // ---- Q4-D stage 6 encoders (MSL_Q4X) ----
+
+    fn enc_hc_lo(&self, enc: &ComputeCommandEncoderRef, li: Act, lo: Act, inject: Option<Act>, low_rank: u32, streams: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { lr: u32, streams: u32, inv: f32, has_inj: u32 }
+        let prm = P { lr: low_rank, streams, inv: 1.0 / streams as f32, has_inj: inject.is_some() as u32 };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_hc_lo"));
+        enc.set_buffer(0, Some(act), li);
+        enc.set_buffer(1, Some(act), lo);
+        enc.set_buffer(2, Some(act), inject.unwrap_or(lo));
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (low_rank + streams) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_hc_mean(&self, enc: &ComputeCommandEncoderRef, xn: Act, gate: Act, out: Act, hidden: u32, streams: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { hidden: u32, streams: u32, inv: f32 }
+        let prm = P { hidden, streams, inv: 1.0 / streams as f32 };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_hc_mean"));
+        enc.set_buffer(0, Some(act), xn);
+        enc.set_buffer(1, Some(act), gate);
+        enc.set_buffer(2, Some(act), out);
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: hidden as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_hc_combine(&self, enc: &ComputeCommandEncoderRef, res: Act, out: Act, inject: Act, hidden: u32, streams: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { hidden: u32, streams: u32 }
+        let prm = P { hidden, streams };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_hc_combine"));
+        enc.set_buffer(0, Some(act), res);
+        enc.set_buffer(1, Some(act), out);
+        enc.set_buffer(2, Some(act), inject);
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (hidden * streams) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_stream_embed(&self, enc: &ComputeCommandEncoderRef, emb: Act, res: Act, hidden: u32, streams: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { hidden: u32, streams: u32 }
+        let prm = P { hidden, streams };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_stream_embed"));
+        enc.set_buffer(0, Some(act), emb);
+        enc.set_buffer(1, Some(act), res);
+        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (hidden * streams) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_ple_gate(&self, enc: &ComputeCommandEncoderRef, key: Act, query: Act, value: Act, gated: Act, hidden: u32, streams: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { hidden: u32 }
+        let prm = P { hidden };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_ple_gate"));
+        enc.set_buffer(0, Some(act), key);
+        enc.set_buffer(1, Some(act), query);
+        enc.set_buffer(2, Some(act), value);
+        enc.set_buffer(3, Some(act), gated);
+        enc.set_bytes(4, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: streams as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_ple_conv(&self, enc: &ComputeCommandEncoderRef, normed: Act, gated: Act, res: Act, state_off: u64, conv_w: &TensorRef, channels: u32, kernel: u32, dilation: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        let state = self.state_buf.as_ref().expect("state buffer");
+        #[repr(C)]
+        struct P { ch: u32, kern: u32, dil: u32, hist: u32 }
+        let prm = P { ch: channels, kern: kernel, dil: dilation, hist: (kernel - 1) * dilation };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_ple_conv"));
+        enc.set_buffer(0, Some(act), normed);
+        enc.set_buffer(1, Some(act), gated);
+        enc.set_buffer(2, Some(act), res);
+        enc.set_buffer(3, Some(state), state_off);
+        enc.set_buffer(4, Some(arena), conv_w.off);
+        enc.set_bytes(5, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: channels as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_delta_x(&self, enc: &ComputeCommandEncoderRef, qkv: Act, z: Act, a: Act, b: Act, out: Act, state_off: u64, conv_w: &TensorRef, ssm_a: &TensorRef, dt_bias: &TensorRef, norm_w: &TensorRef, k_heads: u32, v_heads: u32, lin_dim: u32, conv_kernel: u32, eps: f32, sigmoid_gate: bool, tiled: bool) {
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        let state = self.state_buf.as_ref().expect("state buffer");
+        let conv_dim = (2 * k_heads + v_heads) * lin_dim;
+        // 1. causal conv over the qkv stream (in place, silu).
+        #[repr(C)]
+        struct CP { conv_dim: u32, kern: u32 }
+        let cp = CP { conv_dim, kern: conv_kernel };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_delta_conv"));
+        enc.set_buffer(0, Some(act), qkv);
+        enc.set_buffer(1, Some(state), state_off);
+        enc.set_buffer(2, Some(arena), conv_w.off);
+        enc.set_bytes(3, std::mem::size_of::<CP>() as u64, &cp as *const CP as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: conv_dim as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        // 2. L2 norms of q and k (q also scaled by 1/sqrt(lin_dim)).
+        #[repr(C)]
+        struct NP { k_heads: u32, lin_dim: u32, eps: f32 }
+        let np = NP { k_heads, lin_dim, eps };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_delta_norm_qk"));
+        enc.set_buffer(0, Some(act), qkv);
+        enc.set_bytes(1, std::mem::size_of::<NP>() as u64, &np as *const NP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (2 * k_heads) as u64, height: 1, depth: 1 },
+            MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        // 3. the recurrent step proper.
+        #[repr(C)]
+        struct SP { state_off: u64, k_base: u32, v_base: u32, nk: u32, ratio: u32, lin_dim: u32, tiled: u32 }
+        let sp = SP {
+            state_off: ((conv_kernel - 1) * conv_dim) as u64,
+            k_base: k_heads * lin_dim,
+            v_base: 2 * k_heads * lin_dim,
+            nk: k_heads,
+            ratio: if k_heads > 0 { v_heads / k_heads } else { 1 },
+            lin_dim,
+            tiled: tiled as u32,
+        };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_delta_step"));
+        enc.set_buffer(0, Some(act), qkv);
+        enc.set_buffer(1, Some(act), a);
+        enc.set_buffer(2, Some(act), b);
+        enc.set_buffer(3, Some(state), state_off);
+        enc.set_buffer(4, Some(arena), ssm_a.off);
+        enc.set_buffer(5, Some(arena), dt_bias.off);
+        enc.set_buffer(6, Some(act), out);
+        enc.set_bytes(7, std::mem::size_of::<SP>() as u64, &sp as *const SP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (v_heads * lin_dim) as u64, height: 1, depth: 1 },
+            MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        // 4. gated RMS norm over the step output.
+        #[repr(C)]
+        struct GP { lin_dim: u32, eps: f32, sigmoid_gate: u32 }
+        let gp = GP { lin_dim, eps, sigmoid_gate: sigmoid_gate as u32 };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_delta_gnorm"));
+        enc.set_buffer(0, Some(act), out);
+        enc.set_buffer(1, Some(act), z);
+        enc.set_buffer(2, Some(arena), norm_w.off);
+        enc.set_bytes(3, std::mem::size_of::<GP>() as u64, &gp as *const GP as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: v_heads as u64, height: 1, depth: 1 },
+            MTLSize { width: 128, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_norm_rope(&self, enc: &ComputeCommandEncoderRef, x: Act, w: &TensorRef, fr: &TensorRef, heads: u32, n: u32, rope_dim: u32, eps: f32, pos: usize) {
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        #[repr(C)]
+        struct P { n: u32, rope_dim: u32, eps: f32, pos: u32 }
+        let prm = P { n, rope_dim, eps, pos: pos as u32 };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_norm_rope"));
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(arena), w.off);
+        enc.set_buffer(2, Some(arena), fr.off);
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: heads as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_head_prep_x(&self, enc: &ComputeCommandEncoderRef, qp: Act, q: Act, gate: Act, kk: Act, vv: Act, kv: &KvState, layer: usize, q_norm: &TensorRef, k_norm: &TensorRef, fr: &TensorRef, heads: u32, kvh: u32, hd: u32, rope_dim: u32, eps: f32, pos: usize) {
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        let kvbuf = kv.buf.as_ref().expect("kv buffer");
+        #[repr(C)]
+        struct P { pos: u32, heads: u32, kvh: u32, hd: u32, qkv_dim: u32, eps: f32, rope_dim: u32 }
+        let prm = P { pos: pos as u32, heads, kvh, hd, qkv_dim: kvh * hd, eps, rope_dim };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_head_prep"));
+        enc.set_buffer(0, Some(act), qp);
+        enc.set_buffer(1, Some(act), q);
+        enc.set_buffer(2, Some(act), gate);
+        enc.set_buffer(3, Some(act), kk);
+        enc.set_buffer(4, Some(act), vv);
+        enc.set_buffer(5, Some(kvbuf), kv.k_off[layer]);
+        enc.set_buffer(6, Some(kvbuf), kv.v_off[layer]);
+        enc.set_buffer(7, Some(arena), q_norm.off);
+        enc.set_buffer(8, Some(arena), k_norm.off);
+        enc.set_buffer(9, Some(arena), fr.off);
+        enc.set_bytes(10, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (heads + kvh) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_attn_gather(&self, enc: &ComputeCommandEncoderRef, q: Act, kv: &KvState, layer: usize, out: Act, heads: u32, hd: u32, kvh: u32, scale: f32, idx: Act, n_idx: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        let kvbuf = kv.buf.as_ref().expect("kv buffer");
+        #[repr(C)]
+        struct P { n_idx: u32, hd: u32, kvh: u32, grp: u32, scale: f32 }
+        let prm = P { n_idx, hd, kvh, grp: heads / kvh, scale };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_attn_gather"));
+        enc.set_buffer(0, Some(act), q);
+        enc.set_buffer(1, Some(kvbuf), kv.k_off[layer]);
+        enc.set_buffer(2, Some(kvbuf), kv.v_off[layer]);
+        enc.set_buffer(3, Some(act), idx);
+        enc.set_buffer(4, Some(act), out);
+        enc.set_bytes(5, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: heads as u64, height: 1, depth: 1 },
             MTLSize { width: 256, height: 1, depth: 1 },
         );
     }
@@ -14789,7 +15707,28 @@ kernel void moe_route1(
                     );
                 }
             }
-            Fmt::F32 => unreachable!("F32 matvec declined by graph_supported"),
+            Fmt::Q2K => {
+                let kpipe = self.keel_q2k_pipe(out, inn);
+                enc.set_compute_pipeline_state(&kpipe);
+                enc.set_buffer(0, Some(arena), w.off);
+                let (groups, threads) = crate::keel::q2k_grid(out);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+                return;
+            }
+            Fmt::F32 => {
+                let kpipe = self.keel_f32_pipe(out, inn);
+                enc.set_compute_pipeline_state(&kpipe);
+                enc.set_buffer(0, Some(arena), w.off);
+                let (groups, threads) = crate::keel::f32_grid(out, inn);
+                enc.dispatch_thread_groups(
+                    MTLSize { width: groups as u64, height: 1, depth: 1 },
+                    MTLSize { width: threads as u64, height: 1, depth: 1 },
+                );
+                return;
+            }
         }
     }
 

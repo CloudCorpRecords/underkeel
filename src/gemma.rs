@@ -3726,6 +3726,7 @@ fn core_stage_raw(
         crate::core::Fmt::F16 => 1,
         crate::core::Fmt::BF16 => 30,
         crate::core::Fmt::F32 => 0,
+        crate::core::Fmt::Q2K => return None,
         crate::core::Fmt::MlxQ4 => return None,
         crate::core::Fmt::MlxQ2 => return None,
     };

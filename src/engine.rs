@@ -55,14 +55,45 @@ enum Backend {
         cache: GemmaCache,
         cached_tokens: Vec<u32>,
     },
-    /// Q4-B/C: qwen4exp runs on the platform-independent f32 forward
-    /// driver (crate::qwen4_fwd) — verified against an independent
-    /// reference on synthetic fixtures; the device graph wiring is the
-    /// staged follow-on (see QWEN4-BC-FORWARD.md).
+    /// Q4-B/C + Q4-D: qwen4exp runs on the platform-independent
+    /// f32 forward driver (crate::qwen4_fwd) by default, or on
+    /// the Metal device graph (crate::qwen4_metal) under
+    /// UNDERKEEL_QWEN4_METAL=1.
     Qwen4 {
-        model: crate::qwen4_fwd::Qwen4Model,
+        model: Qwen4Backend,
         cached_tokens: Vec<u32>,
     },
+}
+
+/// The qwen4exp backend: the CPU f32 driver (default; the
+/// semantic oracle) or the Q4-D Metal device graph. The generate
+/// path talks to this enum only.
+enum Qwen4Backend {
+    Cpu(crate::qwen4_fwd::Qwen4Model),
+    Metal(crate::qwen4_metal::Qwen4MetalModel),
+}
+
+impl Qwen4Backend {
+    fn reset(&mut self) {
+        match self {
+            Qwen4Backend::Cpu(m) => m.reset(),
+            Qwen4Backend::Metal(m) => m.reset(),
+        }
+    }
+
+    fn pos(&self) -> usize {
+        match self {
+            Qwen4Backend::Cpu(m) => m.pos(),
+            Qwen4Backend::Metal(m) => m.pos(),
+        }
+    }
+
+    fn forward_token(&mut self, tok: u32) -> Result<&[f32], String> {
+        match self {
+            Qwen4Backend::Cpu(m) => m.forward_token(tok),
+            Qwen4Backend::Metal(m) => m.forward_token(tok),
+        }
+    }
 }
 
 pub struct UnderkeelEngine {
@@ -108,21 +139,38 @@ impl UnderkeelEngine {
             let plan = crate::qwen4::build_plan(&model.hdr).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, e)
             })?;
-            // Q4-D: the Metal fast path is staged behind an env
-            // flag. Stages 1-4 validate residency against the plan
-            // and land the HC/embedding/head, MoE and DeltaNet Keel programs;
-            // the load still refuses by name until the device graph
-            // wiring exists. The default (flag unset or "0") is
-            // the verified CPU driver below, unchanged.
+            // Q4-D: the Metal fast path behind an env flag. With
+            // the flag set, the stage-6 device graph
+            // (crate::qwen4_metal) takes the file; a refusal is
+            // named and never falls back silently. The default
+            // (flag unset or "0") is the verified CPU driver
+            // below, unchanged.
             if std::env::var("UNDERKEEL_QWEN4_METAL").map_or(false, |v| v != "0") {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    format!(
-                        "{}\n{}",
-                        crate::qwen4::admission_message(&plan),
-                        crate::qwen4_metal::stage5_refusal(&plan)
-                    ),
-                ));
+                return match crate::qwen4_metal::Qwen4MetalModel::load(p, max_ctx.max(256)) {
+                    Ok(mm) => {
+                        let tokenizer = Tokenizer::from_gguf(p)?;
+                        Ok(Self {
+                            model_name: model_name.to_string(),
+                            model_path: p.to_path_buf(),
+                            arch,
+                            weight_bytes: plan.total_bytes - plan.unsupported_bytes,
+                            max_ctx: max_ctx.max(256),
+                            kv_fmt: KvFmt::F32,
+                            tokenizer,
+                            backend: Backend::Qwen4 {
+                                model: Qwen4Backend::Metal(mm),
+                                cached_tokens: Vec::new(),
+                            },
+                        })
+                    }
+                    Err(e) => Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        format!(
+                            "{}\nMetal fast path (Q4-D) refused this file: {e}",
+                            crate::qwen4::admission_message(&plan)
+                        ),
+                    )),
+                };
             }
             match crate::qwen4_fwd::Qwen4Model::load(p) {
                 Ok(qm) => {
@@ -135,7 +183,7 @@ impl UnderkeelEngine {
                         max_ctx: max_ctx.max(256),
                         kv_fmt: KvFmt::F32,
                         tokenizer,
-                        backend: Backend::Qwen4 { model: qm, cached_tokens: Vec::new() },
+                        backend: Backend::Qwen4 { model: Qwen4Backend::Cpu(qm), cached_tokens: Vec::new() },
                     });
                 }
                 Err(e) => {

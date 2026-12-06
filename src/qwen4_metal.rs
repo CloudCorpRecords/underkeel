@@ -38,7 +38,7 @@
 //!   the CPU driver on the fixture, comparing the recurrent
 //!   state per head, with a synthetic gate proving the
 //!   pairing parameter discriminates.
-//! - Stage 5 (this code): the full-attention block — fused
+//! - Stage 5: the full-attention block — fused
 //!   q+gate projection, per-head norms, partial NEOX rope,
 //!   the KV cache arena — with position selection by the
 //!   lightning indexer (pool/score/select as a general Keel
@@ -49,9 +49,16 @@
 //!   entering as a first-class input. Gated by a block-level
 //!   differential against the CPU driver on the fixture,
 //!   with indexer selection required to agree exactly.
-//! - Later stages add the device graph wiring and chunked
-//!   prefill. Each stage gates against the CPU driver before
-//!   the next begins.
+//! - Stage 6 (this code): the device graph wiring —
+//!   [`Qwen4MetalModel`] assembles the full 40-layer graph from
+//!   the stage 1-5 descriptors on the engine's Metal graph
+//!   substrate (general ops only; Q2_K and F32 matvec lowerings
+//!   added to Keel), the flag-on path goes live for the real
+//!   files, and the G2 teacher-forced pass on the real Q4_K_M
+//!   is this stage's end-to-end gate.
+//! - Stage 7 adds chunked/GEMM prefill and the record protocol.
+//!   Each stage gates against the CPU driver before the next
+//!   begins.
 
 use crate::keel;
 use crate::qwen4::{Disposition, Qwen4Config, Qwen4LoadPlan};
@@ -930,6 +937,1106 @@ pub fn delta_block(
         .map_err(|e| e.to_string())
 }
 
+
+// ---------------------------------------------------------------------------
+// Stage 6: the device graph — Qwen4MetalModel.
+//
+// The full 40-layer qwen4exp graph assembled from the stage 1-5
+// descriptors and executed on the device: every Load tensor staged
+// verbatim into the weight arena (the Q2_K expert stacks through
+// the new Keel Q2_K matvec lowering, the f32 router through the new
+// Keel F32 lowering), hyper-connections / DeltaNet / gated
+// attention / MoE composed from the general graph ops (the
+// parameterized core.rs op set + MSL_Q4X epilogues), decode as one
+// token graph per token, split into command buffers only at the
+// host-decision points (MoE routing, sparse-indexer selection) —
+// the engine's non-fused MoE convention. The two host-resident
+// tables (token embedding, PLE table) enter through host gathers,
+// exactly the class the stage-5 design left on the host; all other
+// state (DeltaNet state, PLE conv history, KV rows, indexer raw
+// rows are mirrored host-side for selection only) is device-side.
+//
+// The CPU f32 driver remains the oracle and the default; this path
+// runs only under UNDERKEEL_QWEN4_METAL=1 and refuses by name —
+// residency, structural gates, unsupported dtypes — rather than
+// falling back silently.
+// ---------------------------------------------------------------------------
+
+use crate::core::{Act, Fmt, KvFmt, KvState, Op, Prologue, Runtime, TensorRef};
+use crate::gguf::TensorInfo;
+use crate::gguf_llm::GgufModel;
+use std::collections::HashMap;
+use std::path::Path;
+
+fn mv(w: TensorRef, x: Act, y: Act, inn: usize, out: usize) -> Op {
+    Op::Matvec { w, x, y, inn, out, pro: Prologue::None, cap: 0.0 }
+}
+
+fn rn(x: Act, y: Act, w: TensorRef, n: usize, eps: f32) -> Op {
+    Op::RmsNorm { x, y, w: Some(w), rows: 1, n, eps }
+}
+
+/// A gamma slice of a staged norm tensor, `float_off` elements in.
+fn gamma_slice(base: &TensorRef, float_off: usize) -> TensorRef {
+    TensorRef {
+        off: base.off + (float_off * 4) as u64,
+        len: base.len.saturating_sub((float_off * 4) as u64),
+        fmt: base.fmt,
+        rows: 1,
+        cols: base.cols,
+    }
+}
+
+fn row_bytes(fmt: Fmt, cols: usize) -> u64 {
+    match fmt {
+        Fmt::Q4_0 => (cols / 32 * 18) as u64,
+        Fmt::Q8_0 => (cols / 32 * 34) as u64,
+        Fmt::Q2K => (cols / 256 * 84) as u64,
+        Fmt::Q4_K => (cols / 256 * 144) as u64,
+        Fmt::Q5_K => (cols / 256 * 176) as u64,
+        Fmt::Q6_K => (cols / 256 * 210) as u64,
+        Fmt::Mxfp4 => (cols / 32 * 17) as u64,
+        Fmt::F16 | Fmt::BF16 => (cols * 2) as u64,
+        Fmt::F32 => (cols * 4) as u64,
+        Fmt::MlxQ4 | Fmt::MlxQ2 => 0,
+    }
+}
+
+fn expert_slice(base: &TensorRef, e: usize, rows: usize, cols: usize) -> TensorRef {
+    let rb = row_bytes(base.fmt, cols);
+    TensorRef {
+        off: base.off + (e * rows) as u64 * rb,
+        len: rows as u64 * rb,
+        fmt: base.fmt,
+        rows: rows as u64,
+        cols: cols as u64,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HcDevice {
+    norm: TensorRef,
+    down_inject: Option<TensorRef>,
+    down: Option<TensorRef>,
+    inject_w: Option<TensorRef>,
+    up: TensorRef,
+}
+
+impl HcDevice {
+    /// Whether this module scatters an inject vector (and so its
+    /// combine uses the gated form rather than the plain add the
+    /// zero-inject slot encodes).
+    fn scatters(&self) -> bool {
+        self.down_inject.is_some() || self.inject_w.is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DeltaDevice {
+    qkv_gate: TensorRef,
+    conv1d: TensorRef,
+    beta_alpha: TensorRef,
+    ssm_a: TensorRef,
+    dt_bias: TensorRef,
+    norm: TensorRef,
+    out: TensorRef,
+    state_off: u64,
+}
+
+#[derive(Clone)]
+struct IndexerDevice {
+    q_proj: TensorRef,
+    k_proj: TensorRef,
+    q_norm: TensorRef,
+    k_norm_host: Vec<f32>,
+}
+
+#[derive(Clone)]
+struct AttnDevice {
+    q: TensorRef,
+    k: TensorRef,
+    v: TensorRef,
+    q_norm: TensorRef,
+    k_norm: TensorRef,
+    out: TensorRef,
+    indexer: Option<IndexerDevice>,
+    kv_index: usize,
+    ratio: usize,
+    budget: usize,
+}
+
+enum MixerDevice {
+    Delta(DeltaDevice),
+    Attn(AttnDevice),
+}
+
+#[derive(Clone)]
+struct MoeDevice {
+    router: TensorRef,
+    gate_exps: TensorRef,
+    up_exps: TensorRef,
+    down_exps: TensorRef,
+    gate_sh: TensorRef,
+    up_sh: TensorRef,
+    down_sh: TensorRef,
+    gate_inp_host: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+struct PleDevice {
+    key: TensorRef,
+    value: TensorRef,
+    norm_key: TensorRef,
+    norm_query: TensorRef,
+    norm_conv: TensorRef,
+    conv1d: TensorRef,
+    state_off: u64,
+}
+
+struct LayerDevice {
+    hc_attn: HcDevice,
+    mixer: MixerDevice,
+    hc_ffn: HcDevice,
+    moe: MoeDevice,
+    ple: Option<PleDevice>,
+}
+
+/// Host mirror of one sparse layer's indexer state: the raw rows
+/// (read back from the device per token) and the pooled blocks,
+/// maintained with the Keel LightningIndexerProgram so selection
+/// is the gated CPU composition, not a re-derivation.
+struct SparseMirror {
+    prog: keel::LightningIndexerProgram,
+    raw: Vec<Vec<f32>>,
+    pools: Vec<Vec<f32>>,
+}
+
+/// The Metal fast-path model: the stage-6 device graph for
+/// qwen4exp, behind UNDERKEEL_QWEN4_METAL=1.
+pub struct Qwen4MetalModel {
+    rt: Runtime,
+    cfg: Qwen4Config,
+    hc_desc: HcDescriptor,
+    moe_desc: MoeDescriptor,
+    delta_desc: DeltaDescriptor,
+    layers: Vec<LayerDevice>,
+    head_hc: HcDevice,
+    out_w: TensorRef,
+    fr_ref: TensorRef,
+    gm: GgufModel,
+    embd_info: TensorInfo,
+    ple_info: Option<TensorInfo>,
+    ple_layer: Option<usize>,
+    ple_eos: u32,
+    inv_freq: Vec<f32>,
+    kv: KvState,
+    kv_cap: usize,
+    pos: usize,
+    tokens: Vec<u32>,
+    logits_buf: Vec<f32>,
+    mirrors: HashMap<usize, SparseMirror>,
+    // activation slots
+    s_emb: Act,
+    s_res: Act,
+    s_xn: Act,
+    s_li: Act,
+    s_lo: Act,
+    s_inj: Act,
+    s_injraw: Act,
+    s_inj0: Act,
+    s_gate: Act,
+    s_cur: Act,
+    s_qkvz: Act,
+    s_ba: Act,
+    s_yg: Act,
+    s_bout: Act,
+    s_qp: Act,
+    s_q: Act,
+    s_agate: Act,
+    s_kk: Act,
+    s_vv: Act,
+    s_aout: Act,
+    s_raw: Act,
+    s_qi: Act,
+    s_router: Act,
+    s_ge: Act,
+    s_ue: Act,
+    s_acte: Act,
+    s_de: Act,
+    s_moe: Act,
+    s_pemb: Act,
+    s_pkey: Act,
+    s_pkeyn: Act,
+    s_pquery: Act,
+    s_pval: Act,
+    s_pgated: Act,
+    s_pnormed: Act,
+    s_idx: Act,
+    s_logits: Act,
+}
+
+// The engine drives the model from its scheduler threads under
+// the same contract the CPU driver carries.
+unsafe impl Send for Qwen4MetalModel {}
+unsafe impl Sync for Qwen4MetalModel {}
+
+impl Qwen4MetalModel {
+    /// Load a qwen4exp file (single or split GGUF) onto the
+    /// device. `kv_cap` bounds the F32 KV arena in positions; the
+    /// forward refuses by name past it.
+    pub fn load<P: AsRef<Path>>(path: P, kv_cap: usize) -> Result<Self, String> {
+        let path = path.as_ref();
+        let gm = GgufModel::open(path)
+            .map_err(|e| format!("qwen4exp metal: cannot open model: {e}"))?;
+        let hdr = &gm.hdr;
+        let cfg = crate::qwen4::parse_config(hdr)?;
+        let plan = crate::qwen4::build_plan(hdr)?;
+
+        // ---- structural gates: the CPU driver's, by name ----
+        if cfg.expert_count == 0 {
+            return Err("qwen4exp metal: dense (non-MoE) FFN variant is not wired in this driver".into());
+        }
+        if cfg.ple_layers.len() > 1 {
+            return Err(format!(
+                "qwen4exp metal: {} PLE layers listed; the reference implementation supports exactly one",
+                cfg.ple_layers.len()
+            ));
+        }
+        let ple_layer = cfg.ple_layers.first().map(|&p| p as usize);
+        if let Some(pl) = ple_layer {
+            if pl >= cfg.layers || !cfg.recurrent_layers[pl] {
+                return Err(format!("qwen4exp metal: PLE layer {pl} is not a recurrent layer"));
+            }
+        }
+        let mut kpool = 0i32;
+        for (il, &r) in cfg.compress_ratios.iter().enumerate() {
+            if r != 0 && !cfg.recurrent_layers.get(il).copied().unwrap_or(true) {
+                if kpool != 0 && r != kpool {
+                    return Err(format!(
+                        "qwen4exp metal: mixed nonzero compress ratios ({kpool} and {r}); only one shared ratio is wired"
+                    ));
+                }
+                kpool = r;
+            }
+        }
+        if cfg.ssm_inner_size != cfg.ssm_time_step_rank * cfg.ssm_state_size {
+            return Err("qwen4exp metal: ssm.inner_size != time_step_rank * state_size".into());
+        }
+        let ple_eos = if ple_layer.is_none() {
+            0
+        } else {
+            hdr.get("qwen4exp.ple.eos_token_id")
+                .and_then(|v| v.as_u64())
+                .ok_or("qwen4exp metal: PLE present but qwen4exp.ple.eos_token_id is missing")?
+                as u32
+        };
+
+        // ---- residency gate (stage 1 accounting) ----
+        let res = residency(&plan);
+        if res.device_bytes > DEVICE_BUFFER_CAP_BYTES {
+            return Err(format!(
+                "qwen4exp metal: device set {}.{:02} GB exceeds the {} GB single-buffer cap ({} tensors; PLE host set {}.{:02} GB stays on the host)",
+                res.device_bytes / 1_000_000_000,
+                (res.device_bytes % 1_000_000_000) / 10_000_000,
+                DEVICE_BUFFER_CAP_BYTES / 1_000_000_000,
+                res.tensor_count,
+                res.host_bytes / 1_000_000_000,
+                (res.host_bytes % 1_000_000_000) / 10_000_000,
+            ));
+        }
+
+        let hc_desc = HcDescriptor::from_config(&cfg);
+        let moe_desc = MoeDescriptor::from_config(&cfg);
+        let delta_desc = DeltaDescriptor::from_config(&cfg);
+        let (h, hc) = (cfg.hidden, cfg.hc_count);
+        let wide = h * hc;
+        let (d, nk, nv) = (cfg.ssm_state_size, cfg.ssm_group_count, cfg.ssm_time_step_rank);
+        let conv_dim = (2 * nk + nv) * d;
+        let vd = nv * d;
+        let max_ff = cfg.expert_ff.max(cfg.shared_expert_ff);
+        let kv_cap = kv_cap.max(64);
+
+        // ---- activation arena budget ----
+        let slot_floats: usize = [
+            h, wide, wide, cfg.hc_low_rank + hc, cfg.hc_low_rank, hc, hc, hc, wide, h,
+            conv_dim + vd, 2 * nv, vd, h,
+            cfg.heads * 2 * cfg.head_dim, cfg.heads * cfg.head_dim, cfg.heads * cfg.head_dim,
+            cfg.kv_heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim, cfg.heads * cfg.head_dim,
+            cfg.indexer_head_dim, cfg.indexer_heads * cfg.indexer_head_dim,
+            cfg.expert_count, max_ff, max_ff, max_ff, h, h,
+            hc_desc_wide_emb(&cfg), wide, wide, wide, h, wide, wide,
+            kv_cap, cfg.vocab,
+        ]
+        .iter()
+        .sum();
+        let act_bytes = (slot_floats * 4) as u64 + 1_000_000;
+
+        let mut rt = Runtime::new().ok_or("qwen4exp metal: no Metal device available")?;
+        rt.begin_model(res.device_bytes + 8_000_000, act_bytes)
+            .map_err(|e| format!("qwen4exp metal: {e}"))?;
+
+        // ---- stage the device set, verbatim ----
+        let mut refs: HashMap<String, TensorRef> = HashMap::new();
+        for td in &plan.tensors {
+            if !matches!(td.disposition, Disposition::Load) {
+                continue;
+            }
+            let t = hdr.tensor(&td.name).ok_or_else(|| {
+                format!("qwen4exp metal: plan names tensor '{}' the header does not carry", td.name)
+            })?;
+            let fmt = crate::gguf_llm::gguf_fmt(t.dtype).ok_or_else(|| {
+                format!(
+                    "qwen4exp metal: tensor '{}' has dtype {} with no device lowering",
+                    td.name, t.dtype
+                )
+            })?;
+            let d0 = t.dims.first().copied().unwrap_or(0);
+            let d1 = t.dims.get(1).copied().unwrap_or(1);
+            // The two depthwise-conv weight tensors are consumed by
+            // kernels that read f32; a half-precision source is
+            // dequantized once at load (both are kilobytes-to-megabytes
+            // class, never a matvec stack).
+            let staged = if td.name.ends_with("conv1d.weight") && fmt != Fmt::F32 {
+                let f32s = gm.tensor_f32(t).map_err(|e| format!("qwen4exp metal: {e}"))?;
+                let bytes: Vec<u8> = f32s.iter().flat_map(|v| v.to_le_bytes()).collect();
+                rt.stage(&bytes, Fmt::F32, d1, d0)
+            } else {
+                let bytes = gm.tensor_bytes(t).map_err(|e| format!("qwen4exp metal: {e}"))?;
+                rt.stage(bytes, fmt, d1, d0)
+            };
+            refs.insert(td.name.clone(), staged);
+        }
+        // The shared rope table (inv_freq), staged as an f32 tensor.
+        let inv_freq: Vec<f32> = (0..cfg.rope_dim / 2)
+            .map(|i| (cfg.rope_base as f32).powf(-2.0 * i as f32 / cfg.rope_dim as f32))
+            .collect();
+        let fr_bytes: Vec<u8> = inv_freq.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fr_ref = rt.stage(&fr_bytes, Fmt::F32, 1, inv_freq.len() as u64);
+        rt.finish_staging();
+
+        let need = |name: &str| -> Result<TensorRef, String> {
+            refs.get(name).copied().ok_or_else(|| {
+                format!("qwen4exp metal: missing device tensor '{name}'")
+            })
+        };
+        let hc_of = |prefix: &str| -> Result<HcDevice, String> {
+            let norm = need(&format!("{prefix}_norm.weight"))?;
+            let up = need(&format!("{prefix}_up.weight"))?;
+            if refs.contains_key(&format!("{prefix}_down_inject.weight")) {
+                Ok(HcDevice {
+                    norm,
+                    up,
+                    down_inject: Some(need(&format!("{prefix}_down_inject.weight"))?),
+                    down: None,
+                    inject_w: None,
+                })
+            } else {
+                Ok(HcDevice {
+                    norm,
+                    up,
+                    down_inject: None,
+                    down: Some(need(&format!("{prefix}_down.weight"))?),
+                    inject_w: refs.get(&format!("{prefix}_inject.weight")).copied(),
+                })
+            }
+        };
+
+        // ---- recurrent + PLE state arena ----
+        let delta_slot_floats = ((cfg.ssm_conv_kernel - 1) * conv_dim + nv * d * d) as u64;
+        let ple_hist = (cfg.ple_conv_kernel.saturating_sub(1)) * cfg.ple_ngram_size;
+        let ple_slot_floats = (ple_hist * wide) as u64;
+        let mut state_bytes = 0u64;
+        let mut delta_offs: Vec<u64> = Vec::new();
+        for il in 0..cfg.layers {
+            if cfg.recurrent_layers[il] {
+                delta_offs.push(state_bytes);
+                state_bytes += delta_slot_floats * 4 + 64;
+            } else {
+                delta_offs.push(0);
+            }
+        }
+        let ple_state_off = state_bytes;
+        if ple_layer.is_some() {
+            state_bytes += ple_slot_floats * 4 + 64;
+        }
+        rt.begin_state(state_bytes.max(4));
+
+        // ---- layers ----
+        let mut layers: Vec<LayerDevice> = Vec::with_capacity(cfg.layers);
+        let mut kv_index = 0usize;
+        let mut mirrors: HashMap<usize, SparseMirror> = HashMap::new();
+        for il in 0..cfg.layers {
+            let p = format!("blk.{il}.");
+            let hc_attn = hc_of(&format!("{p}hc_attn"))?;
+            let hc_ffn = hc_of(&format!("{p}hc_ffn"))?;
+            let mixer = if cfg.recurrent_layers[il] {
+                MixerDevice::Delta(DeltaDevice {
+                    qkv_gate: need(&format!("{p}attn_qkv_gate.weight"))?,
+                    conv1d: need(&format!("{p}ssm_conv1d.weight"))?,
+                    beta_alpha: need(&format!("{p}ssm_beta_alpha.weight"))?,
+                    ssm_a: need(&format!("{p}ssm_a"))?,
+                    dt_bias: need(&format!("{p}ssm_dt.bias"))?,
+                    norm: need(&format!("{p}ssm_norm.weight"))?,
+                    out: need(&format!("{p}ssm_out.weight"))?,
+                    state_off: delta_offs[il],
+                })
+            } else {
+                let adesc = AttnDescriptor::from_config(&cfg, il);
+                let indexer = match &adesc.indexer {
+                    Some(ix) => {
+                        let _k_norm_t = need(&format!("{p}indexer.k_norm.weight"))?;
+                        let k_norm_host = gm
+                            .tensor_f32(hdr.tensor(&format!("{p}indexer.k_norm.weight")).unwrap())
+                            .map_err(|e| format!("qwen4exp metal: {e}"))?;
+                        mirrors.insert(
+                            il,
+                            SparseMirror {
+                                prog: keel::LightningIndexerProgram::new(
+                                    ix.heads, ix.dim, adesc.rope_dim, ix.block, ix.top_k, adesc.eps,
+                                )
+                                .map_err(|e| e.to_string())?,
+                                raw: Vec::new(),
+                                pools: Vec::new(),
+                            },
+                        );
+                        Some(IndexerDevice {
+                            q_proj: need(&format!("{p}indexer.q_proj.weight"))?,
+                            k_proj: need(&format!("{p}indexer.k_proj.weight"))?,
+                            q_norm: need(&format!("{p}indexer.q_norm.weight"))?,
+                            k_norm_host,
+                        })
+                    }
+                    None => None,
+                };
+                let dev = AttnDevice {
+                    q: need(&format!("{p}attn_q.weight"))?,
+                    k: need(&format!("{p}attn_k.weight"))?,
+                    v: need(&format!("{p}attn_v.weight"))?,
+                    q_norm: need(&format!("{p}attn_q_norm.weight"))?,
+                    k_norm: need(&format!("{p}attn_k_norm.weight"))?,
+                    out: need(&format!("{p}attn_output.weight"))?,
+                    indexer,
+                    kv_index,
+                    ratio: adesc.indexer.map(|ix| ix.block).unwrap_or(0),
+                    budget: adesc.indexer.map(|ix| ix.top_k / ix.block).unwrap_or(0),
+                };
+                kv_index += 1;
+                MixerDevice::Attn(dev)
+            };
+            let gate_inp_host = gm
+                .tensor_f32(hdr.tensor(&format!("{p}ffn_gate_inp_shexp.weight")).ok_or(
+                    format!("qwen4exp metal: missing tensor '{p}ffn_gate_inp_shexp.weight'"),
+                )?)
+                .map_err(|e| format!("qwen4exp metal: {e}"))?;
+            let moe = MoeDevice {
+                router: need(&format!("{p}ffn_gate_inp.weight"))?,
+                gate_exps: need(&format!("{p}ffn_gate_exps.weight"))?,
+                up_exps: need(&format!("{p}ffn_up_exps.weight"))?,
+                down_exps: need(&format!("{p}ffn_down_exps.weight"))?,
+                gate_sh: need(&format!("{p}ffn_gate_shexp.weight"))?,
+                up_sh: need(&format!("{p}ffn_up_shexp.weight"))?,
+                down_sh: need(&format!("{p}ffn_down_shexp.weight"))?,
+                gate_inp_host,
+            };
+            let ple = if ple_layer == Some(il) {
+                Some(PleDevice {
+                    key: need(&format!("{p}ple_key.weight"))?,
+                    value: need(&format!("{p}ple_value.weight"))?,
+                    norm_key: need(&format!("{p}ple_norm_key.weight"))?,
+                    norm_query: need(&format!("{p}ple_norm_query.weight"))?,
+                    norm_conv: need(&format!("{p}ple_norm_conv.weight"))?,
+                    conv1d: need(&format!("{p}ple_conv1d.weight"))?,
+                    state_off: ple_state_off,
+                })
+            } else {
+                None
+            };
+            layers.push(LayerDevice { hc_attn, mixer, hc_ffn, moe, ple });
+        }
+        let head_hc = hc_of("output_hc")?;
+        let out_w = match refs.get("output.weight") {
+            Some(r) => *r,
+            None => need("token_embd.weight")?,
+        };
+        let embd_info = hdr.tensor("token_embd.weight").cloned().ok_or(
+            "qwen4exp metal: missing tensor 'token_embd.weight'",
+        )?;
+        let ple_info = if ple_layer.is_some() {
+            Some(hdr.tensor("per_layer_token_embd.weight").cloned().ok_or(
+                "qwen4exp metal: missing tensor 'per_layer_token_embd.weight'",
+            )?)
+        } else {
+            None
+        };
+
+        // ---- KV arena (attention layers only, F32) ----
+        let kv_dim = cfg.kv_heads * cfg.head_dim;
+        let region = crate::core::align256((kv_cap * kv_dim * 4) as u64);
+        let n_attn = kv_index;
+        let kv_buf = rt
+            .alloc_kv(region * 2 * n_attn as u64)
+            .ok_or("qwen4exp metal: KV allocation failed")?;
+        let mut k_off = Vec::with_capacity(n_attn);
+        let mut v_off = Vec::with_capacity(n_attn);
+        let mut cur = 0u64;
+        for _ in 0..n_attn {
+            k_off.push(cur);
+            cur += region;
+            v_off.push(cur);
+            cur += region;
+        }
+        let kv = KvState { buf: Some(kv_buf), k_off, v_off, cap: kv_cap, layers: n_attn, dead: false, kv_fmt: KvFmt::F32 };
+
+        // ---- activation slots ----
+        let mut alloc = |n: usize| -> Act { rt.act_alloc((n * 4) as u64) };
+        let s_emb = alloc(h);
+        let s_res = alloc(wide);
+        let s_xn = alloc(wide);
+        let s_li = alloc(cfg.hc_low_rank + hc);
+        let s_lo = alloc(cfg.hc_low_rank);
+        let s_inj = alloc(hc);
+        let s_injraw = alloc(hc);
+        let s_inj0 = alloc(hc);
+        let s_gate = alloc(wide);
+        let s_cur = alloc(h);
+        let s_qkvz = alloc(conv_dim + vd);
+        let s_ba = alloc(2 * nv);
+        let s_yg = alloc(vd);
+        let s_bout = alloc(h);
+        let s_qp = alloc(cfg.heads * 2 * cfg.head_dim);
+        let s_q = alloc(cfg.heads * cfg.head_dim);
+        let s_agate = alloc(cfg.heads * cfg.head_dim);
+        let s_kk = alloc(cfg.kv_heads * cfg.head_dim);
+        let s_vv = alloc(cfg.kv_heads * cfg.head_dim);
+        let s_aout = alloc(cfg.heads * cfg.head_dim);
+        let s_raw = alloc(cfg.indexer_head_dim.max(1));
+        let s_qi = alloc((cfg.indexer_heads * cfg.indexer_head_dim).max(1));
+        let s_router = alloc(cfg.expert_count);
+        let s_ge = alloc(max_ff);
+        let s_ue = alloc(max_ff);
+        let s_acte = alloc(max_ff);
+        let s_de = alloc(h);
+        let s_moe = alloc(h);
+        let s_pemb = alloc(hc_desc_wide_emb(&cfg));
+        let s_pkey = alloc(wide);
+        let s_pkeyn = alloc(wide);
+        let s_pquery = alloc(wide);
+        let s_pval = alloc(h);
+        let s_pgated = alloc(wide);
+        let s_pnormed = alloc(wide);
+        let s_idx = alloc(kv_cap);
+        let s_logits = alloc(cfg.vocab);
+        rt.write_act(s_inj0, &vec![0f32; hc]);
+
+        Ok(Self {
+            rt,
+            cfg,
+            hc_desc,
+            moe_desc,
+            delta_desc,
+            layers,
+            head_hc,
+            out_w,
+            fr_ref,
+            gm,
+            embd_info,
+            ple_info,
+            ple_layer,
+            ple_eos,
+            inv_freq,
+            kv,
+            kv_cap,
+            pos: 0,
+            tokens: Vec::new(),
+            logits_buf: Vec::new(),
+            mirrors,
+            s_emb,
+            s_res,
+            s_xn,
+            s_li,
+            s_lo,
+            s_inj,
+            s_injraw,
+            s_inj0,
+            s_gate,
+            s_cur,
+            s_qkvz,
+            s_ba,
+            s_yg,
+            s_bout,
+            s_qp,
+            s_q,
+            s_agate,
+            s_kk,
+            s_vv,
+            s_aout,
+            s_raw,
+            s_qi,
+            s_router,
+            s_ge,
+            s_ue,
+            s_acte,
+            s_de,
+            s_moe,
+            s_pemb,
+            s_pkey,
+            s_pkeyn,
+            s_pquery,
+            s_pval,
+            s_pgated,
+            s_pnormed,
+            s_idx,
+            s_logits,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.rt.zero_state();
+        self.pos = 0;
+        self.tokens.clear();
+        self.logits_buf.clear();
+        for m in self.mirrors.values_mut() {
+            m.raw.clear();
+            m.pools.clear();
+        }
+    }
+
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Dequantize gathered rows of a host-resident table (the token
+    /// embedding, the PLE table) — the driver's own lazy row path.
+    fn gather_rows(&self, t: &TensorInfo, rows: &[usize]) -> Result<Vec<f32>, String> {
+        let bytes = self.gm.tensor_bytes(t).map_err(|e| format!("qwen4exp metal: {e}"))?;
+        let row_len = t.dims.first().copied().unwrap_or(0) as usize;
+        let n_rows = t.dims.get(1).copied().unwrap_or(0) as usize;
+        if n_rows == 0 || row_len == 0 {
+            return Err(format!("qwen4exp metal: table '{}' has degenerate dims {:?}", t.name, t.dims));
+        }
+        let row_bytes = bytes.len() / n_rows;
+        let mut out = Vec::with_capacity(rows.len() * row_len);
+        for &r in rows {
+            if r >= n_rows {
+                return Err(format!(
+                    "qwen4exp metal: gather row {r} out of range for '{}' ({n_rows} rows)",
+                    t.name
+                ));
+            }
+            out.extend_from_slice(&crate::qwen4_fwd::dequant_bytes_rows(
+                &bytes[r * row_bytes..(r + 1) * row_bytes],
+                t.dtype,
+                row_len,
+                &t.name,
+            )?);
+        }
+        Ok(out)
+    }
+
+    fn submit(&mut self, ops: &[Op]) -> Result<(), String> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let pos = self.pos;
+        // A rebuilt handle (the buffer is reference-counted) so the
+        // runtime can be borrowed mutably while the encoder reads
+        // the KV layout.
+        let kv = KvState {
+            buf: self.kv.buf.clone(),
+            k_off: self.kv.k_off.clone(),
+            v_off: self.kv.v_off.clone(),
+            cap: self.kv.cap,
+            layers: self.kv.layers,
+            dead: self.kv.dead,
+            kv_fmt: self.kv.kv_fmt,
+        };
+        let ok = self.rt.submit_encoder(|rt, enc| {
+            for op in ops {
+                rt.encode_op(enc, op, &kv, pos);
+            }
+        });
+        if ok {
+            Ok(())
+        } else {
+            Err("qwen4exp metal: GPU command buffer failed".into())
+        }
+    }
+
+    /// One HC mix: wide residual in `s_res`, (mixed [H] in `s_cur`,
+    /// inject in `s_inj` when the module scatters).
+    fn push_mix(&self, ops: &mut Vec<Op>, w: &HcDevice) {
+        let (h, hc, lr, eps) = (self.cfg.hidden, self.cfg.hc_count, self.cfg.hc_low_rank, self.cfg.eps);
+        for s in 0..hc {
+            ops.push(rn(self.s_res + (s * h * 4) as u64, self.s_xn + (s * h * 4) as u64, gamma_slice(&w.norm, s * h), h, eps));
+        }
+        match w.down_inject {
+            Some(di) => {
+                ops.push(mv(di, self.s_xn, self.s_li, h * hc, lr + hc));
+                ops.push(Op::HcMixLo { li: self.s_li, lo: self.s_lo, inject: Some(self.s_inj), low_rank: lr as u32, streams: hc as u32 });
+            }
+            None => {
+                let down = w.down.expect("hc module has a down form");
+                ops.push(mv(down, self.s_xn, self.s_li, h * hc, lr));
+                ops.push(Op::HcMixLo { li: self.s_li, lo: self.s_lo, inject: None, low_rank: lr as u32, streams: hc as u32 });
+                if let Some(iw) = w.inject_w {
+                    ops.push(mv(iw, self.s_xn, self.s_injraw, h * hc, hc));
+                    ops.push(Op::Zero { x: self.s_inj, n: hc });
+                    ops.push(Op::Fma { x: self.s_inj, f: self.s_injraw, n: hc, s: 1.0 / hc as f32 });
+                }
+            }
+        }
+        ops.push(mv(w.up, self.s_lo, self.s_gate, lr, h * hc));
+        ops.push(Op::HcMixMean { xn: self.s_xn, gate: self.s_gate, out: self.s_cur, hidden: h as u32, streams: hc as u32 });
+    }
+
+    fn push_combine(&self, ops: &mut Vec<Op>, w: &HcDevice, block_out: Act) {
+        let (h, hc) = (self.cfg.hidden, self.cfg.hc_count);
+        let inject = if w.scatters() { self.s_inj } else { self.s_inj0 };
+        ops.push(Op::HcCombine { res: self.s_res, out: block_out, inject, hidden: h as u32, streams: hc as u32 });
+    }
+
+    /// The attention tail shared by the dense and gather paths:
+    /// gate, output projection, combine, FFN mix, router.
+    fn push_attn_tail(&self, ops: &mut Vec<Op>, il: usize, gather_idx: Option<u32>) {
+        let cfg = &self.cfg;
+        let layer = &self.layers[il];
+        let att = match &layer.mixer {
+            MixerDevice::Attn(a) => a,
+            MixerDevice::Delta(_) => unreachable!("attn tail on a delta layer"),
+        };
+        let (nh, hd) = (cfg.heads, cfg.head_dim);
+        match gather_idx {
+            Some(n_idx) => ops.push(Op::AttnGather {
+                q: self.s_q,
+                layer: att.kv_index,
+                out: self.s_aout,
+                heads: nh as u32,
+                hd: hd as u32,
+                kvh: cfg.kv_heads as u32,
+                scale: 1.0 / (hd as f32).sqrt(),
+                idx: self.s_idx,
+                n_idx,
+            }),
+            None => ops.push(Op::Attn {
+                q: self.s_q,
+                k: self.s_kk,
+                v: self.s_vv,
+                layer: att.kv_index,
+                out: self.s_aout,
+                heads: nh,
+                hd,
+                kvh: cfg.kv_heads,
+                win: 0,
+                scale: 1.0 / (hd as f32).sqrt(),
+                prep: None,
+                sinks: None,
+            }),
+        }
+        ops.push(Op::GateMul { x: self.s_aout, gate: self.s_agate, n: nh * hd });
+        ops.push(mv(att.out, self.s_aout, self.s_bout, nh * hd, cfg.hidden));
+        self.push_combine(ops, &layer.hc_attn, self.s_bout);
+        self.push_mix(ops, &layer.hc_ffn);
+        ops.push(mv(layer.moe.router, self.s_cur, self.s_router, cfg.hidden, cfg.expert_count));
+    }
+
+    /// Append one layer's pre-routing segment (PLE, mix, mixer,
+    /// combine, FFN mix, router). Returns true when the layer is a
+    /// sparse-attention layer in the pruned regime: the segment
+    /// then stops after the indexer query prep and the caller must
+    /// sync, select, and finish with `push_attn_tail`.
+    fn push_a(&self, ops: &mut Vec<Op>, il: usize) -> bool {
+        let cfg = &self.cfg;
+        let layer = &self.layers[il];
+        let (h, hc, eps) = (cfg.hidden, cfg.hc_count, cfg.eps);
+        if let Some(ple) = &layer.ple {
+            let emb_w = hc_desc_wide_emb(cfg);
+            ops.push(mv(ple.key, self.s_pemb, self.s_pkey, emb_w, h * hc));
+            ops.push(mv(ple.value, self.s_pemb, self.s_pval, emb_w, h));
+            for s in 0..hc {
+                ops.push(rn(self.s_pkey + (s * h * 4) as u64, self.s_pkeyn + (s * h * 4) as u64, gamma_slice(&ple.norm_key, s * h), h, eps));
+                ops.push(rn(self.s_res + (s * h * 4) as u64, self.s_pquery + (s * h * 4) as u64, gamma_slice(&ple.norm_query, s * h), h, eps));
+            }
+            ops.push(Op::PleGate { key: self.s_pkeyn, query: self.s_pquery, value: self.s_pval, gated: self.s_pgated, hidden: h as u32, streams: hc as u32 });
+            for s in 0..hc {
+                ops.push(rn(self.s_pgated + (s * h * 4) as u64, self.s_pnormed + (s * h * 4) as u64, gamma_slice(&ple.norm_conv, s * h), h, eps));
+            }
+            ops.push(Op::PleConv {
+                normed: self.s_pnormed,
+                gated: self.s_pgated,
+                res: self.s_res,
+                state_off: ple.state_off,
+                conv_w: ple.conv1d,
+                channels: (h * hc) as u32,
+                kernel: cfg.ple_conv_kernel as u32,
+                dilation: cfg.ple_ngram_size as u32,
+            });
+        }
+        self.push_mix(ops, &layer.hc_attn);
+        match &layer.mixer {
+            MixerDevice::Delta(dv) => {
+                let (dd, nk, nv) = (cfg.ssm_state_size, cfg.ssm_group_count, cfg.ssm_time_step_rank);
+                let conv_dim = (2 * nk + nv) * dd;
+                let vdim = nv * dd;
+                ops.push(mv(dv.qkv_gate, self.s_cur, self.s_qkvz, h, conv_dim + vdim));
+                ops.push(mv(dv.beta_alpha, self.s_cur, self.s_ba, h, 2 * nv));
+                ops.push(Op::DeltaStepX {
+                    qkv: self.s_qkvz,
+                    z: self.s_qkvz + (conv_dim * 4) as u64,
+                    a: self.s_ba + (nv * 4) as u64,
+                    b: self.s_ba,
+                    out: self.s_yg,
+                    state_off: dv.state_off,
+                    conv_w: dv.conv1d,
+                    ssm_a: dv.ssm_a,
+                    dt_bias: dv.dt_bias,
+                    norm_w: dv.norm,
+                    k_heads: nk as u32,
+                    v_heads: nv as u32,
+                    lin_dim: dd as u32,
+                    conv_kernel: cfg.ssm_conv_kernel as u32,
+                    eps,
+                    sigmoid_gate: matches!(self.delta_desc.gate, keel::DeltaGate::Sigmoid),
+                    tiled: matches!(self.delta_desc.pairing, keel::DeltaPairing::Tiled),
+                });
+                ops.push(mv(dv.out, self.s_yg, self.s_bout, vdim, h));
+                self.push_combine(ops, &layer.hc_attn, self.s_bout);
+                self.push_mix(ops, &layer.hc_ffn);
+                ops.push(mv(layer.moe.router, self.s_cur, self.s_router, h, cfg.expert_count));
+                false
+            }
+            MixerDevice::Attn(att) => {
+                let (nh, nkv, hd) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
+                ops.push(mv(att.q, self.s_cur, self.s_qp, h, nh * 2 * hd));
+                ops.push(mv(att.k, self.s_cur, self.s_kk, h, nkv * hd));
+                ops.push(mv(att.v, self.s_cur, self.s_vv, h, nkv * hd));
+                ops.push(Op::HeadPrepX {
+                    qp: self.s_qp,
+                    q: self.s_q,
+                    gate: self.s_agate,
+                    kk: self.s_kk,
+                    vv: self.s_vv,
+                    layer: att.kv_index,
+                    q_norm: att.q_norm,
+                    k_norm: att.k_norm,
+                    fr: self.fr_ref,
+                    heads: nh as u32,
+                    kvh: nkv as u32,
+                    hd: hd as u32,
+                    rope_dim: cfg.rope_dim as u32,
+                    eps,
+                });
+                let mut deferred = false;
+                if let Some(ix) = &att.indexer {
+                    ops.push(mv(ix.k_proj, self.s_cur, self.s_raw, h, cfg.indexer_head_dim));
+                    ops.push(mv(ix.q_proj, self.s_cur, self.s_qi, h, cfg.indexer_heads * cfg.indexer_head_dim));
+                    ops.push(Op::NormRope {
+                        x: self.s_qi,
+                        w: ix.q_norm,
+                        fr: self.fr_ref,
+                        heads: cfg.indexer_heads as u32,
+                        n: cfg.indexer_head_dim as u32,
+                        rope_dim: cfg.rope_dim as u32,
+                        eps,
+                    });
+                    let nb = (self.pos + 1) / att.ratio;
+                    deferred = nb > att.budget;
+                }
+                if deferred {
+                    return true;
+                }
+                self.push_attn_tail(ops, il, None);
+                false
+            }
+        }
+    }
+
+    /// Append one layer's expert segment (selected experts in
+    /// selection order, then the shared expert under its gate),
+    /// closing with the FFN combine.
+    fn push_b(&self, ops: &mut Vec<Op>, il: usize, sel: &[usize], weights: &[f32], sg: f32) {
+        let cfg = &self.cfg;
+        let layer = &self.layers[il];
+        let moe = &layer.moe;
+        let (h, eff, sff) = (cfg.hidden, cfg.expert_ff, cfg.shared_expert_ff);
+        ops.push(Op::Zero { x: self.s_moe, n: h });
+        for (&e, &w) in sel.iter().zip(weights.iter()) {
+            ops.push(mv(expert_slice(&moe.gate_exps, e, eff, h), self.s_cur, self.s_ge, h, eff));
+            ops.push(mv(expert_slice(&moe.up_exps, e, eff, h), self.s_cur, self.s_ue, h, eff));
+            ops.push(Op::SiluMul { g: self.s_ge, u: self.s_ue, o: self.s_acte, n: eff });
+            ops.push(mv(expert_slice(&moe.down_exps, e, eff, h), self.s_acte, self.s_de, eff, h));
+            ops.push(Op::Fma { x: self.s_moe, f: self.s_de, n: h, s: w });
+        }
+        if sff > 0 {
+            ops.push(mv(moe.gate_sh, self.s_cur, self.s_ge, h, sff));
+            ops.push(mv(moe.up_sh, self.s_cur, self.s_ue, h, sff));
+            ops.push(Op::SiluMul { g: self.s_ge, u: self.s_ue, o: self.s_acte, n: sff });
+            ops.push(mv(moe.down_sh, self.s_acte, self.s_de, sff, h));
+            ops.push(Op::Fma { x: self.s_moe, f: self.s_de, n: h, s: sg });
+        }
+        self.push_combine(ops, &layer.hc_ffn, self.s_moe);
+    }
+
+    fn push_head(&self, ops: &mut Vec<Op>) {
+        // The head HC module is terminal: mix only, no combine.
+        let (h, hc, lr, eps) = (self.cfg.hidden, self.cfg.hc_count, self.cfg.hc_low_rank, self.cfg.eps);
+        let w = &self.head_hc;
+        for s in 0..hc {
+            ops.push(rn(self.s_res + (s * h * 4) as u64, self.s_xn + (s * h * 4) as u64, gamma_slice(&w.norm, s * h), h, eps));
+        }
+        match w.down_inject {
+            Some(di) => {
+                ops.push(mv(di, self.s_xn, self.s_li, h * hc, lr + hc));
+                ops.push(Op::HcMixLo { li: self.s_li, lo: self.s_lo, inject: None, low_rank: lr as u32, streams: hc as u32 });
+            }
+            None => {
+                let down = w.down.expect("head hc module has a down form");
+                ops.push(mv(down, self.s_xn, self.s_li, h * hc, lr));
+                ops.push(Op::HcMixLo { li: self.s_li, lo: self.s_lo, inject: None, low_rank: lr as u32, streams: hc as u32 });
+            }
+        }
+        ops.push(mv(w.up, self.s_lo, self.s_gate, lr, h * hc));
+        ops.push(Op::HcMixMean { xn: self.s_xn, gate: self.s_gate, out: self.s_cur, hidden: h as u32, streams: hc as u32 });
+        ops.push(mv(self.out_w, self.s_cur, self.s_logits, h, self.cfg.vocab));
+    }
+
+    /// Feed one token; returns the next-token logits.
+    pub fn forward_token(&mut self, tok: u32) -> Result<&[f32], String> {
+        if self.pos >= self.kv_cap {
+            return Err(format!(
+                "qwen4exp metal: KV capacity {} reached at position {} (stage-6 graph cap)",
+                self.kv_cap, self.pos
+            ));
+        }
+        let pos = self.pos;
+        self.tokens.push(tok);
+        let emb = self.gather_rows(&self.embd_info.clone(), &[tok as usize])?;
+        self.rt.write_act(self.s_emb, &emb);
+        let ple_emb = match (&self.ple_info, self.ple_layer) {
+            (Some(info), Some(_)) => {
+                let rows: Vec<usize> = crate::qwen4_fwd::Qwen4Model::ple_rows_for(
+                    &self.cfg,
+                    self.ple_eos,
+                    &self.tokens,
+                )
+                .iter()
+                .map(|&r| r as usize)
+                .collect();
+                Some(self.gather_rows(&info.clone(), &rows)?)
+            }
+            _ => None,
+        };
+
+        let n_layers = self.layers.len();
+        let mut ops: Vec<Op> = Vec::new();
+        ops.push(Op::StreamEmbedX {
+            emb: self.s_emb,
+            res: self.s_res,
+            hidden: self.cfg.hidden as u32,
+            streams: self.cfg.hc_count as u32,
+        });
+        let mut deferred = self.push_a(&mut ops, 0);
+        for il in 0..n_layers {
+            if self.ple_layer == Some(il) {
+                if let Some(pe) = &ple_emb {
+                    self.rt.write_act(self.s_pemb, pe);
+                }
+            }
+            let mut mirror_done = false;
+            if deferred {
+                // Sparse layer in the pruned regime: the segment so
+                // far ends at the indexer query; sync, update the
+                // host mirror, select, and finish the layer.
+                self.submit(&ops)?;
+                ops.clear();
+                self.update_mirror(il)?;
+                mirror_done = true;
+                let keep = self.compute_keep(il)?;
+                let keep_f: Vec<f32> = keep.iter().map(|&p| p as f32).collect();
+                self.rt.write_act(self.s_idx, &keep_f);
+                self.push_attn_tail(&mut ops, il, Some(keep.len() as u32));
+                self.submit(&ops)?;
+                ops.clear();
+            } else {
+                self.submit(&ops)?;
+                ops.clear();
+            }
+            // Routing readbacks (the segment boundary is a wait).
+            let logits = self.rt.act_slice(self.s_router, self.cfg.expert_count).to_vec();
+            let cur = self.rt.act_slice(self.s_cur, self.cfg.hidden).to_vec();
+            if !mirror_done && self.mirrors.contains_key(&il) {
+                self.update_mirror(il)?;
+            }
+            let probs = keel::softmax_all(&logits).map_err(|e| e.to_string())?;
+            let (sel, weights) = keel::topk_renorm(&probs, self.moe_desc.top_k, self.moe_desc.renorm_floor)
+                .map_err(|e| e.to_string())?;
+            let sg = keel::shared_gate_epilogue(&self.layers[il].moe.gate_inp_host, &cur)
+                .map_err(|e| e.to_string())?;
+            self.push_b(&mut ops, il, &sel, &weights, sg);
+            if il + 1 < n_layers {
+                deferred = self.push_a(&mut ops, il + 1);
+            } else {
+                self.push_head(&mut ops);
+                deferred = false;
+            }
+        }
+        self.submit(&ops)?;
+        self.logits_buf = self.rt.act_slice(self.s_logits, self.cfg.vocab).to_vec();
+        self.pos = pos + 1;
+        Ok(&self.logits_buf)
+    }
+
+    /// Fold this token's raw indexer row into the host mirror and
+    /// pool a block when one completes.
+    fn update_mirror(&mut self, il: usize) -> Result<(), String> {
+        let (ratio, raw) = {
+            let att = match &self.layers[il].mixer {
+                MixerDevice::Attn(a) => a,
+                MixerDevice::Delta(_) => return Ok(()),
+            };
+            if att.indexer.is_none() {
+                return Ok(());
+            }
+            let raw = self.rt.act_slice(self.s_raw, self.cfg.indexer_head_dim).to_vec();
+            (att.ratio, raw)
+        };
+        let k_norm_host = match &self.layers[il].mixer {
+            MixerDevice::Attn(a) => a.indexer.as_ref().unwrap().k_norm_host.clone(),
+            MixerDevice::Delta(_) => unreachable!(),
+        };
+        let mirror = self.mirrors.get_mut(&il).expect("sparse mirror");
+        mirror.raw.push(raw);
+        if (self.pos + 1) % ratio == 0 {
+            let start = mirror.raw.len() - ratio;
+            let rows = mirror.raw[start..].to_vec();
+            let pooled = mirror
+                .prog
+                .pool(&rows, start, &k_norm_host, &self.inv_freq)
+                .map_err(|e| e.to_string())?;
+            mirror.pools.push(pooled);
+        }
+        Ok(())
+    }
+
+    /// The keep set for a pruned-regime sparse layer at the
+    /// current position, from the device indexer query and the
+    /// host mirror's pooled blocks (Keel selection, exact).
+    fn compute_keep(&self, il: usize) -> Result<Vec<usize>, String> {
+        let mirror = self.mirrors.get(&il).expect("sparse mirror");
+        let qi = self
+            .rt
+            .act_slice(self.s_qi, self.cfg.indexer_heads * self.cfg.indexer_head_dim)
+            .to_vec();
+        let scores = mirror.prog.scores(&qi, &mirror.pools).map_err(|e| e.to_string())?;
+        Ok(mirror.prog.select(&scores, self.pos))
+    }
+}
+
+/// The gathered PLE embedding width, from the config's own
+/// arithmetic (the PleDescriptor formula).
+fn hc_desc_wide_emb(cfg: &Qwen4Config) -> usize {
+    (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram * cfg.ple_input_dim
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,6 +2071,169 @@ mod tests {
             disposition,
             note: "",
         }
+    }
+
+    /// Stage 6 fixture differential: the Metal device graph must
+    /// track the CPU driver on the corrected fixture across the
+    /// whole trace — every position's argmax, logits within the
+    /// driver's own fixture tolerance (2e-3). The trace crosses
+    /// the PLE layer, all three DeltaNet layers, the sparse
+    /// attention layer (including its pruned regime at the last
+    /// position), and both HC sites per layer.
+    #[test]
+    fn metal_fixture_matches_cpu_driver_logits() {
+        let dir = fixture_dir();
+        let path = format!("{dir}/mini-qwen4exp.gguf");
+        if !std::path::Path::new(&path).exists() {
+            return;
+        }
+        let trace_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{dir}/trace.json")).expect("read trace"),
+        )
+        .expect("parse trace");
+        let tokens: Vec<u32> = trace_json["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let mut cpu = crate::qwen4_fwd::Qwen4Model::load(std::path::Path::new(&path))
+            .expect("cpu driver loads the fixture");
+        let mut metal = Qwen4MetalModel::load(std::path::Path::new(&path), 64)
+            .expect("metal model loads the fixture");
+        let mut max_diff = 0f32;
+        let mut agree = 0usize;
+        for (i, &tok) in tokens.iter().enumerate() {
+            let want = cpu.forward_token(tok).expect("cpu forward").to_vec();
+            let got = metal.forward_token(tok).expect("metal forward").to_vec();
+            assert_eq!(got.len(), want.len(), "position {i}: vocab width");
+            let mut md = 0f32;
+            for (a, b) in got.iter().zip(want.iter()) {
+                md = md.max((a - b).abs());
+            }
+            max_diff = max_diff.max(md);
+            if crate::sampler::argmax(&got) == crate::sampler::argmax(&want) {
+                agree += 1;
+            }
+        }
+        println!(
+            "stage6 fixture differential: positions {} argmax agree {}/{} max logit diff {max_diff:.3e}",
+            tokens.len(),
+            agree,
+            tokens.len()
+        );
+        assert_eq!(agree, tokens.len(), "argmax must agree at every position");
+        assert!(max_diff < 2e-3, "max logit diff {max_diff} over the 2e-3 fixture bar");
+    }
+
+    /// G2, the stage-6 end-to-end gate carried over from stage 5:
+    /// teacher-forced agreement of the Metal path against the CPU
+    /// driver on the real stock Q4_K_M — the prompt plus the
+    /// CPU-chosen continuation, 48 positions, crossing completed
+    /// indexer blocks and the PLE window. Two phases in separate
+    /// processes (the two models together exceed the comfortable
+    /// resident set on a 48 GB machine under load): the CPU dump
+    /// first, then the Metal compare. Both ignored by default;
+    /// run explicitly:
+    ///   cargo test --release metal_g2_cpu_dump -- --ignored --nocapture
+    ///   cargo test --release metal_g2_metal_compare -- --ignored --nocapture
+    fn g2_path() -> String {
+        let home = std::env::var("HOME").expect("HOME");
+        format!("{home}/.underkeel/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
+    }
+
+    fn g2_dump_path() -> String {
+        "/tmp/qwen4-g2-dump.bin".to_string()
+    }
+
+    #[test]
+    #[ignore]
+    fn metal_g2_cpu_dump() {
+        let path = g2_path();
+        if !std::path::Path::new(&path).exists() {
+            println!("G2 dump skipped: {path} absent");
+            return;
+        }
+        let tokenizer = crate::tokenizer::Tokenizer::from_gguf(std::path::Path::new(&path))
+            .expect("tokenizer");
+        let mut feed = tokenizer.encode("The capital of France is", true, true);
+        assert!(feed.len() >= 4, "prompt tokenizes");
+        let mut cpu = crate::qwen4_fwd::Qwen4Model::load(std::path::Path::new(&path))
+            .expect("cpu driver loads Q4_K_M");
+        let total = 48usize;
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"Q4G2DMP1");
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        let mut vocab = 0u32;
+        let mut step = 0usize;
+        while step < total {
+            let tok = feed[step];
+            let logits = cpu.forward_token(tok).expect("cpu forward").to_vec();
+            if step == 0 {
+                vocab = logits.len() as u32;
+                out.extend_from_slice(&vocab.to_le_bytes());
+            }
+            out.extend_from_slice(&tok.to_le_bytes());
+            for v in &logits {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            feed.push(crate::sampler::argmax(&logits));
+            step += 1;
+        }
+        std::fs::write(g2_dump_path(), &out).expect("write dump");
+        println!("G2 cpu dump: {total} positions, vocab {vocab}, {} bytes", out.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn metal_g2_metal_compare() {
+        let path = g2_path();
+        let dump = std::fs::read(g2_dump_path()).expect("read cpu dump (run metal_g2_cpu_dump first)");
+        assert_eq!(&dump[0..8], b"Q4G2DMP1", "dump magic");
+        let rd_u32 = |o: usize| u32::from_le_bytes(dump[o..o + 4].try_into().unwrap());
+        let total = rd_u32(8) as usize;
+        let vocab = rd_u32(12) as usize;
+        let mut off = 16usize;
+        let mut tokens: Vec<u32> = Vec::with_capacity(total);
+        let mut want: Vec<Vec<f32>> = Vec::with_capacity(total);
+        for _ in 0..total {
+            tokens.push(rd_u32(off));
+            off += 4;
+            let mut row = Vec::with_capacity(vocab);
+            for _ in 0..vocab {
+                row.push(f32::from_le_bytes(dump[off..off + 4].try_into().unwrap()));
+                off += 4;
+            }
+            want.push(row);
+        }
+        let mut metal = Qwen4MetalModel::load(std::path::Path::new(&path), 256)
+            .expect("metal model loads Q4_K_M");
+        let mut max_diff = 0f64;
+        let mut sum_diff = 0f64;
+        let mut n_logits = 0usize;
+        let mut agree = 0usize;
+        for (i, &tok) in tokens.iter().enumerate() {
+            let got = metal.forward_token(tok).expect("metal forward").to_vec();
+            let w = &want[i];
+            assert_eq!(got.len(), w.len(), "position {i}: vocab width");
+            let mut md = 0f32;
+            for (a, b) in got.iter().zip(w.iter()) {
+                let d = (a - b).abs();
+                md = md.max(d);
+                sum_diff += d as f64;
+                n_logits += 1;
+            }
+            max_diff = max_diff.max(md as f64);
+            if crate::sampler::argmax(&got) == crate::sampler::argmax(w) {
+                agree += 1;
+            }
+        }
+        let mean_diff = sum_diff / n_logits.max(1) as f64;
+        println!(
+            "G2 Q4_K_M teacher-forced: positions {total} argmax agree {agree}/{total} max logit diff {max_diff:.4e} mean logit diff {mean_diff:.4e}"
+        );
+        assert_eq!(agree, total, "argmax must agree at every teacher-forced position");
+        assert!(max_diff < 5e-2, "max logit diff {max_diff} over the 5e-2 G2 bar");
     }
 
     #[test]
