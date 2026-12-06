@@ -7728,6 +7728,454 @@ impl MoeBlockProgram {
     }
 }
 
+// ---------------------------------------------------------------------------
+// DeltaNet (gated delta-rule recurrent) block ops.
+//
+// The recurrent mixer family — causal conv over the merged
+// qkv+gate stream, per-head L2 norms, the delta-rule state
+// step, and a gated RMS norm over the step output — is lowered
+// on device by the MSL family already compiled in core.rs
+// (delta_conv_g / delta_norm_qk_g / delta_step_g /
+// delta_gnorm_g, written for Qwen3.5). Those kernels carry
+// that arch's conventions as constants: GROUPED K-head pairing
+// (kh = hv / ratio) in the step, a SiLU output gate in the
+// norm, eps = 1e-6 in both norms, conv width 4 in the conv.
+// This program is the Keel registration of that family: the
+// same four stages as parameterized substrate, so an arch
+// whose conventions differ (qwen4exp: TILED pairing
+// kh = hv % k_heads, a sigmoid output gate, the config eps)
+// selects them as program parameters instead of forking
+// kernels. The CPU runner mirrors the f32 oracle's
+// accumulation order exactly and is the differential gate;
+// the device wiring consumes the same parameter set when it
+// lowers to the MSL family, adding the parameterized
+// variants the constants above rule out (a pairing select in
+// the step, a gate select in the norm, eps as a parameter).
+// ---------------------------------------------------------------------------
+
+/// Output-gate nonlinearity of the gated RMS norm that closes
+/// a DeltaNet block: SiLU (the Qwen3.5 convention baked into
+/// `delta_gnorm_g`) or sigmoid (qwen4exp). The gate is applied
+/// per element after the norm, scaled by the norm weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaGate {
+    Silu,
+    Sigmoid,
+}
+
+/// How a v-head selects its K head in the delta-rule step.
+/// Tiled: `kh = hv % k_heads` — ggml's gated_delta_net
+/// indexing (iq1 = iv1 % neq1), the layout qwen4exp's weights
+/// are stored for. Grouped: `kh = hv / (v_heads / k_heads)`
+/// — repeat-interleave, the Qwen3.5 MSL step's convention.
+/// The two agree only when k_heads == 1 or k_heads ==
+/// v_heads; any config with 1 < k_heads < v_heads
+/// discriminates them, and picking the wrong one is a silent
+/// coherence bug (the 2026-12-05 qwen4exp fix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaPairing {
+    Tiled,
+    Grouped,
+}
+
+/// Softplus in the oracle's numerically stable form
+/// (ln(1 + exp(-|x|)) + max(x, 0), linear above 20) — the
+/// decay's inner nonlinearity.
+fn keel_softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        (1.0 + (-x.abs()).exp()).ln() + x.max(0.0)
+    }
+}
+
+/// Weights for [`DeltaNetProgram`], row-major f32, in the
+/// merged-stream layout the GGUF archs store: one projection
+/// emits [q | k | v | z] (the gate stream rides the same
+/// matrix), the conv is channel-major with tap-contiguous
+/// rows (tap 0 = oldest), and beta/alpha are one projection
+/// with rows [beta | alpha]. `ssm_a` is stored as
+/// -exp(A_log), the file convention.
+pub struct DeltaNetWeights<'a> {
+    pub qkv_gate: &'a [f32],
+    pub conv1d: &'a [f32],
+    pub beta_alpha: &'a [f32],
+    pub ssm_a: &'a [f32],
+    pub dt_bias: &'a [f32],
+    pub norm: &'a [f32],
+    pub out: &'a [f32],
+}
+
+/// The intermediates of one [`DeltaNetProgram`] step,
+/// exposed because the block's differential gate compares at
+/// the coherence bisection points (conv out, normed q/k,
+/// post-step state, gated-norm out), not just at the output.
+pub struct DeltaIntermediates {
+    /// Post-SiLU conv stream [conv_dim].
+    pub conv: Vec<f32>,
+    /// L2-normalized q stream [key_dim] (per K head).
+    pub qn: Vec<f32>,
+    /// L2-normalized k stream [key_dim] (per K head).
+    pub kn: Vec<f32>,
+    /// Per-v-head decay g = exp(softplus(alpha + dt_bias) * ssm_a).
+    pub g: Vec<f32>,
+    /// Per-v-head delta weight beta = sigmoid(beta logit).
+    pub beta: Vec<f32>,
+    /// Step output before the gated norm [value_dim].
+    pub y: Vec<f32>,
+    /// Gated-norm output [value_dim].
+    pub yg: Vec<f32>,
+    /// Block output [hidden].
+    pub out: Vec<f32>,
+}
+
+/// One recurrent layer's state in the Keel arena: the conv
+/// history (conv_kernel - 1 past qkv vectors, oldest first)
+/// and the delta-rule state [v_heads][head_dim][head_dim],
+/// both f32 — the CPU driver's exact shapes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeltaState {
+    pub conv_hist: Vec<Vec<f32>>,
+    pub s: Vec<f32>,
+}
+
+impl DeltaState {
+    pub fn new(conv_kernel: usize, conv_dim: usize, state_len: usize) -> Self {
+        Self {
+            conv_hist: vec![vec![0f32; conv_dim]; conv_kernel.saturating_sub(1)],
+            s: vec![0f32; state_len],
+        }
+    }
+
+    /// Back to the zero state a fresh sequence starts from.
+    pub fn reset(&mut self) {
+        for h in &mut self.conv_hist {
+            h.iter_mut().for_each(|v| *v = 0.0);
+        }
+        self.s.iter_mut().for_each(|v| *v = 0.0);
+    }
+
+    /// f32 byte footprint (history + state).
+    pub fn bytes(&self) -> u64 {
+        let hist: usize = self.conv_hist.iter().map(|r| r.len()).sum();
+        (hist + self.s.len()) as u64 * std::mem::size_of::<f32>() as u64
+    }
+}
+
+/// The Keel-managed recurrent-state arena: one [`DeltaState`]
+/// slot per recurrent layer of an arch, allocated from the
+/// block program's shape parameters. Reset returns every
+/// slot to the zero state. Snapshot/restore is the prefix
+/// contract: recurrent state cannot be rewound by position,
+/// so prefix reuse restores the snapshot taken at the
+/// prefix's end — the state the engine's reset+replay path
+/// materializes, without the replay.
+#[derive(Debug, Clone)]
+pub struct DeltaStateArena {
+    pub layers: Vec<DeltaState>,
+    conv_dim: usize,
+    state_len: usize,
+}
+
+impl DeltaStateArena {
+    pub fn new(program: &DeltaNetProgram, layers: usize) -> Self {
+        Self {
+            layers: (0..layers)
+                .map(|_| {
+                    DeltaState::new(
+                        program.conv_kernel,
+                        program.conv_dim(),
+                        program.state_len(),
+                    )
+                })
+                .collect(),
+            conv_dim: program.conv_dim(),
+            state_len: program.state_len(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for l in &mut self.layers {
+            l.reset();
+        }
+    }
+
+    /// Deep copy of every slot, for prefix reuse.
+    pub fn snapshot(&self) -> Vec<DeltaState> {
+        self.layers.clone()
+    }
+
+    /// Restore a snapshot taken from an arena of the same
+    /// shape; a shape disagreement is a loud error, never a
+    /// silent partial restore.
+    pub fn restore(&mut self, snap: &[DeltaState]) -> Result<(), KeelError> {
+        if snap.len() != self.layers.len() {
+            return Err(KeelError::ShapeMismatch(format!(
+                "delta arena restore: {} slots vs {} layers",
+                snap.len(),
+                self.layers.len()
+            )));
+        }
+        for (dst, src) in self.layers.iter_mut().zip(snap.iter()) {
+            if src.s.len() != self.state_len
+                || src.conv_hist.len() != dst.conv_hist.len()
+                || src.conv_hist.iter().any(|r| r.len() != self.conv_dim)
+            {
+                return Err(KeelError::ShapeMismatch(
+                    "delta arena restore: slot shape mismatch".into(),
+                ));
+            }
+            dst.conv_hist.clone_from(&src.conv_hist);
+            dst.s.clone_from(&src.s);
+        }
+        Ok(())
+    }
+
+    /// Total f32 byte footprint of every slot.
+    pub fn total_bytes(&self) -> u64 {
+        self.layers.iter().map(|l| l.bytes()).sum()
+    }
+}
+
+/// A gated DeltaNet block: merged qkv+gate projection ->
+/// causal conv + SiLU -> per-head L2 norms -> the delta-rule
+/// step (state decay, rank-1 delta update, state read) ->
+/// gated RMS norm -> output projection. Parameterized by
+/// head geometry (head_dim, K heads, v heads), conv width,
+/// eps, the output-gate nonlinearity, and the K-head
+/// pairing — the arch supplies them from its config and its
+/// family's conventions.
+#[derive(Debug, Clone, Copy)]
+pub struct DeltaNetProgram {
+    pub head_dim: usize,
+    pub k_heads: usize,
+    pub v_heads: usize,
+    pub conv_kernel: usize,
+    pub eps: f32,
+    pub gate: DeltaGate,
+    pub pairing: DeltaPairing,
+}
+
+impl DeltaNetProgram {
+    pub fn new(
+        head_dim: usize,
+        k_heads: usize,
+        v_heads: usize,
+        conv_kernel: usize,
+        eps: f32,
+        gate: DeltaGate,
+        pairing: DeltaPairing,
+    ) -> Result<Self, KeelError> {
+        if head_dim == 0 {
+            return Err(KeelError::ShapeMismatch(
+                "delta net: head_dim must be >= 1".into(),
+            ));
+        }
+        if k_heads == 0 {
+            return Err(KeelError::BadGroup(k_heads));
+        }
+        if v_heads == 0 {
+            return Err(KeelError::BadGroup(v_heads));
+        }
+        if conv_kernel == 0 {
+            return Err(KeelError::ShapeMismatch(
+                "delta net: conv_kernel must be >= 1".into(),
+            ));
+        }
+        if eps <= 0.0 {
+            return Err(KeelError::BadEps(eps));
+        }
+        if pairing == DeltaPairing::Grouped && v_heads % k_heads != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "delta net: grouped pairing needs v_heads {v_heads} divisible by k_heads {k_heads}"
+            )));
+        }
+        Ok(Self { head_dim, k_heads, v_heads, conv_kernel, eps, gate, pairing })
+    }
+
+    pub fn key_dim(&self) -> usize {
+        self.head_dim * self.k_heads
+    }
+
+    pub fn value_dim(&self) -> usize {
+        self.head_dim * self.v_heads
+    }
+
+    pub fn conv_dim(&self) -> usize {
+        2 * self.key_dim() + self.value_dim()
+    }
+
+    /// Delta-rule state length per layer (v_heads x head_dim^2).
+    pub fn state_len(&self) -> usize {
+        self.v_heads * self.head_dim * self.head_dim
+    }
+
+    /// The K head a v-head reads, under the program's pairing.
+    pub fn k_head(&self, hv: usize) -> usize {
+        match self.pairing {
+            DeltaPairing::Tiled => hv % self.k_heads,
+            DeltaPairing::Grouped => hv / (self.v_heads / self.k_heads),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        let (pairing, gate) = match (self.pairing, self.gate) {
+            (DeltaPairing::Tiled, DeltaGate::Sigmoid) => ("tiled", "sigmoid"),
+            (DeltaPairing::Tiled, DeltaGate::Silu) => ("tiled", "silu"),
+            (DeltaPairing::Grouped, DeltaGate::Sigmoid) => ("grouped", "sigmoid"),
+            (DeltaPairing::Grouped, DeltaGate::Silu) => ("grouped", "silu"),
+        };
+        format!(
+            "keel[delta_net]: f32_matvec(qkv_gate) -> delta_conv_g(k={}) -> delta_norm_qk_g(eps={}) -> delta_step_g(pairing={pairing}) -> delta_gnorm_g(gate={gate}) -> f32_matvec(out)",
+            self.conv_kernel, self.eps
+        )
+    }
+
+    /// CPU reference: run one token through the block. `state`
+    /// is the layer's arena slot, read and updated in place
+    /// (conv history shifted, delta state stepped). Mirrors
+    /// the f32 oracle's loop order exactly, so the
+    /// differential gate can demand bitwise agreement.
+    pub fn run_cpu(
+        &self,
+        x: &[f32],
+        w: &DeltaNetWeights,
+        state: &mut DeltaState,
+    ) -> Result<DeltaIntermediates, KeelError> {
+        let (d, nk, nv, kern) = (self.head_dim, self.k_heads, self.v_heads, self.conv_kernel);
+        let (kd, vd) = (self.key_dim(), self.value_dim());
+        let conv_dim = self.conv_dim();
+        let hidden = x.len();
+        if hidden == 0 {
+            return Err(KeelError::ShapeMismatch("delta net: empty input".into()));
+        }
+        if w.qkv_gate.len() != (conv_dim + vd) * hidden
+            || w.conv1d.len() != conv_dim * kern
+            || w.beta_alpha.len() != 2 * nv * hidden
+            || w.ssm_a.len() != nv
+            || w.dt_bias.len() != nv
+            || w.norm.len() != d
+            || w.out.len() != hidden * vd
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "delta net: weights qkv_gate {} conv1d {} beta_alpha {} ssm_a {} dt_bias {} norm {} out {} vs conv_dim {conv_dim} value_dim {vd} hidden {hidden}",
+                w.qkv_gate.len(),
+                w.conv1d.len(),
+                w.beta_alpha.len(),
+                w.ssm_a.len(),
+                w.dt_bias.len(),
+                w.norm.len(),
+                w.out.len()
+            )));
+        }
+        if state.s.len() != self.state_len()
+            || state.conv_hist.len() != kern - 1
+            || state.conv_hist.iter().any(|r| r.len() != conv_dim)
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "delta net: state s {} hist {} rows vs state_len {} hist {} rows of {conv_dim}",
+                state.s.len(),
+                state.conv_hist.len(),
+                self.state_len(),
+                kern - 1
+            )));
+        }
+
+        let qkvz = f32_matvec_program("delta_qkv_gate")
+            .run_cpu_f32(x, None, w.qkv_gate, conv_dim + vd, hidden)?;
+        let (qkv, z) = qkvz.split_at(conv_dim);
+        let ba = f32_matvec_program("delta_beta_alpha")
+            .run_cpu_f32(x, None, w.beta_alpha, 2 * nv, hidden)?;
+
+        // Causal conv over the [q|k|v] stream (history taps
+        // oldest-first, current tap last), then SiLU; the raw
+        // stream shifts into the history.
+        let mut conv = vec![0f32; conv_dim];
+        for c in 0..conv_dim {
+            let mut acc = w.conv1d[c * kern + (kern - 1)] * qkv[c];
+            for (j, hist) in state.conv_hist.iter().enumerate() {
+                acc += w.conv1d[c * kern + j] * hist[c];
+            }
+            conv[c] = keel_silu(acc);
+        }
+        if kern > 1 {
+            state.conv_hist.push(qkv.to_vec());
+            state.conv_hist.remove(0);
+        }
+
+        let mut qn = vec![0f32; kd];
+        let mut kn = vec![0f32; kd];
+        let mut g = vec![0f32; nv];
+        let mut beta = vec![0f32; nv];
+        let mut y = vec![0f32; vd];
+        let st = &mut state.s;
+        for hv in 0..nv {
+            let kh = self.k_head(hv);
+            let q = &conv[kh * d..(kh + 1) * d];
+            let k = &conv[kd + kh * d..kd + (kh + 1) * d];
+            let v = &conv[2 * kd + hv * d..2 * kd + (hv + 1) * d];
+            // L2 norms, eps inside the sqrt of the sum of squares.
+            let qinv = 1.0 / (q.iter().map(|x| x * x).sum::<f32>() + self.eps).sqrt();
+            for i in 0..d {
+                qn[kh * d + i] = q[i] * qinv;
+            }
+            let kinv = 1.0 / (k.iter().map(|x| x * x).sum::<f32>() + self.eps).sqrt();
+            for i in 0..d {
+                kn[kh * d + i] = k[i] * kinv;
+            }
+            let gh = (keel_softplus(ba[nv + hv] + w.dt_bias[hv]) * w.ssm_a[hv]).exp();
+            let bh = keel_sigmoid(ba[hv]);
+            g[hv] = gh;
+            beta[hv] = bh;
+            let qh = &qn[kh * d..(kh + 1) * d];
+            let khv = &kn[kh * d..(kh + 1) * d];
+            let base = hv * d * d;
+            // S *= g; delta = (v - S k) * beta; S += delta (x) k; y = S q / sqrt(d)
+            for dv in 0..d {
+                let mut dot = 0f32;
+                for dk in 0..d {
+                    let idx = base + dv * d + dk;
+                    st[idx] *= gh;
+                    dot += st[idx] * khv[dk];
+                }
+                let delta = (v[dv] - dot) * bh;
+                for dk in 0..d {
+                    st[base + dv * d + dk] += khv[dk] * delta;
+                }
+            }
+            let scale = 1.0 / (d as f32).sqrt();
+            for dv in 0..d {
+                let mut acc = 0f32;
+                for dk in 0..d {
+                    acc += st[base + dv * d + dk] * qh[dk];
+                }
+                y[hv * d + dv] = acc * scale;
+            }
+        }
+
+        // Gated RMS norm over each v-head segment; the gate
+        // nonlinearity is the program's parameter.
+        let mut yg = vec![0f32; vd];
+        for hv in 0..nv {
+            let seg = &y[hv * d..(hv + 1) * d];
+            let ms = seg.iter().map(|x| x * x).sum::<f32>() / d as f32;
+            let inv = 1.0 / (ms + self.eps).sqrt();
+            for i in 0..d {
+                let gv = z[hv * d + i];
+                let gate = match self.gate {
+                    DeltaGate::Sigmoid => keel_sigmoid(gv),
+                    DeltaGate::Silu => keel_silu(gv),
+                };
+                yg[hv * d + i] = seg[i] * inv * w.norm[i] * gate;
+            }
+        }
+
+        let out = f32_matvec_program("delta_out")
+            .run_cpu_f32(&yg, None, w.out, hidden, vd)?;
+        Ok(DeltaIntermediates { conv, qn, kn, g, beta, y, yg, out })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9156,5 +9604,284 @@ mod tests {
         assert!(topk_renorm(&[0.5, 0.5], 1, 0.0).is_err());
         assert!(shared_gate_epilogue(&[1.0], &[1.0, 2.0]).is_err());
         assert!(softmax_all(&[]).is_err());
+    }
+
+    // -----------------------------------------------------------------
+    // Q4-D stage 4: DeltaNet program gates.
+    //
+    // The pairing gate is the one that matters most, so it is
+    // built to be incapable of passing vacuously: an
+    // independent hand computation (per-head 2D state, naive
+    // loops, written from the block's math) is run under BOTH
+    // K-head pairings on a configuration where they provably
+    // differ (k_heads 2 < v_heads 4, axis-aligned q/k heads
+    // whose normalized dot products are 0 for head pair 0 and
+    // 1 for head pair 1), and the test asserts (a) the two
+    // hand results differ materially in both the step output
+    // and the post-step state, (b) the program under Tiled
+    // matches the tiled hand result, (c) the program under
+    // Grouped matches the grouped hand result — the parameter
+    // is real, and the arch's selection is the tiled one.
+    // -----------------------------------------------------------------
+
+    /// Independent DeltaNet step, written from the math with
+    /// per-head 2D state. Returns (y, yg, out, state_out).
+    /// Shares no code with DeltaNetProgram::run_cpu.
+    fn delta_hand(
+        pairing: DeltaPairing,
+        gate: DeltaGate,
+        d: usize,
+        nk: usize,
+        nv: usize,
+        kern: usize,
+        eps: f32,
+        x: &[f32],
+        w: &DeltaNetWeights,
+        hist_in: &[Vec<f32>],
+        s_in: &[f32],
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let hidden = x.len();
+        let (kd, vd) = (d * nk, d * nv);
+        let conv_dim = 2 * kd + vd;
+        let mv = |mat: &[f32], v: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+            (0..rows)
+                .map(|r| (0..cols).map(|c| mat[r * cols + c] * v[c]).sum())
+                .collect()
+        };
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        let sigm = |v: f32| 1.0 / (1.0 + (-v).exp());
+        let splus = |v: f32| {
+            if v > 20.0 { v } else { (1.0 + (-v.abs()).exp()).ln() + v.max(0.0) }
+        };
+        let qkvz = mv(w.qkv_gate, x, conv_dim + vd, hidden);
+        let ba = mv(w.beta_alpha, x, 2 * nv, hidden);
+        let (qkv, z) = qkvz.split_at(conv_dim);
+        let mut conv = vec![0f32; conv_dim];
+        for c in 0..conv_dim {
+            let mut acc = w.conv1d[c * kern + (kern - 1)] * qkv[c];
+            for (j, h) in hist_in.iter().enumerate() {
+                acc += w.conv1d[c * kern + j] * h[c];
+            }
+            conv[c] = silu(acc);
+        }
+        // Per-head state as 2D matrices [dv][dk].
+        let mut s: Vec<Vec<Vec<f32>>> = (0..nv)
+            .map(|hv| {
+                (0..d)
+                    .map(|dv| s_in[hv * d * d + dv * d..hv * d * d + (dv + 1) * d].to_vec())
+                    .collect()
+            })
+            .collect();
+        let mut y = vec![0f32; vd];
+        for hv in 0..nv {
+            let kh = match pairing {
+                DeltaPairing::Tiled => hv % nk,
+                DeltaPairing::Grouped => hv / (nv / nk),
+            };
+            let norm = |seg: &[f32]| -> Vec<f32> {
+                let inv = 1.0 / (seg.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+                seg.iter().map(|v| v * inv).collect()
+            };
+            let qn = norm(&conv[kh * d..(kh + 1) * d]);
+            let kn = norm(&conv[kd + kh * d..kd + (kh + 1) * d]);
+            let v = &conv[2 * kd + hv * d..2 * kd + (hv + 1) * d];
+            let g = (splus(ba[nv + hv] + w.dt_bias[hv]) * w.ssm_a[hv]).exp();
+            let beta = sigm(ba[hv]);
+            for dv in 0..d {
+                for dk in 0..d {
+                    s[hv][dv][dk] *= g;
+                }
+                let dot: f32 = (0..d).map(|dk| s[hv][dv][dk] * kn[dk]).sum();
+                let delta = (v[dv] - dot) * beta;
+                for dk in 0..d {
+                    s[hv][dv][dk] += kn[dk] * delta;
+                }
+            }
+            let scale = 1.0 / (d as f32).sqrt();
+            for dv in 0..d {
+                let acc: f32 = (0..d).map(|dk| s[hv][dv][dk] * qn[dk]).sum();
+                y[hv * d + dv] = acc * scale;
+            }
+        }
+        let mut yg = vec![0f32; vd];
+        for hv in 0..nv {
+            let seg = &y[hv * d..(hv + 1) * d];
+            let ms = seg.iter().map(|v| v * v).sum::<f32>() / d as f32;
+            let inv = 1.0 / (ms + eps).sqrt();
+            for i in 0..d {
+                let gv = match gate {
+                    DeltaGate::Sigmoid => sigm(z[hv * d + i]),
+                    DeltaGate::Silu => silu(z[hv * d + i]),
+                };
+                yg[hv * d + i] = seg[i] * inv * w.norm[i] * gv;
+            }
+        }
+        let out = mv(w.out, &yg, hidden, vd);
+        let s_out: Vec<f32> = s.iter().flat_map(|h| h.iter().flat_map(|r| r.iter().cloned())).collect();
+        (y, yg, out, s_out)
+    }
+
+    fn delta_maxd(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+    }
+
+    /// The discriminating configuration: d=2, nk=2, nv=4,
+    /// K=2, hidden=1. q/k heads are axis-aligned so their
+    /// normalized dot products are exactly 0 (pair 0) and 1
+    /// (pair 1) — v-heads 1 and 2 swap K heads between the
+    /// pairings, so tiled and grouped MUST disagree.
+    fn delta_synth() -> (Vec<f32>, DeltaNetWeights<'static>, usize, usize, usize, usize, usize) {
+        // Leaked slices keep the test free of lifetime fuss;
+        // the values are the fixture of the gate.
+        fn leak(v: Vec<f32>) -> &'static [f32] {
+            Box::leak(v.into_boxed_slice())
+        }
+        let (d, nk, nv, kern) = (2usize, 2usize, 4usize, 2usize);
+        let q: [f32; 4] = [2.0, 0.0, 1.0, 0.0];
+        let k: [f32; 4] = [0.0, 3.0, 1.5, 0.0];
+        let v: [f32; 8] = [0.7, -0.4, 1.2, 0.9, -0.6, 2.0, 0.3, 0.3];
+        let z: [f32; 8] = [0.5, -1.0, 2.0, 0.0, -0.5, 1.0, 0.25, -2.0];
+        let mut qkvz = Vec::new();
+        qkvz.extend_from_slice(&q);
+        qkvz.extend_from_slice(&k);
+        qkvz.extend_from_slice(&v);
+        qkvz.extend_from_slice(&z);
+        let conv1d: Vec<f32> = (0..16).flat_map(|_| [0.0, 1.0]).collect();
+        let w = DeltaNetWeights {
+            qkv_gate: leak(qkvz),
+            conv1d: leak(conv1d),
+            beta_alpha: leak(vec![0.0; 8]),
+            ssm_a: leak(vec![-1.0; 4]),
+            dt_bias: leak(vec![0.0; 4]),
+            norm: leak(vec![1.0; 2]),
+            out: leak(vec![1.0; 8]),
+        };
+        (vec![1.0], w, d, nk, nv, kern, 1)
+    }
+
+    #[test]
+    fn delta_pairing_gate_discriminates_and_follows_tiled() {
+        let (x, w, d, nk, nv, kern, _h) = delta_synth();
+        let eps = 1e-6f32;
+        let (kd, vd) = (d * nk, d * nv);
+        let conv_dim = 2 * kd + vd;
+        let hist0 = vec![vec![0f32; conv_dim]; kern - 1];
+        let s0 = vec![0f32; nv * d * d];
+
+        let (yt, ygt, outt, st) =
+            delta_hand(DeltaPairing::Tiled, DeltaGate::Sigmoid, d, nk, nv, kern, eps, &x, &w, &hist0, &s0);
+        let (yg, ygg, _outg, sg) =
+            delta_hand(DeltaPairing::Grouped, DeltaGate::Sigmoid, d, nk, nv, kern, eps, &x, &w, &hist0, &s0);
+        // The gate is not vacuous: the pairings provably
+        // differ, in the step output AND in the post-step
+        // per-head state.
+        assert!(
+            delta_maxd(&yt, &yg) > 1e-3,
+            "pairings must differ in y: tiled {yt:?} grouped {yg:?}"
+        );
+        assert!(
+            delta_maxd(&st, &sg) > 1e-3,
+            "pairings must differ in state: tiled {st:?} grouped {sg:?}"
+        );
+        assert!(yt[2 * d] == 0.0 && yg[2 * d] != 0.0, "hv=2 is the tiled-zero head");
+
+        // The program under Tiled follows the tiled hand
+        // computation on every compared surface.
+        let prog_t = DeltaNetProgram::new(d, nk, nv, kern, eps, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .unwrap();
+        let mut state = DeltaState::new(kern, conv_dim, nv * d * d);
+        let r = prog_t.run_cpu(&x, &w, &mut state).unwrap();
+        assert!(delta_maxd(&r.y, &yt) < 1e-6, "program y vs tiled hand");
+        assert!(delta_maxd(&r.yg, &ygt) < 1e-6, "program yg vs tiled hand");
+        assert!(delta_maxd(&r.out, &outt) < 1e-6, "program out vs tiled hand");
+        assert!(delta_maxd(&state.s, &st) < 1e-6, "program state vs tiled hand");
+        // And it does NOT follow the grouped result.
+        assert!(delta_maxd(&r.y, &yg) > 1e-3, "program y must not match grouped");
+        assert!(delta_maxd(&state.s, &sg) > 1e-3, "program state must not match grouped");
+
+        // The Grouped parameter is real: selected, the same
+        // program matches the grouped hand computation.
+        let prog_g = DeltaNetProgram::new(d, nk, nv, kern, eps, DeltaGate::Sigmoid, DeltaPairing::Grouped)
+            .unwrap();
+        let mut state_g = DeltaState::new(kern, conv_dim, nv * d * d);
+        let rg = prog_g.run_cpu(&x, &w, &mut state_g).unwrap();
+        assert!(delta_maxd(&rg.y, &yg) < 1e-6);
+        assert!(delta_maxd(&state_g.s, &sg) < 1e-6);
+
+        // The gate parameter is real and post-step: switching
+        // to SiLU leaves y and the state untouched and moves
+        // only the gated-norm output, to the silu hand result.
+        let (yt2, ygt2, _o2, st2) =
+            delta_hand(DeltaPairing::Tiled, DeltaGate::Silu, d, nk, nv, kern, eps, &x, &w, &hist0, &s0);
+        assert_eq!(yt2, yt);
+        assert_eq!(st2, st);
+        assert!(delta_maxd(&ygt2, &ygt) > 1e-3, "gate modes must differ in yg");
+        let prog_s = DeltaNetProgram::new(d, nk, nv, kern, eps, DeltaGate::Silu, DeltaPairing::Tiled)
+            .unwrap();
+        let mut state_s = DeltaState::new(kern, conv_dim, nv * d * d);
+        let rs = prog_s.run_cpu(&x, &w, &mut state_s).unwrap();
+        assert!(delta_maxd(&rs.y, &yt) < 1e-6);
+        assert!(delta_maxd(&rs.yg, &ygt2) < 1e-6);
+        assert!(delta_maxd(&state_s.s, &st) < 1e-6);
+    }
+
+    #[test]
+    fn delta_arena_reset_snapshot_restore() {
+        let prog = DeltaNetProgram::new(16, 2, 4, 4, 1e-6, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .unwrap();
+        let mut arena = DeltaStateArena::new(&prog, 3);
+        // Byte accounting: per layer (K-1)*conv_dim + nv*d*d
+        // f32 = (3*128 + 4*256) * 4 = 5632; x3 layers.
+        assert_eq!(prog.conv_dim(), 128);
+        assert_eq!(arena.total_bytes(), 3 * 5632);
+        arena.layers[1].s[7] = 3.25;
+        arena.layers[1].conv_hist[0][5] = -1.5;
+        let snap = arena.snapshot();
+        arena.layers[1].s[7] = 9.0;
+        arena.layers[2].s[0] = 1.0;
+        arena.restore(&snap).unwrap();
+        assert_eq!(arena.layers[1].s[7], 3.25);
+        assert_eq!(arena.layers[1].conv_hist[0][5], -1.5);
+        assert_eq!(arena.layers[2].s[0], 0.0);
+        // Wrong slot count is a loud error.
+        assert!(arena.restore(&snap[..2]).is_err());
+        // A slot of the wrong shape is a loud error.
+        let mut bad = snap.clone();
+        bad[0].s.truncate(4);
+        assert!(arena.restore(&bad).is_err());
+        arena.reset();
+        assert!(arena.layers.iter().all(|l| l.s.iter().all(|&v| v == 0.0)));
+        assert!(arena
+            .layers
+            .iter()
+            .all(|l| l.conv_hist.iter().all(|r| r.iter().all(|&v| v == 0.0))));
+    }
+
+    #[test]
+    fn delta_program_validation() {
+        // Grouped pairing needs an integral head ratio.
+        assert!(DeltaNetProgram::new(2, 3, 4, 2, 1e-6, DeltaGate::Sigmoid, DeltaPairing::Grouped)
+            .is_err());
+        assert!(DeltaNetProgram::new(2, 3, 4, 2, 1e-6, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .is_ok());
+        assert!(DeltaNetProgram::new(2, 2, 4, 2, 0.0, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .is_err());
+        assert!(DeltaNetProgram::new(0, 2, 4, 2, 1e-6, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .is_err());
+        // Truncated weights and a wrong-shaped state are loud.
+        let (x, w, d, nk, nv, kern, _h) = delta_synth();
+        let prog = DeltaNetProgram::new(d, nk, nv, kern, 1e-6, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .unwrap();
+        let conv_dim = prog.conv_dim();
+        let short = DeltaNetWeights { norm: &w.norm[..1], ..w };
+        let mut state = DeltaState::new(kern, conv_dim, prog.state_len());
+        assert!(prog.run_cpu(&x, &short, &mut state).is_err());
+        let mut bad_state = DeltaState::new(kern, conv_dim, prog.state_len() - 1);
+        assert!(prog.run_cpu(&x, &w, &mut bad_state).is_err());
+        // describe() names the MSL family and the parameters.
+        let desc = prog.describe();
+        assert!(desc.contains("delta_step_g") && desc.contains("pairing=tiled"));
+        assert!(desc.contains("delta_gnorm_g") && desc.contains("gate=sigmoid"));
     }
 }

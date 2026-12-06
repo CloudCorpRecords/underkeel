@@ -20,15 +20,25 @@
 //!   [`HcDescriptor`], the ops are general substrate. Gated by a
 //!   block-level differential against the CPU driver on the
 //!   fixture (see the tests).
-//! - Stage 3 (this code): the MoE block on the Keel grouped
+//! - Stage 3: the MoE block on the Keel grouped
 //!   path — router + softmax-all + top-k renorm with the weight
 //!   floor, per-expert chains, and the shared expert under its
 //!   scalar sigmoid gate — as a general Keel block program,
 //!   driven from [`MoeDescriptor`]. Gated by a block-level
 //!   differential against the CPU driver on the fixture, with
 //!   router/top-k selection required to agree exactly.
-//! - Later stages add, in order: DeltaNet state plumbing on the
-//!   core.rs Qwen3.5 kernel family, sparse attention + PLE
+//! - Stage 4 (this code): the DeltaNet block as the Keel
+//!   registration of the core.rs Qwen3.5 kernel family — the
+//!   family's baked-in conventions (grouped pairing, SiLU
+//!   gate, fixed eps) lifted to program parameters, this
+//!   arch's sigmoid gate and TILED pairing carried by
+//!   [`DeltaDescriptor`] — plus the Keel-managed
+//!   recurrent-state arena (reset + snapshot/restore prefix
+//!   contract). Gated by a block-level differential against
+//!   the CPU driver on the fixture, comparing the recurrent
+//!   state per head, with a synthetic gate proving the
+//!   pairing parameter discriminates.
+//! - Later stages add, in order: sparse attention + PLE
 //!   injection, the lightning indexer, and chunked prefill.
 //!   Each stage gates against the CPU driver before the next
 //!   begins.
@@ -176,6 +186,36 @@ pub fn stage3_refusal(plan: &Qwen4LoadPlan) -> String {
     )
 }
 
+
+/// Stage 4 status: stages 1-4 have landed (residency
+/// validated; HC mix/combine + embedding + head, the MoE
+/// block, and the DeltaNet block exist as gated Keel
+/// programs), but the device graph wiring (attention, PLE,
+/// indexer, prefill) is not built yet, so a flag-on load
+/// still refuses — by name, with the byte accounting that
+/// proves the plan validation ran.
+pub fn stage4_refusal(plan: &Qwen4LoadPlan) -> String {
+    let r = residency(plan);
+    let fits = if r.device_bytes + r.state_bytes <= DEVICE_BUFFER_CAP_BYTES {
+        "fits"
+    } else {
+        "EXCEEDS"
+    };
+    format!(
+        "Metal fast path (Q4-D) stage 4: residency validated for {} tensors \
+         (device {:.2} GB + state {:.3} GB {fits} the {:.2} GB buffer cap; \
+         PLE host-resident {:.2} GB; unsupported {:.2} GB excluded) and the \
+         HC mix/combine + embedding + head, MoE block, and DeltaNet block Keel \
+         programs are built and gated, but the device graph wiring is not built yet. \
+         Unset UNDERKEEL_QWEN4_METAL (or set it to 0) to run the verified CPU driver.",
+        r.tensor_count,
+        r.device_bytes as f64 / 1e9,
+        r.state_bytes as f64 / 1e9,
+        DEVICE_BUFFER_CAP_BYTES as f64 / 1e9,
+        r.host_bytes as f64 / 1e9,
+        r.unsupported_bytes as f64 / 1e9,
+    )
+}
 // ---------------------------------------------------------------------------
 // Stage 2: HC mix/combine + embedding + head as Keel programs.
 //
@@ -429,6 +469,143 @@ pub fn moe_route(
 /// The shared expert's scalar gate via the Keel epilogue.
 pub fn moe_shared_gate(gate_inp: &[f32], x: &[f32]) -> Result<f32, String> {
     keel::shared_gate_epilogue(gate_inp, x).map_err(|e| e.to_string())
+}
+
+
+// ---------------------------------------------------------------------------
+// Stage 4: the DeltaNet block on the Keel-registered core.rs
+// kernel family.
+//
+// The block itself is general Keel substrate (crate::keel
+// DeltaNetProgram + DeltaStateArena): the registration of the
+// MSL family in core.rs (delta_conv_g / delta_norm_qk_g /
+// delta_step_g / delta_gnorm_g) with that family's baked-in
+// conventions — grouped pairing, SiLU gate, fixed eps —
+// lifted to program parameters. Everything specific to this
+// arch — head geometry, conv width, eps, the recurrent-layer
+// count, and the family's two semantic conventions below —
+// is read from the GGUF config into this descriptor; the
+// next DeltaNet arch writes its own descriptor and reuses
+// the block unchanged.
+// ---------------------------------------------------------------------------
+
+/// The output-gate convention of this arch family: the
+/// gated norm closes with a SIGMOID gate (the Qwen3.5 family
+/// the MSL kernels were written for uses SiLU). A descriptor
+/// constant, like the MoE renorm floor — the Keel op takes
+/// the mode as a parameter.
+pub const DELTA_GATE: keel::DeltaGate = keel::DeltaGate::Sigmoid;
+
+/// The K-head pairing convention of this arch family:
+/// TILED (`kh = hv % k_heads`) — ggml's gated_delta_net
+/// indexing, and the layout this family's weights are
+/// stored for. The grouped pairing was the 2026-12-05
+/// coherence bug (the model looped); it survives only as
+/// the Keel op's other parameter value, for the archs whose
+/// weights are laid out for it. A descriptor constant; the
+/// Keel op takes the pairing as a parameter.
+pub const DELTA_PAIRING: keel::DeltaPairing = keel::DeltaPairing::Tiled;
+
+/// Arch descriptor for the DeltaNet block: the config half
+/// of the plug-and-play split. Built from the parsed GGUF
+/// config, never from constants in the op.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeltaDescriptor {
+    /// Single-stream width (hidden size).
+    pub hidden: usize,
+    /// Per-head state dim (ssm_state_size).
+    pub head_dim: usize,
+    /// K heads (ssm_group_count).
+    pub k_heads: usize,
+    /// V heads (ssm_time_step_rank).
+    pub v_heads: usize,
+    /// Causal conv width (ssm_conv_kernel).
+    pub conv_kernel: usize,
+    /// RMS/L2-norm epsilon.
+    pub eps: f32,
+    /// Recurrent (DeltaNet) layer count — the arena's slot count.
+    pub recurrent_layers: usize,
+    /// Output-gate convention (descriptor constant above).
+    pub gate: keel::DeltaGate,
+    /// K-head pairing convention (descriptor constant above).
+    pub pairing: keel::DeltaPairing,
+}
+
+impl DeltaDescriptor {
+    pub fn from_config(cfg: &Qwen4Config) -> Self {
+        Self {
+            hidden: cfg.hidden,
+            head_dim: cfg.ssm_state_size,
+            k_heads: cfg.ssm_group_count,
+            v_heads: cfg.ssm_time_step_rank,
+            conv_kernel: cfg.ssm_conv_kernel,
+            eps: cfg.eps,
+            recurrent_layers: cfg.recurrent_layers.iter().filter(|&&r| r).count(),
+            gate: DELTA_GATE,
+            pairing: DELTA_PAIRING,
+        }
+    }
+
+    fn program(&self) -> Result<keel::DeltaNetProgram, String> {
+        keel::DeltaNetProgram::new(
+            self.head_dim,
+            self.k_heads,
+            self.v_heads,
+            self.conv_kernel,
+            self.eps,
+            self.gate,
+            self.pairing,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// A fresh Keel state arena with one slot per recurrent
+    /// layer of this config, all zeroed (the reset state).
+    pub fn arena(&self) -> Result<keel::DeltaStateArena, String> {
+        Ok(keel::DeltaStateArena::new(&self.program()?, self.recurrent_layers))
+    }
+}
+
+/// Borrowed view of one layer's DeltaNet weights (row-major
+/// f32), mirroring the CPU driver's layout: the merged
+/// qkv+gate projection, the channel-major conv, the merged
+/// beta/alpha projection, the stored -exp(A_log) decay
+/// vector, the dt bias, the gated-norm weights, and the
+/// output projection.
+pub struct DeltaWeightsRef<'a> {
+    pub qkv_gate: &'a [f32],
+    pub conv1d: &'a [f32],
+    pub beta_alpha: &'a [f32],
+    pub ssm_a: &'a [f32],
+    pub dt_bias: &'a [f32],
+    pub norm: &'a [f32],
+    pub out: &'a [f32],
+}
+
+/// DeltaNet block via the Keel op: block input in, block
+/// output (plus the gate intermediates) out; `state` is the
+/// layer's arena slot, read and updated in place.
+pub fn delta_block(
+    desc: &DeltaDescriptor,
+    x: &[f32],
+    w: &DeltaWeightsRef,
+    state: &mut keel::DeltaState,
+) -> Result<keel::DeltaIntermediates, String> {
+    desc.program()?
+        .run_cpu(
+            x,
+            &keel::DeltaNetWeights {
+                qkv_gate: w.qkv_gate,
+                conv1d: w.conv1d,
+                beta_alpha: w.beta_alpha,
+                ssm_a: w.ssm_a,
+                dt_bias: w.dt_bias,
+                norm: w.norm,
+                out: w.out,
+            },
+            state,
+        )
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -792,6 +969,174 @@ mod tests {
         let plan = crate::qwen4::build_plan(&host.hdr).expect("fixture load plan");
         let refusal = stage3_refusal(&plan);
         assert!(refusal.contains("stage 3"));
+        assert!(refusal.contains("CPU driver"));
+    }
+
+    /// Stage 4 gate: block-level differential of the Keel
+    /// DeltaNet block against the CPU driver's captured calls
+    /// on the fixture (the stage-capture harness:
+    /// `Qwen4Model::delta_trace_hook`). The Keel state arena
+    /// is stepped in lockstep with the driver from a reset:
+    /// before every call the arena slot must equal the
+    /// driver's captured ENTERING history + state, and after
+    /// the call every intermediate at the coherence bisection
+    /// points (conv out, normed q/k, decay, beta, pre-norm
+    /// output, gated-norm out), the leaving history, and the
+    /// leaving state must equal the driver's. State is
+    /// compared PER HEAD and reported per head, because the
+    /// grouped-pairing bug this gate exists to catch lives in
+    /// the state trajectory of the swapped heads — the
+    /// fixture's geometry (k_heads 2 < v_heads 4) makes the
+    /// pairings disagree, and the keel unit gate proves the
+    /// discrimination on a synthetic configuration too.
+    #[test]
+    fn stage4_delta_differential_on_fixture() {
+        use crate::qwen4_fwd::Qwen4Model;
+        let dir = fixture_dir();
+        let gguf = format!("{dir}/mini-qwen4exp.gguf");
+        let trace_path = format!("{dir}/trace.json");
+        if !std::path::Path::new(&gguf).exists() || !std::path::Path::new(&trace_path).exists() {
+            return;
+        }
+        let trace_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&trace_path).unwrap()).unwrap();
+        let tokens: Vec<u32> = trace_json["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+
+        let host = crate::gguf_llm::GgufModel::open(std::path::Path::new(&gguf))
+            .expect("open fixture");
+        let hdr = &host.hdr;
+        let get = |name: &str| -> Vec<f32> {
+            let t = hdr.tensor(name).unwrap_or_else(|| panic!("missing tensor {name}"));
+            host.tensor_f32(t).unwrap_or_else(|e| panic!("tensor_f32 {name}: {e}"))
+        };
+
+        let mut model = Qwen4Model::load(&gguf).expect("fixture loads");
+        let desc = DeltaDescriptor::from_config(&model.cfg);
+        assert_eq!(
+            (desc.hidden, desc.head_dim, desc.k_heads, desc.v_heads, desc.conv_kernel),
+            (32, 16, 2, 4, 4)
+        );
+        assert_eq!((desc.gate, desc.pairing), (DELTA_GATE, DELTA_PAIRING));
+        assert_eq!(desc.recurrent_layers, 3);
+        let delta_layers: Vec<usize> = (0..model.cfg.layers)
+            .filter(|&il| model.cfg.recurrent_layers[il])
+            .collect();
+        assert_eq!(delta_layers, vec![0, 1, 2]);
+        type DeltaOwned = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+        let dw: Vec<DeltaOwned> = delta_layers
+            .iter()
+            .map(|&il| {
+                let p = format!("blk.{il}.");
+                (
+                    get(&format!("{p}attn_qkv_gate.weight")),
+                    get(&format!("{p}ssm_conv1d.weight")),
+                    get(&format!("{p}ssm_beta_alpha.weight")),
+                    get(&format!("{p}ssm_a")),
+                    get(&format!("{p}ssm_dt.bias")),
+                    get(&format!("{p}ssm_norm.weight")),
+                    get(&format!("{p}ssm_out.weight")),
+                )
+            })
+            .collect();
+
+        // The arena's byte accounting is the stage-1 residency
+        // figure — the arena is that accounting, materialized.
+        let plan = crate::qwen4::build_plan(&host.hdr).expect("fixture load plan");
+        let mut arena = desc.arena().expect("keel arena");
+        assert_eq!(arena.total_bytes(), residency(&plan).state_bytes);
+
+        let maxd = |a: &[f32], b: &[f32]| -> f32 {
+            assert_eq!(a.len(), b.len());
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+        };
+        let maxd2 = |a: &[Vec<f32>], b: &[Vec<f32>]| -> f32 {
+            assert_eq!(a.len(), b.len());
+            a.iter().zip(b.iter()).map(|(x, y)| maxd(x, y)).fold(0f32, f32::max)
+        };
+        let (mut d_hist_in, mut d_state_in) = (0f32, 0f32);
+        let (mut d_conv, mut d_qn, mut d_kn, mut d_g, mut d_beta) = (0f32, 0f32, 0f32, 0f32, 0f32);
+        let (mut d_y, mut d_yg, mut d_out, mut d_hist_out) = (0f32, 0f32, 0f32, 0f32);
+        let mut per_head = vec![0f32; desc.v_heads];
+        let dd = desc.head_dim;
+        let mut n_blocks = 0usize;
+        model.delta_trace_hook = Some(Vec::new());
+        for &tok in &tokens {
+            let n0 = model.delta_trace_hook.as_ref().unwrap().len();
+            model.forward_token(tok).expect("forward runs");
+            let hook = model.delta_trace_hook.as_ref().unwrap();
+            let recs = &hook[n0..];
+            assert_eq!(recs.len(), delta_layers.len(), "one record per DeltaNet layer");
+            for (slot, rec) in recs.iter().enumerate() {
+                assert_eq!(rec.layer, delta_layers[slot]);
+                // Entering state: the lockstepped arena must
+                // already BE the driver's entering state.
+                {
+                    let st = &arena.layers[slot];
+                    d_hist_in = d_hist_in.max(maxd2(&st.conv_hist, &rec.conv_hist_in));
+                    d_state_in = d_state_in.max(maxd(&st.s, &rec.state_in));
+                }
+                let w = &dw[slot];
+                let wr = DeltaWeightsRef {
+                    qkv_gate: &w.0,
+                    conv1d: &w.1,
+                    beta_alpha: &w.2,
+                    ssm_a: &w.3,
+                    dt_bias: &w.4,
+                    norm: &w.5,
+                    out: &w.6,
+                };
+                let r = delta_block(&desc, &rec.input, &wr, &mut arena.layers[slot])
+                    .expect("keel delta block");
+                d_conv = d_conv.max(maxd(&r.conv, &rec.conv));
+                d_qn = d_qn.max(maxd(&r.qn, &rec.qn));
+                d_kn = d_kn.max(maxd(&r.kn, &rec.kn));
+                d_g = d_g.max(maxd(&r.g, &rec.g));
+                d_beta = d_beta.max(maxd(&r.beta, &rec.beta));
+                d_y = d_y.max(maxd(&r.y, &rec.y));
+                d_yg = d_yg.max(maxd(&r.yg, &rec.yg));
+                d_out = d_out.max(maxd(&r.out, &rec.out));
+                let st = &arena.layers[slot];
+                d_hist_out = d_hist_out.max(maxd2(&st.conv_hist, &rec.conv_hist_out));
+                for hv in 0..desc.v_heads {
+                    let seg = hv * dd * dd..(hv + 1) * dd * dd;
+                    per_head[hv] = per_head[hv].max(maxd(&st.s[seg.clone()], &rec.state_out[seg]));
+                }
+                n_blocks += 1;
+            }
+        }
+        eprintln!(
+            "qwen4 stage4 differential: {n_blocks} DeltaNet blocks, state_in {d_state_in:.3e} \
+             hist_in {d_hist_in:.3e} conv {d_conv:.3e} qn {d_qn:.3e} kn {d_kn:.3e} g {d_g:.3e} \
+             beta {d_beta:.3e} y {d_y:.3e} yg {d_yg:.3e} out {d_out:.3e} hist_out {d_hist_out:.3e} \
+             per-head state_out {per_head:?} over {} positions",
+            tokens.len()
+        );
+        assert_eq!(n_blocks, delta_layers.len() * tokens.len());
+        assert!(
+            d_hist_in < 1e-4
+                && d_state_in < 1e-4
+                && d_conv < 1e-4
+                && d_qn < 1e-4
+                && d_kn < 1e-4
+                && d_g < 1e-4
+                && d_beta < 1e-4
+                && d_y < 1e-4
+                && d_yg < 1e-4
+                && d_out < 1e-4
+                && d_hist_out < 1e-4
+                && per_head.iter().all(|&v| v < 1e-4),
+            "stage4 diffs: hist_in {d_hist_in} state_in {d_state_in} conv {d_conv} qn {d_qn} \
+             kn {d_kn} g {d_g} beta {d_beta} y {d_y} yg {d_yg} out {d_out} \
+             hist_out {d_hist_out} per-head {per_head:?}"
+        );
+        // The stage-4 refusal names the stage and the driver.
+        let refusal = stage4_refusal(&plan);
+        assert!(refusal.contains("stage 4"));
         assert!(refusal.contains("CPU driver"));
     }
 }

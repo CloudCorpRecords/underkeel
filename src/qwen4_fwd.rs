@@ -377,6 +377,38 @@ pub struct MoeTrace {
     pub out: Vec<f32>,
 }
 
+/// One captured DeltaNet block call (Q4-D stage capture): the
+/// block input, the conv history and the delta state ENTERING
+/// the call (cloned before the step mutates them), the
+/// intermediates at the coherence bisection points (post-SiLU
+/// conv stream, L2-normalized q/k per K head, per-head decay
+/// and beta, pre-norm step output, gated-norm output), and
+/// the history, state, and block output LEAVING the call.
+/// The state is captured whole because the pairing gate
+/// compares the recurrent state trajectory per head, not
+/// just outputs: the grouped-vs-tiled K-head bug was
+/// invisible in every surface except the state. Captured
+/// only when `Qwen4Model::delta_trace_hook` is set; the hook
+/// is a diagnostic surface for differential gates and
+/// changes no math.
+#[derive(Debug, Clone)]
+pub struct DeltaTrace {
+    pub layer: usize,
+    pub input: Vec<f32>,
+    pub conv_hist_in: Vec<Vec<f32>>,
+    pub state_in: Vec<f32>,
+    pub conv: Vec<f32>,
+    pub qn: Vec<f32>,
+    pub kn: Vec<f32>,
+    pub g: Vec<f32>,
+    pub beta: Vec<f32>,
+    pub y: Vec<f32>,
+    pub yg: Vec<f32>,
+    pub conv_hist_out: Vec<Vec<f32>>,
+    pub state_out: Vec<f32>,
+    pub out: Vec<f32>,
+}
+
 // ---------------------------------------------------------------------------
 // the model
 // ---------------------------------------------------------------------------
@@ -406,6 +438,10 @@ pub struct Qwen4Model {
     /// Test/diagnostic hook (Q4-D stage capture): when set, receives
     /// one [`MoeTrace`] per MoE block call of every forward_token call.
     pub moe_trace_hook: Option<Vec<MoeTrace>>,
+    /// Test/diagnostic hook (Q4-D stage capture): when set, receives
+    /// one [`DeltaTrace`] per DeltaNet block call of every
+    /// forward_token call.
+    pub delta_trace_hook: Option<Vec<DeltaTrace>>,
     logits: Vec<f32>,
     /// Bytes of weight data materialized at load (excludes the PLE table).
     pub loaded_weight_bytes: usize,
@@ -590,6 +626,7 @@ impl Qwen4Model {
             trace_hook: None,
             hc_trace_hook: None,
             moe_trace_hook: None,
+            delta_trace_hook: None,
             logits: Vec::new(),
             loaded_weight_bytes: loaded,
         })
@@ -797,6 +834,12 @@ impl Qwen4Model {
             LayerState::Delta { conv_hist, s } => (conv_hist, s),
             _ => unreachable!(),
         };
+        let capture = self.delta_trace_hook.is_some();
+        let (cap_hist_in, cap_state_in) = if capture {
+            (conv_hist.clone(), state.clone())
+        } else {
+            (Vec::new(), Vec::new())
+        };
         // causal conv-4 over the [q|k|v] stream, then SiLU
         let kern = cfg.ssm_conv_kernel;
         let mut conv = vec![0f32; conv_dim];
@@ -810,6 +853,10 @@ impl Qwen4Model {
         conv_hist.push(qkv.to_vec());
         conv_hist.remove(0);
 
+        let mut cap_qn = if capture { vec![0f32; kd] } else { Vec::new() };
+        let mut cap_kn = if capture { vec![0f32; kd] } else { Vec::new() };
+        let mut cap_g = if capture { vec![0f32; nv] } else { Vec::new() };
+        let mut cap_beta = if capture { vec![0f32; nv] } else { Vec::new() };
         let mut y = vec![0f32; vd];
         for hv in 0..nv {
             // K-head pairing is TILED, not grouped: v-head hv reads k-head
@@ -834,6 +881,12 @@ impl Qwen4Model {
             };
             let g = (softplus(ba[nv + hv] + dw.dt_bias[hv]) * dw.ssm_a[hv]).exp();
             let beta = sigmoid(ba[hv]);
+            if capture {
+                cap_qn[kh * d..(kh + 1) * d].copy_from_slice(&qn);
+                cap_kn[kh * d..(kh + 1) * d].copy_from_slice(&kn);
+                cap_g[hv] = g;
+                cap_beta[hv] = beta;
+            }
             let base = hv * d * d;
             // S *= g; delta = (v - S k) * beta; S += delta (x) k; y = S q / sqrt(d)
             for dv in 0..d {
@@ -857,6 +910,11 @@ impl Qwen4Model {
                 y[hv * d + dv] = acc * scale;
             }
         }
+        let (cap_hist_out, cap_state_out) = if capture {
+            (conv_hist.clone(), state.clone())
+        } else {
+            (Vec::new(), Vec::new())
+        };
         // gated RMS norm: SIGMOID gate for qwen4exp (not qwen3.5's SiLU)
         let mut yg = vec![0f32; vd];
         for hv in 0..nv {
@@ -867,7 +925,28 @@ impl Qwen4Model {
                 yg[hv * d + i] = seg[i] * inv * dw.norm[i] * sigmoid(z[hv * d + i]);
             }
         }
-        matvec(&dw.out, &yg, cfg.hidden, vd)
+        let out = matvec(&dw.out, &yg, cfg.hidden, vd);
+        if capture {
+            if let Some(hook) = &mut self.delta_trace_hook {
+                hook.push(DeltaTrace {
+                    layer: il,
+                    input: cur.to_vec(),
+                    conv_hist_in: cap_hist_in,
+                    state_in: cap_state_in,
+                    conv: conv.clone(),
+                    qn: cap_qn,
+                    kn: cap_kn,
+                    g: cap_g,
+                    beta: cap_beta,
+                    y: y.clone(),
+                    yg: yg.clone(),
+                    conv_hist_out: cap_hist_out,
+                    state_out: cap_state_out,
+                    out: out.clone(),
+                });
+            }
+        }
+        out
     }
 
     // ---- sparse full attention (one token) ----

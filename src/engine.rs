@@ -109,8 +109,8 @@ impl UnderkeelEngine {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, e)
             })?;
             // Q4-D: the Metal fast path is staged behind an env
-            // flag. Stages 1-3 validate residency against the plan
-            // and land the HC/embedding/head and MoE Keel programs;
+            // flag. Stages 1-4 validate residency against the plan
+            // and land the HC/embedding/head, MoE and DeltaNet Keel programs;
             // the load still refuses by name until the device graph
             // wiring exists. The default (flag unset or "0") is
             // the verified CPU driver below, unchanged.
@@ -120,7 +120,7 @@ impl UnderkeelEngine {
                     format!(
                         "{}\n{}",
                         crate::qwen4::admission_message(&plan),
-                        crate::qwen4_metal::stage3_refusal(&plan)
+                        crate::qwen4_metal::stage4_refusal(&plan)
                     ),
                 ));
             }
