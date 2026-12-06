@@ -7017,6 +7017,10 @@ pub struct Runtime {
     keel_q6k_bw_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u32, usize), ComputePipelineState>>, // Q4-D S9: per (out, inn, cap bits, k key)
     keel_q8_0_bw_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), ComputePipelineState>>, // Q4-D S9: per (out, inn, k key)
     keel_grp_bw_pipes: std::cell::RefCell<std::collections::HashMap<(u8, usize, usize, u32, bool), ComputePipelineState>>, // Q4-D S9: grouped-expert weight-residual pipes, keyed like keel_grp_b_pipes
+    keel_q4k_bw3_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), ComputePipelineState>>, // Q4-D S10: fused 3-product weight-residual pipes
+    keel_q6k_bw3_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u32, usize), ComputePipelineState>>,
+    keel_q8_0_bw3_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), ComputePipelineState>>,
+    keel_grp_bw3_pipes: std::cell::RefCell<std::collections::HashMap<(u8, usize, usize, u32, bool), ComputePipelineState>>, // Q4-D S10: grouped fused 3-product pipes
     keel_q4k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_q6k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
     moe_route_pipe: std::cell::RefCell<Option<(ComputePipelineState, ComputePipelineState)>>,
@@ -8778,6 +8782,10 @@ impl Runtime {
             keel_q6k_bw_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q8_0_bw_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_grp_bw_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_bw3_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_bw3_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q8_0_bw3_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_grp_bw3_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_comb_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q6k_comb_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             moe_route_pipe: std::cell::RefCell::new(None),
@@ -14921,6 +14929,78 @@ kernel void moe_bcombine_k(
         self.keel_grouped_bw_pipe(fmt, rows, cols, cap).is_some()
     }
 
+    /// Q4-D stage 10: fused 3-product weight-residual pipes
+    /// (the `bw3` generators: one dispatch, 3 MMA chunks per
+    /// tile, one dequant pass).
+    fn keel_q4k_bw3_pipe(&self, rows: usize, cols: usize, k: usize) -> ComputePipelineState {
+        let k_key = if k >= 9 { 64 } else { k };
+        let key = (rows, cols, k_key);
+        if let Some(p) = self.keel_q4k_bw3_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_batch_w3(rows, cols, k_key);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k_bw3").expect("keel q4k wres3 batch pipeline");
+        self.keel_q4k_bw3_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    fn keel_q6k_bw3_pipe(&self, rows: usize, cols: usize, cap: f32, k: usize) -> ComputePipelineState {
+        let k_key = if k >= 9 { 64 } else { k };
+        let key = (rows, cols, cap.to_bits(), k_key);
+        if let Some(p) = self.keel_q6k_bw3_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q6k_matvec_program().msl_q6k_batch_w3(rows, cols, cap, k_key);
+        let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k_bw3").expect("keel q6k wres3 batch pipeline");
+        self.keel_q6k_bw3_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    fn keel_q8_0_bw3_pipe(&self, rows: usize, cols: usize, k: usize) -> ComputePipelineState {
+        let k_key = if k >= 9 { 64 } else { k };
+        let key = (rows, cols, k_key);
+        if let Some(p) = self.keel_q8_0_bw3_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q8_0_matvec_program().msl_q8_0_batch_w3(rows, cols, k_key);
+        let p = pipe(&self.device, &src, "keel_q8_0_matvec_q8_0_bw3").expect("keel q8_0 wres3 batch pipeline");
+        self.keel_q8_0_bw3_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    /// Q4-D stage 10: grouped-expert fused 3-product pipe —
+    /// the `bw3` batch source through the same
+    /// grouped_expert_mma_msl transform as the `bw` grouped
+    /// pipes.
+    fn keel_grouped_bw3_pipe(&self, fmt: Fmt, rows: usize, cols: usize, cap: f32) -> Option<ComputePipelineState> {
+        let (tag, stride): (u8, u64) = match fmt {
+            Fmt::Q4_K if cols % 256 == 0 => (4, (rows * (cols / 256) * 144) as u64),
+            Fmt::Q6_K if cols % 256 == 0 => (6, (rows * (cols / 256) * 210) as u64),
+            _ => return None,
+        };
+        let key = (tag, rows, cols, cap.to_bits(), p40_exit_enabled());
+        if let Some(p) = self.keel_grp_bw3_pipes.borrow().get(&key) {
+            return Some(p.clone());
+        }
+        let src = match fmt {
+            Fmt::Q4_K => crate::keel::q4k_matvec_program().msl_q4k_batch_w3(rows, cols, 64),
+            Fmt::Q6_K => crate::keel::q6k_matvec_program().msl_q6k_batch_w3(rows, cols, cap, 64),
+            _ => unreachable!(),
+        };
+        let src = grouped_expert_mma_msl(src, stride);
+        let fn_name = match fmt {
+            Fmt::Q4_K => "keel_q4k_matvec_q4k_bw3",
+            _ => "keel_q6k_matvec_q6k_bw3",
+        };
+        let p = pipe(&self.device, &src, fn_name).unwrap_or_else(|e| panic!("grouped expert wres3 MMA pipeline: {e}\n{src}"));
+        self.keel_grp_bw3_pipes.borrow_mut().insert(key, p.clone());
+        Some(p)
+    }
+
+    pub(crate) fn grouped_wres3_pipe_ready(&self, fmt: Fmt, rows: usize, cols: usize, cap: f32) -> bool {
+        self.keel_grouped_bw3_pipe(fmt, rows, cols, cap).is_some()
+    }
+
     /// PHASE37: grouped-expert DIRECT_B MMA pipe for one expert
     /// projection format/shape. Source is the stock batch kernel
     /// (k normalized to 64, as in keel_q4k_b_pipe) lowered through
@@ -16301,6 +16381,101 @@ kernel void moe_route1(
             );
             self.encode_expert_grouped_gemm_ht_off(enc, &kp, w, groups_off, y, rows, ngroups, max_cnt, total_rows, k_pad, 0)
         }
+    }
+
+    /// Q4-D stage 10: fused 3-product compensated GEMM — the
+    /// stage-9 combo-B product set (split activations x split
+    /// weights) with the second-order lo_w.x_lo term dropped,
+    /// computed by ONE `bw3` dispatch: the split transpose runs
+    /// once, the kernel dequantizes each weight tile once and
+    /// accumulates all three first-order products into y
+    /// directly (no y_lo, no caller add). Same policy ownership
+    /// as the stage-9 tier: NOT gated on prefill_fp16_mma.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_matvec_gemm_wres3(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: &TensorRef,
+        x: Act,
+        y: Act,
+        inn: usize,
+        out: usize,
+        cap: f32,
+        k: usize,
+    ) -> bool {
+        if k < 9 {
+            return false;
+        }
+        let Some(x_ht) = self.x_ht_buf.as_ref() else { return false };
+        let k_pad = (k + 63) & !63;
+        if (2 * inn * k_pad * 2) as u64 > x_ht.length() {
+            return false;
+        }
+        let Some(kp) = (match w.fmt {
+            Fmt::Q4_K if inn % 256 == 0 => Some(self.keel_q4k_bw3_pipe(out, inn, k)),
+            Fmt::Q6_K if inn % 256 == 0 => Some(self.keel_q6k_bw3_pipe(out, inn, cap, k)),
+            Fmt::Q8_0 if inn % 32 == 0 => Some(self.keel_q8_0_bw3_pipe(out, inn, k)),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(p_tr) = self.pipes.f32_to_f16_t2.as_ref() else { return false };
+        let act = self.act.as_ref().expect("act arena");
+        let tr_dims = [k as u32, inn as u32, k_pad as u32];
+        enc.set_compute_pipeline_state(p_tr);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: inn.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+            MTLSize { width: 32, height: 8, depth: 1 },
+        );
+        self.enc_direct_bw(enc, &kp, w, 0, y, out, k, k_pad, cap);
+        true
+    }
+
+    /// Q4-D stage 10: grouped counterpart of
+    /// encode_matvec_gemm_wres3 — one split transpose + one
+    /// grouped `bw3` dispatch per projection, y written
+    /// directly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_expert_grouped_gemm_wres3(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: &TensorRef,
+        groups_off: Act,
+        x: Act,
+        y: Act,
+        rows: usize,
+        cols: usize,
+        cap: f32,
+        ngroups: usize,
+        total_rows: usize,
+        max_cnt: usize,
+    ) -> bool {
+        if total_rows < 9 {
+            return false;
+        }
+        let Some(x_ht) = self.x_ht_buf.as_ref() else { return false };
+        let k_pad = (total_rows + 63) & !63;
+        if (2 * cols * k_pad * 2) as u64 > x_ht.length() {
+            return false;
+        }
+        let Some(kp) = self.keel_grouped_bw3_pipe(w.fmt, rows, cols, cap) else {
+            return false;
+        };
+        let Some(p_tr) = self.pipes.f32_to_f16_t2.as_ref() else { return false };
+        let act = self.act.as_ref().expect("act arena");
+        let tr_dims = [total_rows as u32, cols as u32, k_pad as u32];
+        enc.set_compute_pipeline_state(p_tr);
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(x_ht), 0);
+        enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: cols.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+            MTLSize { width: 32, height: 8, depth: 1 },
+        );
+        self.encode_expert_grouped_gemm_ht_off(enc, &kp, w, groups_off, y, rows, ngroups, max_cnt, total_rows, k_pad, 0)
     }
 
     /// Q4-D stage 8: error-compensated split-activation GEMM —

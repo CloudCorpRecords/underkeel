@@ -1000,6 +1000,11 @@ fn proj_b(
     // DIRECT_B with in-kernel hi/lo weight planes. The lo
     // accumulator is added only when the activation split is
     // also on (the wres encode writes y directly otherwise).
+    if wres3_proj_on() && rows >= 9 {
+        if rt.encode_matvec_gemm_wres3(enc, &w, x, y, inn, out, 0.0, rows) {
+            return;
+        }
+    }
     if wres_proj_on() && rows >= 9 && rt.encode_matvec_gemm_wres(enc, &w, x, y, lo, inn, out, 0.0, rows, split_proj_on()) {
         if split_proj_on() {
             rt.encode_op(enc, &Op::Add { x: y, a: lo, n: rows * out }, kv, pos);
@@ -1323,6 +1328,11 @@ struct SparseMirror {
     pools: Vec<Vec<f32>>,
 }
 
+/// Stage 10: the batched-prefill scratch row bound. The batch
+/// scratch is allocated (and load-accounted) at this many rows;
+/// a chunk runs at most this many positions.
+const BATCH_T: usize = 128;
+
 /// Stage 7: chunk cap for the batched prefill path (positions per
 /// chunk), from UNDERKEEL_Q4_PREFILL_T, clamped to the scratch
 /// bound. The batched path is general machinery — the cap is a
@@ -1331,8 +1341,8 @@ fn prefill_chunk_cap() -> usize {
     std::env::var("UNDERKEEL_Q4_PREFILL_T")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .map(|v| v.clamp(2, 64))
-        .unwrap_or(64)
+        .map(|v| v.clamp(2, BATCH_T))
+        .unwrap_or(BATCH_T)
 }
 
 /// Stage 8: the error-compensated split-activation GEMM tiers
@@ -1359,6 +1369,21 @@ fn split_expert_on() -> bool {
 /// weight+activation compensation separately.
 fn wres_proj_on() -> bool {
     std::env::var("UNDERKEEL_Q4_WRES_PROJ").map_or(false, |v| v == "1")
+}
+
+/// Stage 10: the fused 3-product compensated tier switches.
+/// Ship-rule outcome (stage 10): the PROJECTION side beat the
+/// shipping formal (pp512 207.66 vs 197.72) with G2-prefill at
+/// 8/8 @ 6.3866e-5, so it is a DEFAULT tier inside the flagged
+/// path (UNDERKEEL_Q4_WRES3_PROJ=0 restores the exact ladder);
+/// the EXPERT side lost its formal (the grouped form pays
+/// +~350 ms) and stays opt-in.
+fn wres3_proj_on() -> bool {
+    std::env::var("UNDERKEEL_Q4_WRES3_PROJ").map_or(true, |v| v != "0")
+}
+
+fn wres3_expert_on() -> bool {
+    std::env::var("UNDERKEEL_Q4_WRES3_EXPERT").map_or(false, |v| v == "1")
 }
 
 fn wres_expert_on() -> bool {
@@ -1447,6 +1472,425 @@ enum MixerBits {
     Attn(AttnBits),
 }
 
+/// Stage 10: the per-layer device refs one prefill chunk's
+/// segments encode against (owned; the submit closures cannot
+/// borrow the model).
+#[derive(Clone)]
+struct ChunkLayer {
+    hc_attn: HcDevice,
+    hc_ffn: HcDevice,
+    ple: Option<PleDevice>,
+    mixer: MixerBits,
+    moe: MoeDevice,
+}
+
+fn chunk_layer(l: &LayerDevice) -> ChunkLayer {
+    let mixer = match &l.mixer {
+        MixerDevice::Delta(d) => MixerBits::Delta(*d),
+        MixerDevice::Attn(a) => MixerBits::Attn(AttnBits {
+            q: a.q,
+            k: a.k,
+            v: a.v,
+            q_norm: a.q_norm,
+            k_norm: a.k_norm,
+            out: a.out,
+            kv_index: a.kv_index,
+            indexer: a.indexer.as_ref().map(|ix| (ix.k_proj, ix.q_proj, ix.q_norm)),
+        }),
+    };
+    ChunkLayer { hc_attn: l.hc_attn, hc_ffn: l.hc_ffn, ple: l.ple, mixer, moe: l.moe.clone() }
+}
+
+/// Stage 10: one chunk's host routing result — the grouped
+/// expert stage's row plan for one layer.
+struct RouteOut {
+    groups: Vec<(usize, usize, usize)>,
+    rows_used: usize,
+    max_cnt: usize,
+    n_groups: usize,
+}
+
+/// Stage 10: the chunk-invariant dimensions segment A/B encode
+/// against (the values prefill_chunk derives from the config).
+#[derive(Clone, Copy)]
+struct ChunkCtx {
+    h: usize,
+    hc: usize,
+    lr: usize,
+    eps: f32,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    dd: usize,
+    nk: usize,
+    nv: usize,
+    conv_dim: usize,
+    vdim: usize,
+    eff: usize,
+    sff: usize,
+    n_expert: usize,
+    topk: usize,
+    emb_w: usize,
+    ple_kern: usize,
+    ple_dil: usize,
+    ssm_kern: usize,
+    rope_dim: usize,
+    idx_dim: usize,
+    idx_heads: usize,
+    fr: TensorRef,
+    sigmoid_gate: bool,
+    tiled: bool,
+}
+
+/// Stage 10: segment A of one batched prefill chunk (the
+/// former inline submit closure, verbatim): [PLE], mix, mixer,
+/// combine, FFN mix, router projection for layer `cl`.
+#[allow(clippy::too_many_arguments)]
+fn enc_chunk_a(
+    rt: &Runtime,
+    enc: &metal::ComputeCommandEncoderRef,
+    kv: &KvState,
+    pos: usize,
+    ctx: &ChunkCtx,
+    cl: &ChunkLayer,
+    b: &BatchScratch,
+    t: usize,
+) {
+    let (h, hc, lr, eps) = (ctx.h, ctx.hc, ctx.lr, ctx.eps);
+    let (nh, nkv, hd) = (ctx.nh, ctx.nkv, ctx.hd);
+    let (dd, nk, nv) = (ctx.dd, ctx.nk, ctx.nv);
+    let conv_dim = ctx.conv_dim;
+    let vdim = ctx.vdim;
+    let n_expert = ctx.n_expert;
+    let emb_w = ctx.emb_w;
+    let (ple_kern, ple_dil) = (ctx.ple_kern, ctx.ple_dil);
+    let ssm_kern = ctx.ssm_kern;
+    let rope_dim = ctx.rope_dim;
+    let (idx_dim, idx_heads) = (ctx.idx_dim, ctx.idx_heads);
+    let fr = ctx.fr;
+    let sigmoid_gate = ctx.sigmoid_gate;
+    let tiled = ctx.tiled;
+    let t_u = t as u32;
+    let ple = cl.ple;
+    let hc_attn = cl.hc_attn;
+    let hc_ffn = cl.hc_ffn;
+    let mixer = cl.mixer;
+    let moe = &cl.moe;
+    if let Some(ple) = &ple {
+        proj_b(rt, enc, kv, pos, ple.key, b.pemb, b.pkey_pm, b.plo, emb_w, h * hc, t);
+        rt.encode_op(
+            enc,
+            &Op::StreamTranspose { x: b.pkey_pm, y: b.pkey, hidden: h as u32, streams: hc as u32, rows: t_u },
+            kv,
+            pos,
+        );
+        proj_b(rt, enc, kv, pos, ple.value, b.pemb, b.pval, b.plo, emb_w, h, t);
+        for s in 0..hc {
+            rt.encode_op(
+                enc,
+                &Op::RmsNorm { x: b.pkey + (s * t * h * 4) as u64, y: b.pkeyn + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_key, s * h)), rows: t, n: h, eps },
+                kv,
+                pos,
+            );
+            rt.encode_op(
+                enc,
+                &Op::RmsNorm { x: b.res + (s * t * h * 4) as u64, y: b.pquery + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_query, s * h)), rows: t, n: h, eps },
+                kv,
+                pos,
+            );
+        }
+        rt.encode_op(
+            enc,
+            &Op::PleGateB { key: b.pkeyn, query: b.pquery, value: b.pval, gated: b.pgated, hidden: h as u32, streams: hc as u32, rows: t_u },
+            kv,
+            pos,
+        );
+        for s in 0..hc {
+            rt.encode_op(
+                enc,
+                &Op::RmsNorm { x: b.pgated + (s * t * h * 4) as u64, y: b.pnormed + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_conv, s * h)), rows: t, n: h, eps },
+                kv,
+                pos,
+            );
+        }
+        rt.encode_op(
+            enc,
+            &Op::PleConvB {
+                normed: b.pnormed,
+                gated: b.pgated,
+                res: b.res,
+                state_off: ple.state_off,
+                conv_w: ple.conv1d,
+                channels: (h * hc) as u32,
+                kernel: ple_kern as u32,
+                dilation: ple_dil as u32,
+                hidden: h as u32,
+                rows: t_u,
+            },
+            kv,
+            pos,
+        );
+    }
+    mix_b(rt, enc, kv, pos, &b, &hc_attn, h, hc, lr, eps, t);
+    match &mixer {
+        MixerBits::Delta(dv) => {
+            proj_b(rt, enc, kv, pos, dv.qkv_gate, b.cur, b.qkvz, b.plo, h, conv_dim + vdim, t);
+            proj_b(rt, enc, kv, pos, dv.beta_alpha, b.cur, b.ba, b.plo, h, 2 * nv, t);
+            rt.encode_op(
+                enc,
+                &Op::DeltaStepXB {
+                    qkv: b.qkvz,
+                    z: b.qkvz + (conv_dim * 4) as u64,
+                    a: b.ba + (nv * 4) as u64,
+                    b: b.ba,
+                    out: b.yg,
+                    state_off: dv.state_off,
+                    conv_w: dv.conv1d,
+                    ssm_a: dv.ssm_a,
+                    dt_bias: dv.dt_bias,
+                    norm_w: dv.norm,
+                    k_heads: nk as u32,
+                    v_heads: nv as u32,
+                    lin_dim: dd as u32,
+                    conv_kernel: ssm_kern as u32,
+                    eps,
+                    sigmoid_gate,
+                    tiled,
+                    k: t_u,
+                },
+                kv,
+                pos,
+            );
+            proj_b(rt, enc, kv, pos, dv.out, b.yg, b.bout, b.plo, vdim, h, t);
+        }
+        MixerBits::Attn(att) => {
+            proj_b(rt, enc, kv, pos, att.q, b.cur, b.qp, b.plo, h, nh * 2 * hd, t);
+            proj_b(rt, enc, kv, pos, att.k, b.cur, b.kk, b.plo, h, nkv * hd, t);
+            proj_b(rt, enc, kv, pos, att.v, b.cur, b.vv, b.plo, h, nkv * hd, t);
+            rt.encode_op(
+                enc,
+                &Op::HeadPrepXB {
+                    qp: b.qp,
+                    q: b.q,
+                    gate: b.agate,
+                    kk: b.kk,
+                    vv: b.vv,
+                    layer: att.kv_index,
+                    q_norm: att.q_norm,
+                    k_norm: att.k_norm,
+                    fr,
+                    heads: nh as u32,
+                    kvh: nkv as u32,
+                    hd: hd as u32,
+                    rope_dim: rope_dim as u32,
+                    eps,
+                    k: t_u,
+                },
+                kv,
+                pos,
+            );
+            if let Some((k_proj, q_proj, q_norm)) = &att.indexer {
+                proj_b(rt, enc, kv, pos, *k_proj, b.cur, b.raw, b.plo, h, idx_dim, t);
+                proj_b(rt, enc, kv, pos, *q_proj, b.cur, b.qi, b.plo, h, idx_heads * idx_dim, t);
+                rt.encode_op(
+                    enc,
+                    &Op::NormRopeB {
+                        x: b.qi,
+                        w: *q_norm,
+                        fr,
+                        heads: idx_heads as u32,
+                        n: idx_dim as u32,
+                        rope_dim: rope_dim as u32,
+                        eps,
+                        rows: t_u,
+                    },
+                    kv,
+                    pos,
+                );
+            }
+            rt.encode_op(
+                enc,
+                &Op::AttnB {
+                    q: b.q,
+                    out: b.aout,
+                    layer: att.kv_index,
+                    heads: nh,
+                    hd,
+                    kvh: nkv,
+                    scale: 1.0 / (hd as f32).sqrt(),
+                    k: t,
+                },
+                kv,
+                pos,
+            );
+            rt.encode_op(enc, &Op::GateMul { x: b.aout, gate: b.agate, n: t * nh * hd }, kv, pos);
+            proj_b(rt, enc, kv, pos, att.out, b.aout, b.bout, b.plo, nh * hd, h, t);
+        }
+    }
+    combine_b(rt, enc, kv, pos, &b, &hc_attn, b.bout, h, hc, t);
+    mix_b(rt, enc, kv, pos, &b, &hc_ffn, h, hc, lr, eps, t);
+    proj_b(rt, enc, kv, pos, moe.router, b.cur, b.router, b.plo, h, n_expert, t);
+}
+
+/// Stage 10: segment B of one batched prefill chunk (the
+/// former inline submit closure, verbatim): the grouped expert
+/// stage + shared expert + FFN combine for layer `cl`, over the
+/// host routing in `route`.
+#[allow(clippy::too_many_arguments)]
+fn enc_chunk_b(
+    rt: &Runtime,
+    enc: &metal::ComputeCommandEncoderRef,
+    kv: &KvState,
+    pos: usize,
+    ctx: &ChunkCtx,
+    cl: &ChunkLayer,
+    b: &BatchScratch,
+    t: usize,
+    route: &RouteOut,
+) {
+    let (h, hc) = (ctx.h, ctx.hc);
+    let (eff, sff) = (ctx.eff, ctx.sff);
+    let topk = ctx.topk;
+    let groups = route.groups.clone();
+    let rows_used = route.rows_used;
+    let max_cnt = route.max_cnt;
+    let n_groups = route.n_groups;
+    let (gate_exps, up_exps, down_exps) = (cl.moe.gate_exps, cl.moe.up_exps, cl.moe.down_exps);
+    let (gate_sh, up_sh, down_sh) = (cl.moe.gate_sh, cl.moe.up_sh, cl.moe.down_sh);
+    let hc_ffn = cl.hc_ffn;
+    rt.encode_gather_rows(enc, b.cur, b.pidx, b.gx, rows_used, h);
+    // Exact tiers only (stage-7 G2 finding): the
+    // grouped expert GEMM pair is fp16-MMA-only
+    // (it declines unless prefill_fp16_mma, converting
+    // activations to fp16), and that loss breaks this
+    // arch's teacher-forced gate — same finding as
+    // proj_b's GEMM tier. The f32 indexed dual /
+    // indexed-down kernels below are the exact form
+    // of the same grouped computation.
+    // Stage 8 split tier (env-gated, default off):
+    // the grouped expert stage through the
+    // error-compensated GEMM. All three pipes are
+    // probed before anything is encoded; a failed
+    // probe (or the env being off) falls through to
+    // the exact indexed stage below, untouched.
+    // Stage 9 weight-residual tier (env-gated,
+    // default off): the grouped stage through the
+    // weight-residual GEMM. Probed exactly like the
+    // split tier below and tried first; a declined
+    // probe encodes nothing.
+    let wres3_ok = wres3_expert_on()
+        && rows_used >= 9
+        && n_groups > 0
+        && matches!(gate_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+        && matches!(up_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+        && matches!(down_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+        && rt.grouped_wres3_pipe_ready(gate_exps.fmt, eff, h, 0.0)
+        && rt.grouped_wres3_pipe_ready(up_exps.fmt, eff, h, 0.0)
+        && rt.grouped_wres3_pipe_ready(down_exps.fmt, h, eff, 0.0)
+        && rt.encode_expert_grouped_gemm_wres3(
+            enc, &gate_exps, b.pgroups, b.gx, b.gg, eff, h, 0.0, n_groups, rows_used, max_cnt,
+        );
+    let wres_ok = !wres3_ok && wres_expert_on()
+        && rows_used >= 9
+        && n_groups > 0
+        && matches!(gate_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+        && matches!(up_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+        && matches!(down_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+        && rt.grouped_wres_pipe_ready(gate_exps.fmt, eff, h, 0.0)
+        && rt.grouped_wres_pipe_ready(up_exps.fmt, eff, h, 0.0)
+        && rt.grouped_wres_pipe_ready(down_exps.fmt, h, eff, 0.0)
+        && rt.encode_expert_grouped_gemm_wres(
+            enc, &gate_exps, b.pgroups, b.gx, b.gg, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt, split_expert_on(),
+        );
+    let split_ok = !wres3_ok && !wres_ok
+        && split_expert_on()
+        && rows_used >= 9
+        && n_groups > 0
+        && matches!(gate_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+        && matches!(up_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+        && matches!(down_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+        && rt.grouped_pipe_ready(gate_exps.fmt, eff, h, 0.0)
+        && rt.grouped_pipe_ready(up_exps.fmt, eff, h, 0.0)
+        && rt.grouped_pipe_ready(down_exps.fmt, h, eff, 0.0)
+        && rt.encode_expert_grouped_gemm_split(
+            enc, &gate_exps, b.pgroups, b.gx, b.gg, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt,
+        );
+    if wres3_ok {
+        let up_ok = rt.encode_expert_grouped_gemm_wres3(
+            enc, &up_exps, b.pgroups, b.gx, b.gu, eff, h, 0.0, n_groups, rows_used, max_cnt,
+        );
+        debug_assert!(up_ok, "wres3 up projection declined after the gate probe passed");
+        rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
+        let down_ok = rt.encode_expert_grouped_gemm_wres3(
+            enc, &down_exps, b.pgroups, b.gm, b.go, h, eff, 0.0, n_groups, rows_used, max_cnt,
+        );
+        debug_assert!(down_ok, "wres3 down projection declined after the gate probe passed");
+    } else if wres_ok {
+        if split_expert_on() {
+            rt.encode_op(enc, &Op::Add { x: b.gg, a: b.glo, n: rows_used * eff }, kv, pos);
+        }
+        let up_ok = rt.encode_expert_grouped_gemm_wres(
+            enc, &up_exps, b.pgroups, b.gx, b.gu, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt, split_expert_on(),
+        );
+        debug_assert!(up_ok, "wres up projection declined after the gate probe passed");
+        if split_expert_on() {
+            rt.encode_op(enc, &Op::Add { x: b.gu, a: b.glo, n: rows_used * eff }, kv, pos);
+        }
+        rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
+        let down_ok = rt.encode_expert_grouped_gemm_wres(
+            enc, &down_exps, b.pgroups, b.gm, b.go, b.glo, h, eff, 0.0, n_groups, rows_used, max_cnt, split_expert_on(),
+        );
+        debug_assert!(down_ok, "wres down projection declined after the gate probe passed");
+        if split_expert_on() {
+            rt.encode_op(enc, &Op::Add { x: b.go, a: b.glo, n: rows_used * h }, kv, pos);
+        }
+    } else if split_ok {
+        rt.encode_op(enc, &Op::Add { x: b.gg, a: b.glo, n: rows_used * eff }, kv, pos);
+        let up_ok = rt.encode_expert_grouped_gemm_split(
+            enc, &up_exps, b.pgroups, b.gx, b.gu, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt,
+        );
+        debug_assert!(up_ok, "split up projection declined after the gate probe passed");
+        rt.encode_op(enc, &Op::Add { x: b.gu, a: b.glo, n: rows_used * eff }, kv, pos);
+        rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
+        let down_ok = rt.encode_expert_grouped_gemm_split(
+            enc, &down_exps, b.pgroups, b.gm, b.go, b.glo, h, eff, 0.0, n_groups, rows_used, max_cnt,
+        );
+        debug_assert!(down_ok, "split down projection declined after the gate probe passed");
+        rt.encode_op(enc, &Op::Add { x: b.go, a: b.glo, n: rows_used * h }, kv, pos);
+    } else if gate_exps.fmt == Fmt::Q4_K && up_exps.fmt == Fmt::Q4_K {
+        rt.encode_q4k_dual_b(enc, gate_exps.off, up_exps.off, b.peid, b.gx, b.gm, eff, h, rows_used, h as u64);
+    } else {
+        expert_rows_b(rt, enc, kv, pos, gate_exps, b.gx, b.gg, h, eff, &groups);
+        expert_rows_b(rt, enc, kv, pos, up_exps, b.gx, b.gu, h, eff, &groups);
+        rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
+    }
+    if !wres3_ok && !wres_ok && !split_ok {
+    match down_exps.fmt {
+        Fmt::Q4_K => {
+            rt.encode_q4k_indexed(enc, down_exps.off, b.peid, b.gm, b.go, h, eff, rows_used, eff as u64);
+        }
+        Fmt::Q6_K => {
+            rt.encode_q6k_indexed(
+                enc, down_exps.off, b.peid, b.gm, b.go, h, eff, rows_used, eff as u64,
+                crate::keel::q6k_repack_enabled(),
+            );
+        }
+        _ => {
+            expert_rows_b(rt, enc, kv, pos, down_exps, b.gm, b.go, eff, h, &groups);
+        }
+    }
+    }
+    rt.encode_bcombine(enc, b.go, b.pslotrow, b.pbscales, b.moe, h, topk, t);
+    if sff > 0 {
+        proj_b(rt, enc, kv, pos, gate_sh, b.cur, b.sg, b.plo, h, sff, t);
+        proj_b(rt, enc, kv, pos, up_sh, b.cur, b.su, b.plo, h, sff, t);
+        rt.encode_op(enc, &Op::SiluMul { g: b.sg, u: b.su, o: b.sm, n: t * sff }, kv, pos);
+        proj_b(rt, enc, kv, pos, down_sh, b.sm, b.sout, b.plo, sff, h, t);
+        rt.encode_op(enc, &Op::ScaleRows { x: b.sout, f: b.sgsc, n: h, rows: t }, kv, pos);
+        rt.encode_op(enc, &Op::Fma { x: b.moe, f: b.sout, n: t * h, s: 1.0 }, kv, pos);
+    }
+    combine_b(rt, enc, kv, pos, &b, &hc_ffn, b.moe, h, hc, t);
+}
 /// The Metal fast-path model: the stage-6 device graph for
 /// qwen4exp, behind UNDERKEEL_QWEN4_METAL=1.
 pub struct Qwen4MetalModel {
@@ -2589,7 +3033,7 @@ impl Qwen4MetalModel {
             return;
         }
         let (h, hc, lr) = (self.cfg.hidden, self.cfg.hc_count, self.cfg.hc_low_rank);
-        let t = 64usize;
+        let t = BATCH_T;
         let wide = h * hc;
         let (dd, nk, nv) = (self.cfg.ssm_state_size, self.cfg.ssm_group_count, self.cfg.ssm_time_step_rank);
         let conv_dim = (2 * nk + nv) * dd;
@@ -2598,7 +3042,7 @@ impl Qwen4MetalModel {
         let kvdim = self.cfg.kv_heads * self.cfg.head_dim;
         let eff = self.cfg.expert_ff.max(1);
         let sff = self.cfg.shared_expert_ff.max(1);
-        let rows_cap = 1024usize;
+        let rows_cap = t * self.moe_desc.top_k.max(1);
         let emb_w = hc_desc_wide_emb(&self.cfg).max(1);
         let idx_dim = self.cfg.indexer_head_dim.max(1);
         let idx_q = (self.cfg.indexer_heads * self.cfg.indexer_head_dim).max(1);
@@ -2699,6 +3143,51 @@ impl Qwen4MetalModel {
         Ok(())
     }
 
+    /// Stage 10: host routing for one chunk layer (the former
+    /// inline block, verbatim): exact Keel epilogues per row,
+    /// selection and grouping written to the batch scratch the
+    /// segment-B encode consumes.
+    fn route_rows(&mut self, moe: &MoeDevice, b: &BatchScratch, t: usize) -> Result<RouteOut, String> {
+        let n_expert = self.cfg.expert_count;
+        let h = self.cfg.hidden;
+        let topk = self.moe_desc.top_k;
+let router = self.rt.act_slice(b.router, t * n_expert).to_vec();
+let cur = self.rt.act_slice(b.cur, t * h).to_vec();
+let mut ids_f = vec![0f32; t * topk];
+let mut scales_f = vec![0f32; t * topk];
+let mut sg_f = vec![0f32; t];
+for j in 0..t {
+    let logits = &router[j * n_expert..(j + 1) * n_expert];
+    let probs = keel::softmax_all(logits).map_err(|e| e.to_string())?;
+    let (sel, weights) = keel::topk_renorm(&probs, topk, self.moe_desc.renorm_floor)
+        .map_err(|e| e.to_string())?;
+    for (s, (&e, &w)) in sel.iter().zip(weights.iter()).enumerate() {
+        ids_f[j * topk + s] = f32::from_bits(e as u32);
+        scales_f[j * topk + s] = w;
+    }
+    sg_f[j] = keel::shared_gate_epilogue(&moe.gate_inp_host, &cur[j * h..(j + 1) * h])
+        .map_err(|e| e.to_string())?;
+}
+self.rt.write_act(b.sgsc, &sg_f);
+self.rt.write_act(b.pbscales, &scales_f);
+let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(n_expert);
+let rows_used = crate::gguf_llm::moe_group_rows(
+    &ids_f, t, topk, n_expert, b.pidx, b.pslotrow, b.peid, &self.rt, &mut groups, 0,
+);
+let mut gf = Vec::with_capacity(groups.len() * 3);
+for &(e, r0, c) in &groups {
+    gf.push(f32::from_bits(e as u32));
+    gf.push(f32::from_bits(r0 as u32));
+    gf.push(f32::from_bits(c as u32));
+}
+self.rt.write_act(b.pgroups, &gf);
+let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
+let n_groups = groups.len();
+let (gate_exps, up_exps, down_exps) = (moe.gate_exps, moe.up_exps, moe.down_exps);
+let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
+        Ok(RouteOut { groups, rows_used, max_cnt, n_groups })
+    }
+
     /// One batched chunk: `chunk.len()` positions starting at
     /// `self.pos`, advanced with the same op sequence the
     /// per-token graph runs — batched projections through the
@@ -2710,7 +3199,7 @@ impl Qwen4MetalModel {
     /// through `forward_token` would leave it.
     fn prefill_chunk(&mut self, chunk: &[u32]) -> Result<(), String> {
         let t = chunk.len();
-        debug_assert!(t >= 2 && t <= 64);
+        debug_assert!(t >= 2 && t <= BATCH_T);
         let start = self.pos;
         self.ensure_batch();
         let b = self.batch.as_ref().expect("batch scratch").clone();
@@ -2760,6 +3249,26 @@ impl Qwen4MetalModel {
             _ => None,
         };
 
+        let ctx = ChunkCtx {
+            h, hc, lr, eps, nh, nkv, hd, dd, nk, nv, conv_dim, vdim, eff, sff, n_expert, topk,
+            emb_w, ple_kern, ple_dil, ssm_kern, rope_dim, idx_dim, idx_heads, fr, sigmoid_gate,
+            tiled,
+        };
+        let n_layers = self.layers.len();
+        let cls: Vec<ChunkLayer> = self.layers.iter().map(chunk_layer).collect();
+        // Stage 10 merged-submit pipeline: segment B of layer
+        // il-1 and segment A of layer il share ONE waited submit
+        // (the two segments have no host dependency between
+        // them), so a chunk pays one drain per layer boundary
+        // instead of two. Routing for layer il still runs on the
+        // host between the submit that produced its router
+        // logits and the submit that encodes its segment B —
+        // the exactness construction is unchanged.
+        if self.ple_layer == Some(0) {
+            if let Some(pe) = &ple_emb {
+                self.rt.write_act(b.pemb, pe);
+            }
+        }
         self.submit_b(|rt, enc, kv, pos| {
             rt.encode_op(
                 enc,
@@ -2767,343 +3276,28 @@ impl Qwen4MetalModel {
                 kv,
                 pos,
             );
+            enc_chunk_a(rt, enc, kv, pos, &ctx, &cls[0], &b, t);
         })?;
-
-        let n_layers = self.layers.len();
-        for il in 0..n_layers {
-            let (hc_attn, hc_ffn, ple, mixer, moe) = {
-                let l = &self.layers[il];
-                let mixer = match &l.mixer {
-                    MixerDevice::Delta(d) => MixerBits::Delta(*d),
-                    MixerDevice::Attn(a) => MixerBits::Attn(AttnBits {
-                        q: a.q,
-                        k: a.k,
-                        v: a.v,
-                        q_norm: a.q_norm,
-                        k_norm: a.k_norm,
-                        out: a.out,
-                        kv_index: a.kv_index,
-                        indexer: a.indexer.as_ref().map(|ix| (ix.k_proj, ix.q_proj, ix.q_norm)),
-                    }),
-                };
-                (l.hc_attn, l.hc_ffn, l.ple, mixer, l.moe.clone())
-            };
+        self.fold_mirror_rows(0, start, t)?;
+        let mut route = self.route_rows(&cls[0].moe, &b, t)?;
+        for il in 1..n_layers {
             if self.ple_layer == Some(il) {
                 if let Some(pe) = &ple_emb {
                     self.rt.write_act(b.pemb, pe);
                 }
             }
-            // ---- segment A: [PLE], mix, mixer, combine, FFN mix,
-            // router (decode's push_a + push_attn_tail sequence).
+            let (prev, cur) = (&cls[il - 1], &cls[il]);
+            let r = &route;
             self.submit_b(|rt, enc, kv, pos| {
-                if let Some(ple) = &ple {
-                    proj_b(rt, enc, kv, pos, ple.key, b.pemb, b.pkey_pm, b.plo, emb_w, h * hc, t);
-                    rt.encode_op(
-                        enc,
-                        &Op::StreamTranspose { x: b.pkey_pm, y: b.pkey, hidden: h as u32, streams: hc as u32, rows: t_u },
-                        kv,
-                        pos,
-                    );
-                    proj_b(rt, enc, kv, pos, ple.value, b.pemb, b.pval, b.plo, emb_w, h, t);
-                    for s in 0..hc {
-                        rt.encode_op(
-                            enc,
-                            &Op::RmsNorm { x: b.pkey + (s * t * h * 4) as u64, y: b.pkeyn + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_key, s * h)), rows: t, n: h, eps },
-                            kv,
-                            pos,
-                        );
-                        rt.encode_op(
-                            enc,
-                            &Op::RmsNorm { x: b.res + (s * t * h * 4) as u64, y: b.pquery + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_query, s * h)), rows: t, n: h, eps },
-                            kv,
-                            pos,
-                        );
-                    }
-                    rt.encode_op(
-                        enc,
-                        &Op::PleGateB { key: b.pkeyn, query: b.pquery, value: b.pval, gated: b.pgated, hidden: h as u32, streams: hc as u32, rows: t_u },
-                        kv,
-                        pos,
-                    );
-                    for s in 0..hc {
-                        rt.encode_op(
-                            enc,
-                            &Op::RmsNorm { x: b.pgated + (s * t * h * 4) as u64, y: b.pnormed + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_conv, s * h)), rows: t, n: h, eps },
-                            kv,
-                            pos,
-                        );
-                    }
-                    rt.encode_op(
-                        enc,
-                        &Op::PleConvB {
-                            normed: b.pnormed,
-                            gated: b.pgated,
-                            res: b.res,
-                            state_off: ple.state_off,
-                            conv_w: ple.conv1d,
-                            channels: (h * hc) as u32,
-                            kernel: ple_kern as u32,
-                            dilation: ple_dil as u32,
-                            hidden: h as u32,
-                            rows: t_u,
-                        },
-                        kv,
-                        pos,
-                    );
-                }
-                mix_b(rt, enc, kv, pos, &b, &hc_attn, h, hc, lr, eps, t);
-                match &mixer {
-                    MixerBits::Delta(dv) => {
-                        proj_b(rt, enc, kv, pos, dv.qkv_gate, b.cur, b.qkvz, b.plo, h, conv_dim + vdim, t);
-                        proj_b(rt, enc, kv, pos, dv.beta_alpha, b.cur, b.ba, b.plo, h, 2 * nv, t);
-                        rt.encode_op(
-                            enc,
-                            &Op::DeltaStepXB {
-                                qkv: b.qkvz,
-                                z: b.qkvz + (conv_dim * 4) as u64,
-                                a: b.ba + (nv * 4) as u64,
-                                b: b.ba,
-                                out: b.yg,
-                                state_off: dv.state_off,
-                                conv_w: dv.conv1d,
-                                ssm_a: dv.ssm_a,
-                                dt_bias: dv.dt_bias,
-                                norm_w: dv.norm,
-                                k_heads: nk as u32,
-                                v_heads: nv as u32,
-                                lin_dim: dd as u32,
-                                conv_kernel: ssm_kern as u32,
-                                eps,
-                                sigmoid_gate,
-                                tiled,
-                                k: t_u,
-                            },
-                            kv,
-                            pos,
-                        );
-                        proj_b(rt, enc, kv, pos, dv.out, b.yg, b.bout, b.plo, vdim, h, t);
-                    }
-                    MixerBits::Attn(att) => {
-                        proj_b(rt, enc, kv, pos, att.q, b.cur, b.qp, b.plo, h, nh * 2 * hd, t);
-                        proj_b(rt, enc, kv, pos, att.k, b.cur, b.kk, b.plo, h, nkv * hd, t);
-                        proj_b(rt, enc, kv, pos, att.v, b.cur, b.vv, b.plo, h, nkv * hd, t);
-                        rt.encode_op(
-                            enc,
-                            &Op::HeadPrepXB {
-                                qp: b.qp,
-                                q: b.q,
-                                gate: b.agate,
-                                kk: b.kk,
-                                vv: b.vv,
-                                layer: att.kv_index,
-                                q_norm: att.q_norm,
-                                k_norm: att.k_norm,
-                                fr,
-                                heads: nh as u32,
-                                kvh: nkv as u32,
-                                hd: hd as u32,
-                                rope_dim: rope_dim as u32,
-                                eps,
-                                k: t_u,
-                            },
-                            kv,
-                            pos,
-                        );
-                        if let Some((k_proj, q_proj, q_norm)) = &att.indexer {
-                            proj_b(rt, enc, kv, pos, *k_proj, b.cur, b.raw, b.plo, h, idx_dim, t);
-                            proj_b(rt, enc, kv, pos, *q_proj, b.cur, b.qi, b.plo, h, idx_heads * idx_dim, t);
-                            rt.encode_op(
-                                enc,
-                                &Op::NormRopeB {
-                                    x: b.qi,
-                                    w: *q_norm,
-                                    fr,
-                                    heads: idx_heads as u32,
-                                    n: idx_dim as u32,
-                                    rope_dim: rope_dim as u32,
-                                    eps,
-                                    rows: t_u,
-                                },
-                                kv,
-                                pos,
-                            );
-                        }
-                        rt.encode_op(
-                            enc,
-                            &Op::AttnB {
-                                q: b.q,
-                                out: b.aout,
-                                layer: att.kv_index,
-                                heads: nh,
-                                hd,
-                                kvh: nkv,
-                                scale: 1.0 / (hd as f32).sqrt(),
-                                k: t,
-                            },
-                            kv,
-                            pos,
-                        );
-                        rt.encode_op(enc, &Op::GateMul { x: b.aout, gate: b.agate, n: t * nh * hd }, kv, pos);
-                        proj_b(rt, enc, kv, pos, att.out, b.aout, b.bout, b.plo, nh * hd, h, t);
-                    }
-                }
-                combine_b(rt, enc, kv, pos, &b, &hc_attn, b.bout, h, hc, t);
-                mix_b(rt, enc, kv, pos, &b, &hc_ffn, h, hc, lr, eps, t);
-                proj_b(rt, enc, kv, pos, moe.router, b.cur, b.router, b.plo, h, n_expert, t);
+                enc_chunk_b(rt, enc, kv, pos, &ctx, prev, &b, t, r);
+                enc_chunk_a(rt, enc, kv, pos, &ctx, cur, &b, t);
             })?;
-            // Mirror maintenance for sparse layers (decode folds
-            // the same rows at the same segment boundary).
             self.fold_mirror_rows(il, start, t)?;
-            // ---- host routing: exact Keel epilogues per row.
-            let router = self.rt.act_slice(b.router, t * n_expert).to_vec();
-            let cur = self.rt.act_slice(b.cur, t * h).to_vec();
-            let mut ids_f = vec![0f32; t * topk];
-            let mut scales_f = vec![0f32; t * topk];
-            let mut sg_f = vec![0f32; t];
-            for j in 0..t {
-                let logits = &router[j * n_expert..(j + 1) * n_expert];
-                let probs = keel::softmax_all(logits).map_err(|e| e.to_string())?;
-                let (sel, weights) = keel::topk_renorm(&probs, topk, self.moe_desc.renorm_floor)
-                    .map_err(|e| e.to_string())?;
-                for (s, (&e, &w)) in sel.iter().zip(weights.iter()).enumerate() {
-                    ids_f[j * topk + s] = f32::from_bits(e as u32);
-                    scales_f[j * topk + s] = w;
-                }
-                sg_f[j] = keel::shared_gate_epilogue(&moe.gate_inp_host, &cur[j * h..(j + 1) * h])
-                    .map_err(|e| e.to_string())?;
-            }
-            self.rt.write_act(b.sgsc, &sg_f);
-            self.rt.write_act(b.pbscales, &scales_f);
-            let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(n_expert);
-            let rows_used = crate::gguf_llm::moe_group_rows(
-                &ids_f, t, topk, n_expert, b.pidx, b.pslotrow, b.peid, &self.rt, &mut groups, 0,
-            );
-            let mut gf = Vec::with_capacity(groups.len() * 3);
-            for &(e, r0, c) in &groups {
-                gf.push(f32::from_bits(e as u32));
-                gf.push(f32::from_bits(r0 as u32));
-                gf.push(f32::from_bits(c as u32));
-            }
-            self.rt.write_act(b.pgroups, &gf);
-            let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
-            let n_groups = groups.len();
-            let (gate_exps, up_exps, down_exps) = (moe.gate_exps, moe.up_exps, moe.down_exps);
-            let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
-            // ---- segment B: grouped expert stage + shared expert
-            // + FFN combine (decode's push_b sequence, batched).
-            self.submit_b(|rt, enc, kv, pos| {
-                rt.encode_gather_rows(enc, b.cur, b.pidx, b.gx, rows_used, h);
-                // Exact tiers only (stage-7 G2 finding): the
-                // grouped expert GEMM pair is fp16-MMA-only
-                // (it declines unless prefill_fp16_mma, converting
-                // activations to fp16), and that loss breaks this
-                // arch's teacher-forced gate — same finding as
-                // proj_b's GEMM tier. The f32 indexed dual /
-                // indexed-down kernels below are the exact form
-                // of the same grouped computation.
-                // Stage 8 split tier (env-gated, default off):
-                // the grouped expert stage through the
-                // error-compensated GEMM. All three pipes are
-                // probed before anything is encoded; a failed
-                // probe (or the env being off) falls through to
-                // the exact indexed stage below, untouched.
-                // Stage 9 weight-residual tier (env-gated,
-                // default off): the grouped stage through the
-                // weight-residual GEMM. Probed exactly like the
-                // split tier below and tried first; a declined
-                // probe encodes nothing.
-                let wres_ok = wres_expert_on()
-                    && rows_used >= 9
-                    && n_groups > 0
-                    && matches!(gate_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
-                    && matches!(up_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
-                    && matches!(down_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
-                    && rt.grouped_wres_pipe_ready(gate_exps.fmt, eff, h, 0.0)
-                    && rt.grouped_wres_pipe_ready(up_exps.fmt, eff, h, 0.0)
-                    && rt.grouped_wres_pipe_ready(down_exps.fmt, h, eff, 0.0)
-                    && rt.encode_expert_grouped_gemm_wres(
-                        enc, &gate_exps, b.pgroups, b.gx, b.gg, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt, split_expert_on(),
-                    );
-                let split_ok = !wres_ok
-                    && split_expert_on()
-                    && rows_used >= 9
-                    && n_groups > 0
-                    && matches!(gate_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
-                    && matches!(up_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
-                    && matches!(down_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
-                    && rt.grouped_pipe_ready(gate_exps.fmt, eff, h, 0.0)
-                    && rt.grouped_pipe_ready(up_exps.fmt, eff, h, 0.0)
-                    && rt.grouped_pipe_ready(down_exps.fmt, h, eff, 0.0)
-                    && rt.encode_expert_grouped_gemm_split(
-                        enc, &gate_exps, b.pgroups, b.gx, b.gg, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt,
-                    );
-                if wres_ok {
-                    if split_expert_on() {
-                        rt.encode_op(enc, &Op::Add { x: b.gg, a: b.glo, n: rows_used * eff }, kv, pos);
-                    }
-                    let up_ok = rt.encode_expert_grouped_gemm_wres(
-                        enc, &up_exps, b.pgroups, b.gx, b.gu, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt, split_expert_on(),
-                    );
-                    debug_assert!(up_ok, "wres up projection declined after the gate probe passed");
-                    if split_expert_on() {
-                        rt.encode_op(enc, &Op::Add { x: b.gu, a: b.glo, n: rows_used * eff }, kv, pos);
-                    }
-                    rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
-                    let down_ok = rt.encode_expert_grouped_gemm_wres(
-                        enc, &down_exps, b.pgroups, b.gm, b.go, b.glo, h, eff, 0.0, n_groups, rows_used, max_cnt, split_expert_on(),
-                    );
-                    debug_assert!(down_ok, "wres down projection declined after the gate probe passed");
-                    if split_expert_on() {
-                        rt.encode_op(enc, &Op::Add { x: b.go, a: b.glo, n: rows_used * h }, kv, pos);
-                    }
-                } else if split_ok {
-                    rt.encode_op(enc, &Op::Add { x: b.gg, a: b.glo, n: rows_used * eff }, kv, pos);
-                    let up_ok = rt.encode_expert_grouped_gemm_split(
-                        enc, &up_exps, b.pgroups, b.gx, b.gu, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt,
-                    );
-                    debug_assert!(up_ok, "split up projection declined after the gate probe passed");
-                    rt.encode_op(enc, &Op::Add { x: b.gu, a: b.glo, n: rows_used * eff }, kv, pos);
-                    rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
-                    let down_ok = rt.encode_expert_grouped_gemm_split(
-                        enc, &down_exps, b.pgroups, b.gm, b.go, b.glo, h, eff, 0.0, n_groups, rows_used, max_cnt,
-                    );
-                    debug_assert!(down_ok, "split down projection declined after the gate probe passed");
-                    rt.encode_op(enc, &Op::Add { x: b.go, a: b.glo, n: rows_used * h }, kv, pos);
-                } else if gate_exps.fmt == Fmt::Q4_K && up_exps.fmt == Fmt::Q4_K {
-                    rt.encode_q4k_dual_b(enc, gate_exps.off, up_exps.off, b.peid, b.gx, b.gm, eff, h, rows_used, h as u64);
-                } else {
-                    expert_rows_b(rt, enc, kv, pos, gate_exps, b.gx, b.gg, h, eff, &groups);
-                    expert_rows_b(rt, enc, kv, pos, up_exps, b.gx, b.gu, h, eff, &groups);
-                    rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
-                }
-                if !wres_ok && !split_ok {
-                match down_exps.fmt {
-                    Fmt::Q4_K => {
-                        rt.encode_q4k_indexed(enc, down_exps.off, b.peid, b.gm, b.go, h, eff, rows_used, eff as u64);
-                    }
-                    Fmt::Q6_K => {
-                        rt.encode_q6k_indexed(
-                            enc, down_exps.off, b.peid, b.gm, b.go, h, eff, rows_used, eff as u64,
-                            crate::keel::q6k_repack_enabled(),
-                        );
-                    }
-                    _ => {
-                        expert_rows_b(rt, enc, kv, pos, down_exps, b.gm, b.go, eff, h, &groups);
-                    }
-                }
-                }
-                rt.encode_bcombine(enc, b.go, b.pslotrow, b.pbscales, b.moe, h, topk, t);
-                if sff > 0 {
-                    proj_b(rt, enc, kv, pos, gate_sh, b.cur, b.sg, b.plo, h, sff, t);
-                    proj_b(rt, enc, kv, pos, up_sh, b.cur, b.su, b.plo, h, sff, t);
-                    rt.encode_op(enc, &Op::SiluMul { g: b.sg, u: b.su, o: b.sm, n: t * sff }, kv, pos);
-                    proj_b(rt, enc, kv, pos, down_sh, b.sm, b.sout, b.plo, sff, h, t);
-                    rt.encode_op(enc, &Op::ScaleRows { x: b.sout, f: b.sgsc, n: h, rows: t }, kv, pos);
-                    rt.encode_op(enc, &Op::Fma { x: b.moe, f: b.sout, n: t * h, s: 1.0 }, kv, pos);
-                }
-                combine_b(rt, enc, kv, pos, &b, &hc_ffn, b.moe, h, hc, t);
-            })?;
+            route = self.route_rows(&cur.moe, &b, t)?;
         }
+        self.submit_b(|rt, enc, kv, pos| {
+            enc_chunk_b(rt, enc, kv, pos, &ctx, &cls[n_layers - 1], &b, t, &route);
+        })?;
         self.pos = start + t;
         self.prefill_chunks += 1;
         Ok(())
@@ -3164,10 +3358,10 @@ impl Qwen4MetalModel {
 
 /// Stage 7: the batched-prefill scratch budget in floats,
 /// mirroring `ensure_batch`'s allocations slot for slot (chunk
-/// cap 64 rows, grouped-expert row bound 1024).
+/// cap BATCH_T rows, grouped-expert row bound BATCH_T * topk).
 fn batch_slot_floats(cfg: &Qwen4Config, topk: usize) -> usize {
-    let t = 64usize;
-    let rows_cap = 1024usize;
+    let t = BATCH_T;
+    let rows_cap = t * topk.max(1);
     let (h, hc, lr) = (cfg.hidden, cfg.hc_count, cfg.hc_low_rank);
     let wide = h * hc;
     let (dd, nk, nv) = (cfg.ssm_state_size, cfg.ssm_group_count, cfg.ssm_time_step_rank);
