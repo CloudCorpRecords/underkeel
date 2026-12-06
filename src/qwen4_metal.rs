@@ -996,6 +996,16 @@ fn proj_b(
     // f32-tier exactness. Admitted only where the G2-prefill
     // gate has passed with it on; otherwise the policy below
     // stands.
+    // Stage 9 weight-residual tier (env-gated, default off):
+    // DIRECT_B with in-kernel hi/lo weight planes. The lo
+    // accumulator is added only when the activation split is
+    // also on (the wres encode writes y directly otherwise).
+    if wres_proj_on() && rows >= 9 && rt.encode_matvec_gemm_wres(enc, &w, x, y, lo, inn, out, 0.0, rows, split_proj_on()) {
+        if split_proj_on() {
+            rt.encode_op(enc, &Op::Add { x: y, a: lo, n: rows * out }, kv, pos);
+        }
+        return;
+    }
     if split_proj_on() && rows >= 9 && rt.encode_matvec_gemm_split(enc, &w, x, y, lo, inn, out, 0.0, rows) {
         rt.encode_op(enc, &Op::Add { x: y, a: lo, n: rows * out }, kv, pos);
         return;
@@ -1337,6 +1347,22 @@ fn split_proj_on() -> bool {
 
 fn split_expert_on() -> bool {
     std::env::var("UNDERKEEL_Q4_SPLIT_EXPERT").map_or(false, |v| v == "1")
+}
+
+/// Stage 9: the weight-residual GEMM tiers
+/// (UNDERKEEL_Q4_WRES_*) — DIRECT_B with in-kernel hi/lo
+/// weight planes, aimed at the error source stage 8 isolated
+/// (the fp16 weight tiles, not the activations). Env-gated,
+/// default OFF, same standing as the stage-8 split switches;
+/// the activation-plane choice follows the matching SPLIT
+/// switch so the gate can attribute weight-only vs
+/// weight+activation compensation separately.
+fn wres_proj_on() -> bool {
+    std::env::var("UNDERKEEL_Q4_WRES_PROJ").map_or(false, |v| v == "1")
+}
+
+fn wres_expert_on() -> bool {
+    std::env::var("UNDERKEEL_Q4_WRES_EXPERT").map_or(false, |v| v == "1")
 }
 
 /// Stage 7: batched-prefill scratch, allocated once at the chunk
@@ -2981,7 +3007,25 @@ impl Qwen4MetalModel {
                 // probed before anything is encoded; a failed
                 // probe (or the env being off) falls through to
                 // the exact indexed stage below, untouched.
-                let split_ok = split_expert_on()
+                // Stage 9 weight-residual tier (env-gated,
+                // default off): the grouped stage through the
+                // weight-residual GEMM. Probed exactly like the
+                // split tier below and tried first; a declined
+                // probe encodes nothing.
+                let wres_ok = wres_expert_on()
+                    && rows_used >= 9
+                    && n_groups > 0
+                    && matches!(gate_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+                    && matches!(up_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+                    && matches!(down_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
+                    && rt.grouped_wres_pipe_ready(gate_exps.fmt, eff, h, 0.0)
+                    && rt.grouped_wres_pipe_ready(up_exps.fmt, eff, h, 0.0)
+                    && rt.grouped_wres_pipe_ready(down_exps.fmt, h, eff, 0.0)
+                    && rt.encode_expert_grouped_gemm_wres(
+                        enc, &gate_exps, b.pgroups, b.gx, b.gg, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt, split_expert_on(),
+                    );
+                let split_ok = !wres_ok
+                    && split_expert_on()
                     && rows_used >= 9
                     && n_groups > 0
                     && matches!(gate_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
@@ -2993,7 +3037,26 @@ impl Qwen4MetalModel {
                     && rt.encode_expert_grouped_gemm_split(
                         enc, &gate_exps, b.pgroups, b.gx, b.gg, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt,
                     );
-                if split_ok {
+                if wres_ok {
+                    if split_expert_on() {
+                        rt.encode_op(enc, &Op::Add { x: b.gg, a: b.glo, n: rows_used * eff }, kv, pos);
+                    }
+                    let up_ok = rt.encode_expert_grouped_gemm_wres(
+                        enc, &up_exps, b.pgroups, b.gx, b.gu, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt, split_expert_on(),
+                    );
+                    debug_assert!(up_ok, "wres up projection declined after the gate probe passed");
+                    if split_expert_on() {
+                        rt.encode_op(enc, &Op::Add { x: b.gu, a: b.glo, n: rows_used * eff }, kv, pos);
+                    }
+                    rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
+                    let down_ok = rt.encode_expert_grouped_gemm_wres(
+                        enc, &down_exps, b.pgroups, b.gm, b.go, b.glo, h, eff, 0.0, n_groups, rows_used, max_cnt, split_expert_on(),
+                    );
+                    debug_assert!(down_ok, "wres down projection declined after the gate probe passed");
+                    if split_expert_on() {
+                        rt.encode_op(enc, &Op::Add { x: b.go, a: b.glo, n: rows_used * h }, kv, pos);
+                    }
+                } else if split_ok {
                     rt.encode_op(enc, &Op::Add { x: b.gg, a: b.glo, n: rows_used * eff }, kv, pos);
                     let up_ok = rt.encode_expert_grouped_gemm_split(
                         enc, &up_exps, b.pgroups, b.gx, b.gu, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt,
@@ -3013,7 +3076,7 @@ impl Qwen4MetalModel {
                     expert_rows_b(rt, enc, kv, pos, up_exps, b.gx, b.gu, h, eff, &groups);
                     rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
                 }
-                if !split_ok {
+                if !wres_ok && !split_ok {
                 match down_exps.fmt {
                     Fmt::Q4_K => {
                         rt.encode_q4k_indexed(enc, down_exps.off, b.peid, b.gm, b.go, h, eff, rows_used, eff as u64);

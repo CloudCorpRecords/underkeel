@@ -3172,6 +3172,181 @@ kernel void q4x_route_topk(device const float* logits [[buffer(0)]],
         sg[0] = 0.0f;
     }
 }
+
+// Q4-D stage 9: two-level routing selection. Level 1 merges
+// each simdgroup's candidate lists in REGISTERS (butterfly
+// merge of sorted 8-lists via simd_shuffle, no threadgroup
+// traffic, no barriers); level 2 is ONE threadgroup round —
+// simdgroup 0 butterfly-merges the 8 group winners. Same
+// buffers, params, and semantics as q4x_route_topk: selection
+// is the same total order (logit desc, ties to the lower
+// index; pairwise merges of sorted lists over a total order
+// are exact, and truncating a partial union to its top-8
+// cannot evict a global top-8 member). The tail (softmax
+// denominator, renorm, shared-gate dot) is v1's code verbatim
+// with the same reduction structure — per-simdgroup simd_sum,
+// thread-0 sequential combine — so outputs are bitwise
+// identical to q4x_route_topk.
+kernel void q4x_route_topk2(device const float* logits [[buffer(0)]],
+                           device const float* cur [[buffer(1)]],
+                           device const float* gate_inp [[buffer(2)]],
+                           device uint* ids [[buffer(3)]],
+                           device uint* gather_idx [[buffer(4)]],
+                           device uint* slotrow [[buffer(5)]],
+                           device float* scales [[buffer(6)]],
+                           device float* sg [[buffer(7)]],
+                           constant Q4xRouteP& p [[buffer(8)]],
+                           uint tid [[thread_position_in_threadgroup]],
+                           uint tcount [[threads_per_threadgroup]],
+                           uint sgid [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float lg[1024];
+    threadgroup float pr[1024];
+    threadgroup float cv[64];
+    threadgroup uint ci[64];
+    threadgroup float red[8];
+    threadgroup float mxv[1];
+    const uint ne = p.n_expert;
+    // Load + per-thread candidate list (sorted, total order),
+    // over the thread's strided experts — v1's ownership and
+    // insertion verbatim.
+    float myv[16];
+    uint myi[16];
+    uint myn = 0u;
+    for (uint e = tid; e < ne; e += tcount) {
+        float v = logits[e];
+        lg[e] = v;
+        uint pos = myn;
+        while (pos > 0u && (myv[pos - 1u] < v || (myv[pos - 1u] == v && myi[pos - 1u] > e))) {
+            myv[pos] = myv[pos - 1u];
+            myi[pos] = myi[pos - 1u];
+            pos--;
+        }
+        myv[pos] = v;
+        myi[pos] = e;
+        myn++;
+    }
+    float lv[8];
+    uint li[8];
+    for (uint j = 0u; j < 8u; j++) {
+        lv[j] = j < myn ? myv[j] : -INFINITY;
+        li[j] = j < myn ? myi[j] : 4294967295u;
+    }
+    // Level 1: butterfly merge inside the simdgroup. After the
+    // 5 rounds every lane holds the simdgroup's top-8 in
+    // selection order.
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float mv[8];
+        uint mi[8];
+        for (uint j = 0u; j < 8u; j++) {
+            mv[j] = simd_shuffle(lv[j], ushort(lane ^ off));
+            mi[j] = simd_shuffle(li[j], ushort(lane ^ off));
+        }
+        float nv[8];
+        uint ni[8];
+        uint ia = 0u, ib = 0u;
+        for (uint j = 0u; j < 8u; j++) {
+            bool takea = ib >= 8u || (ia < 8u && (lv[ia] > mv[ib] || (lv[ia] == mv[ib] && li[ia] < mi[ib])));
+            if (takea) { nv[j] = lv[ia]; ni[j] = li[ia]; ia++; }
+            else { nv[j] = mv[ib]; ni[j] = mi[ib]; ib++; }
+        }
+        for (uint j = 0u; j < 8u; j++) { lv[j] = nv[j]; li[j] = ni[j]; }
+    }
+    // Level 2: publish the 8 group lists, one barrier, then
+    // simdgroup 0 merges them. Lane l starts from candidates
+    // 2l and 2l+1 of the group-major array — always two
+    // consecutive members of one group's sorted list, so the
+    // lane's starting list is sorted.
+    if (lane < 8u) {
+        cv[sgid * 8u + lane] = lv[lane];
+        ci[sgid * 8u + lane] = li[lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gv[8];
+    uint gi[8];
+    for (uint j = 0u; j < 8u; j++) { gv[j] = -INFINITY; gi[j] = 4294967295u; }
+    if (sgid == 0u) {
+        gv[0] = cv[2u * lane];
+        gi[0] = ci[2u * lane];
+        gv[1] = cv[2u * lane + 1u];
+        gi[1] = ci[2u * lane + 1u];
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            float mv[8];
+            uint mi[8];
+            for (uint j = 0u; j < 8u; j++) {
+                mv[j] = simd_shuffle(gv[j], ushort(lane ^ off));
+                mi[j] = simd_shuffle(gi[j], ushort(lane ^ off));
+            }
+            float nv[8];
+            uint ni[8];
+            uint ia = 0u, ib = 0u;
+            for (uint j = 0u; j < 8u; j++) {
+                bool takea = ib >= 8u || (ia < 8u && (gv[ia] > mv[ib] || (gv[ia] == mv[ib] && gi[ia] < mi[ib])));
+                if (takea) { nv[j] = gv[ia]; ni[j] = gi[ia]; ia++; }
+                else { nv[j] = mv[ib]; ni[j] = mi[ib]; ib++; }
+            }
+            for (uint j = 0u; j < 8u; j++) { gv[j] = nv[j]; gi[j] = ni[j]; }
+        }
+        if (lane < 8u) {
+            cv[lane] = gv[lane];
+            ci[lane] = gi[lane];
+        }
+        if (lane == 0u) mxv[0] = gv[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Tail verbatim from q4x_route_topk (the max is already
+    // published): softmax denominator, sequential renorm on
+    // thread 0, shared-gate dot.
+    const float mx = mxv[0];
+    float lsum = 0.0f;
+    for (uint e = tid; e < ne; e += tcount) {
+        float v = exp(lg[e] - mx);
+        pr[e] = v;
+        lsum += v;
+    }
+    lsum = simd_sum(lsum);
+    if (lane == 0u) red[sgid] = lsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (uint w = 0u; w < 8u; w++) t += red[w];
+        red[0] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float ssum = red[0];
+    if (tid == 0u) {
+        float wsum = 0.0f;
+        float denom_ws[16];
+        for (uint j = 0u; j < p.topk; j++) {
+            uint best = ci[j];
+            float pbs = pr[best] / ssum;
+            denom_ws[j] = pbs;
+            wsum += pbs;
+            ids[j] = best;
+            gather_idx[j] = 0u;
+            slotrow[j] = j;
+        }
+        float denom = max(wsum, p.floor);
+        for (uint j = 0u; j < p.topk; j++) scales[j] = denom_ws[j] / denom;
+    }
+    float g = 0.0f;
+    if (p.has_sg != 0u) {
+        float part = 0.0f;
+        for (uint i = tid; i < p.hidden; i += tcount) part += gate_inp[i] * cur[i];
+        part = simd_sum(part);
+        if (lane == 0u) red[sgid] = part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float t = 0.0f;
+            for (uint w = 0u; w < 8u; w++) t += red[w];
+            g = 1.0f / (1.0f + exp(-t));
+            sg[0] = g;
+        }
+    } else if (tid == 0u) {
+        sg[0] = 0.0f;
+    }
+}
 "#;
 
 // GQA head prep for gated full attention (Qwen3.5): see Op::HeadPrep.
@@ -6838,6 +7013,10 @@ pub struct Runtime {
     keel_q4k_dual_sel_v_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64, usize), ComputePipelineState>>,
     keel_q4k_grp_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_grp_b_pipes: std::cell::RefCell<std::collections::HashMap<(u8, usize, usize, u32, bool), ComputePipelineState>>, // PHASE37: grouped-expert DIRECT_B MMA pipes, per (fmt tag, out, inn, cap bits, PHASE40 exit flag)
+    keel_q4k_bw_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), ComputePipelineState>>, // Q4-D S9: weight-residual DIRECT_B pipes, per (out, inn, k key)
+    keel_q6k_bw_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u32, usize), ComputePipelineState>>, // Q4-D S9: per (out, inn, cap bits, k key)
+    keel_q8_0_bw_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), ComputePipelineState>>, // Q4-D S9: per (out, inn, k key)
+    keel_grp_bw_pipes: std::cell::RefCell<std::collections::HashMap<(u8, usize, usize, u32, bool), ComputePipelineState>>, // Q4-D S9: grouped-expert weight-residual pipes, keyed like keel_grp_b_pipes
     keel_q4k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ComputePipelineState>>,
     keel_q6k_comb_pipes: std::cell::RefCell<std::collections::HashMap<(usize, usize, u64), ComputePipelineState>>,
     moe_route_pipe: std::cell::RefCell<Option<(ComputePipelineState, ComputePipelineState)>>,
@@ -8595,6 +8774,10 @@ impl Runtime {
             keel_q4k_dual_sel_v_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_grp_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_grp_b_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q4k_bw_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q6k_bw_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_q8_0_bw_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            keel_grp_bw_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q4k_comb_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             keel_q6k_comb_pipes: std::cell::RefCell::new(std::collections::HashMap::new()),
             moe_route_pipe: std::cell::RefCell::new(None),
@@ -14664,6 +14847,80 @@ kernel void moe_bcombine_k(
         true
     }
 
+    /// Q4-D S9: weight-residual DIRECT_B pipes (the `bw`
+    /// generators in keel.rs). Separate caches and sources from
+    /// the stock `b` pipes, which stay byte-identical.
+    fn keel_q4k_bw_pipe(&self, rows: usize, cols: usize, k: usize) -> ComputePipelineState {
+        let k_key = if k >= 9 { 64 } else { k };
+        let key = (rows, cols, k_key);
+        if let Some(p) = self.keel_q4k_bw_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q4k_matvec_program().msl_q4k_batch_w(rows, cols, k_key);
+        let p = pipe(&self.device, &src, "keel_q4k_matvec_q4k_bw").expect("keel q4k wres batch pipeline");
+        self.keel_q4k_bw_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    fn keel_q6k_bw_pipe(&self, rows: usize, cols: usize, cap: f32, k: usize) -> ComputePipelineState {
+        let k_key = if k >= 9 { 64 } else { k };
+        let key = (rows, cols, cap.to_bits(), k_key);
+        if let Some(p) = self.keel_q6k_bw_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q6k_matvec_program().msl_q6k_batch_w(rows, cols, cap, k_key);
+        let p = pipe(&self.device, &src, "keel_q6k_matvec_q6k_bw").expect("keel q6k wres batch pipeline");
+        self.keel_q6k_bw_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    fn keel_q8_0_bw_pipe(&self, rows: usize, cols: usize, k: usize) -> ComputePipelineState {
+        let k_key = if k >= 9 { 64 } else { k };
+        let key = (rows, cols, k_key);
+        if let Some(p) = self.keel_q8_0_bw_pipes.borrow().get(&key) {
+            return p.clone();
+        }
+        let src = crate::keel::q8_0_matvec_program().msl_q8_0_batch_w(rows, cols, k_key);
+        let p = pipe(&self.device, &src, "keel_q8_0_matvec_q8_0_bw").expect("keel q8_0 wres batch pipeline");
+        self.keel_q8_0_bw_pipes.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    /// Q4-D S9: grouped-expert weight-residual pipe — the `bw`
+    /// batch source lowered through the same
+    /// grouped_expert_mma_msl transform as the stock grouped
+    /// pipes (its needles are all in the shared kernel
+    /// header/epilogue/x_ht addressing, which the `bw`
+    /// generators keep intact).
+    fn keel_grouped_bw_pipe(&self, fmt: Fmt, rows: usize, cols: usize, cap: f32) -> Option<ComputePipelineState> {
+        let (tag, stride): (u8, u64) = match fmt {
+            Fmt::Q4_K if cols % 256 == 0 => (4, (rows * (cols / 256) * 144) as u64),
+            Fmt::Q6_K if cols % 256 == 0 => (6, (rows * (cols / 256) * 210) as u64),
+            _ => return None,
+        };
+        let key = (tag, rows, cols, cap.to_bits(), p40_exit_enabled());
+        if let Some(p) = self.keel_grp_bw_pipes.borrow().get(&key) {
+            return Some(p.clone());
+        }
+        let src = match fmt {
+            Fmt::Q4_K => crate::keel::q4k_matvec_program().msl_q4k_batch_w(rows, cols, 64),
+            Fmt::Q6_K => crate::keel::q6k_matvec_program().msl_q6k_batch_w(rows, cols, cap, 64),
+            _ => unreachable!(),
+        };
+        let src = grouped_expert_mma_msl(src, stride);
+        let fn_name = match fmt {
+            Fmt::Q4_K => "keel_q4k_matvec_q4k_bw",
+            _ => "keel_q6k_matvec_q6k_bw",
+        };
+        let p = pipe(&self.device, &src, fn_name).unwrap_or_else(|e| panic!("grouped expert wres MMA pipeline: {e}\n{src}"));
+        self.keel_grp_bw_pipes.borrow_mut().insert(key, p.clone());
+        Some(p)
+    }
+
+    pub(crate) fn grouped_wres_pipe_ready(&self, fmt: Fmt, rows: usize, cols: usize, cap: f32) -> bool {
+        self.keel_grouped_bw_pipe(fmt, rows, cols, cap).is_some()
+    }
+
     /// PHASE37: grouped-expert DIRECT_B MMA pipe for one expert
     /// projection format/shape. Source is the stock batch kernel
     /// (k normalized to 64, as in keel_q4k_b_pipe) lowered through
@@ -15737,7 +15994,16 @@ kernel void moe_route1(
         #[repr(C)]
         struct P { n_expert: u32, topk: u32, floor: f32, hidden: u32, has_sg: u32 }
         let prm = P { n_expert, topk, floor, hidden, has_sg: u32::from(gate_inp.is_some()) };
-        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_route_topk"));
+        // Q4-D stage 9: UNDERKEEL_Q4_TOPK2=1 selects the
+        // two-level selection kernel (bitwise-identical
+        // outputs; see q4x_route_topk2). Default off until its
+        // formal lands.
+        let pipe_name = if std::env::var("UNDERKEEL_Q4_TOPK2").map_or(false, |v| v == "1") {
+            "q4x_route_topk2"
+        } else {
+            "q4x_route_topk"
+        };
+        enc.set_compute_pipeline_state(&self.q4x_pipe(pipe_name));
         enc.set_buffer(0, Some(act), logits);
         enc.set_buffer(1, Some(act), cur);
         match gate_inp {
@@ -15869,6 +16135,172 @@ kernel void moe_route1(
     /// Byte length of the x_ht scratch buffer (0 when absent).
     pub(crate) fn x_ht_len(&self) -> u64 {
         self.x_ht_buf.as_ref().map_or(0, |b| b.length())
+    }
+
+    /// Q4-D stage 9: one weight-residual DIRECT_B dispatch
+    /// against the x_ht plane at `ht_off` (the dispatch body of
+    /// encode_matvec_gemm_split, factored for the `bw` pipes).
+    #[allow(clippy::too_many_arguments)]
+    fn enc_direct_bw(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        kp: &ComputePipelineState,
+        w: &TensorRef,
+        ht_off: u64,
+        y: Act,
+        out: usize,
+        k: usize,
+        k_pad: usize,
+        cap: f32,
+    ) {
+        let arena = self.arena.as_ref().expect("weight arena");
+        let act = self.act.as_ref().expect("act arena");
+        let x_ht = self.x_ht_buf.as_ref().expect("x_ht scratch");
+        let kp_bytes = [k as u32, k_pad as u32, cap.to_bits()];
+        let (gx, gy, th) = crate::keel::mma_f16_grid_2d(out, k);
+        enc.set_compute_pipeline_state(kp);
+        enc.set_buffer(0, Some(arena), w.off);
+        enc.set_buffer(1, Some(x_ht), ht_off);
+        enc.set_buffer(2, Some(act), y);
+        enc.set_bytes(3, 12, kp_bytes.as_ptr() as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: gx as u64, height: gy as u64, depth: 1 },
+            MTLSize { width: th as u64, height: 1, depth: 1 },
+        );
+    }
+
+    /// Q4-D stage 9: weight-residual compensated GEMM — the
+    /// DIRECT_B weight planes are split hi/lo in-kernel (the
+    /// `bw` generators), attacking the fp16 weight-tile error
+    /// stage 8 isolated as the dominant residual (activation
+    /// splitting alone cut the projection error only 3x, to
+    /// 0.746). With `act_split`, the activations ALSO go through
+    /// the stage-8 split transpose and the caller adds y_lo
+    /// (the kernel runs 4 MMA passes per tile); without it, the
+    /// stock single-plane transpose feeds one `bw` pass writing
+    /// y directly (2 MMA passes). Formats without a `bw`
+    /// generator (Q5_K) decline. NOT gated on prefill_fp16_mma —
+    /// same policy ownership as the stage-8 split tier.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_matvec_gemm_wres(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: &TensorRef,
+        x: Act,
+        y: Act,
+        y_lo: Act,
+        inn: usize,
+        out: usize,
+        cap: f32,
+        k: usize,
+        act_split: bool,
+    ) -> bool {
+        if k < 9 {
+            return false;
+        }
+        let Some(x_ht) = self.x_ht_buf.as_ref() else { return false };
+        let k_pad = (k + 63) & !63;
+        let planes = if act_split { 2usize } else { 1usize };
+        if (planes * inn * k_pad * 2) as u64 > x_ht.length() {
+            return false;
+        }
+        let Some(kp) = (match w.fmt {
+            Fmt::Q4_K if inn % 256 == 0 => Some(self.keel_q4k_bw_pipe(out, inn, k)),
+            Fmt::Q6_K if inn % 256 == 0 => Some(self.keel_q6k_bw_pipe(out, inn, cap, k)),
+            Fmt::Q8_0 if inn % 32 == 0 => Some(self.keel_q8_0_bw_pipe(out, inn, k)),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let act = self.act.as_ref().expect("act arena");
+        let tr_dims = [k as u32, inn as u32, k_pad as u32];
+        if act_split {
+            let Some(p_tr) = self.pipes.f32_to_f16_t2.as_ref() else { return false };
+            enc.set_compute_pipeline_state(p_tr);
+            enc.set_buffer(0, Some(act), x);
+            enc.set_buffer(1, Some(x_ht), 0);
+            enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize { width: inn.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+                MTLSize { width: 32, height: 8, depth: 1 },
+            );
+            self.enc_direct_bw(enc, &kp, w, 0, y, out, k, k_pad, cap);
+            self.enc_direct_bw(enc, &kp, w, (inn * k_pad * 2) as u64, y_lo, out, k, k_pad, cap);
+        } else {
+            let Some(p_tr) = self.pipes.f32_to_f16_t.as_ref() else { return false };
+            enc.set_compute_pipeline_state(p_tr);
+            enc.set_buffer(0, Some(act), x);
+            enc.set_buffer(1, Some(x_ht), 0);
+            enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize { width: inn.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+                MTLSize { width: 32, height: 8, depth: 1 },
+            );
+            self.enc_direct_bw(enc, &kp, w, 0, y, out, k, k_pad, cap);
+        }
+        true
+    }
+
+    /// Q4-D stage 9: weight-residual grouped GEMM — the grouped
+    /// counterpart of encode_matvec_gemm_wres, over the grouped
+    /// `bw` pipes. With `act_split` the split transpose feeds
+    /// both planes (y / y_lo, caller adds); without it a single
+    /// stock transpose feeds one pass writing y directly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_expert_grouped_gemm_wres(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: &TensorRef,
+        groups_off: Act,
+        x: Act,
+        y: Act,
+        y_lo: Act,
+        rows: usize,
+        cols: usize,
+        cap: f32,
+        ngroups: usize,
+        total_rows: usize,
+        max_cnt: usize,
+        act_split: bool,
+    ) -> bool {
+        if total_rows < 9 {
+            return false;
+        }
+        let Some(x_ht) = self.x_ht_buf.as_ref() else { return false };
+        let k_pad = (total_rows + 63) & !63;
+        let planes = if act_split { 2usize } else { 1usize };
+        if (planes * cols * k_pad * 2) as u64 > x_ht.length() {
+            return false;
+        }
+        let Some(kp) = self.keel_grouped_bw_pipe(w.fmt, rows, cols, cap) else {
+            return false;
+        };
+        let act = self.act.as_ref().expect("act arena");
+        let tr_dims = [total_rows as u32, cols as u32, k_pad as u32];
+        if act_split {
+            let Some(p_tr) = self.pipes.f32_to_f16_t2.as_ref() else { return false };
+            enc.set_compute_pipeline_state(p_tr);
+            enc.set_buffer(0, Some(act), x);
+            enc.set_buffer(1, Some(x_ht), 0);
+            enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize { width: cols.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+                MTLSize { width: 32, height: 8, depth: 1 },
+            );
+            self.encode_expert_grouped_gemm_ht_off(enc, &kp, w, groups_off, y, rows, ngroups, max_cnt, total_rows, k_pad, 0)
+                && self.encode_expert_grouped_gemm_ht_off(enc, &kp, w, groups_off, y_lo, rows, ngroups, max_cnt, total_rows, k_pad, (cols * k_pad * 2) as u64)
+        } else {
+            let Some(p_tr) = self.pipes.f32_to_f16_t.as_ref() else { return false };
+            enc.set_compute_pipeline_state(p_tr);
+            enc.set_buffer(0, Some(act), x);
+            enc.set_buffer(1, Some(x_ht), 0);
+            enc.set_bytes(2, 12, tr_dims.as_ptr() as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize { width: cols.div_ceil(32) as u64, height: (k_pad / 32) as u64, depth: 1 },
+                MTLSize { width: 32, height: 8, depth: 1 },
+            );
+            self.encode_expert_grouped_gemm_ht_off(enc, &kp, w, groups_off, y, rows, ngroups, max_cnt, total_rows, k_pad, 0)
+        }
     }
 
     /// Q4-D stage 8: error-compensated split-activation GEMM —

@@ -1746,6 +1746,36 @@ kernel void {fn_name}(
         )
     }
 
+    /// Q4-D stage 9: weight-residual MMA step for a 32-column
+    /// tile — the same DIRECT_B chunk run over BOTH weight
+    /// planes: the fp16 hi tile at `sa` and the residual (lo)
+    /// tile at `sa + 2048`, against the same activation tile.
+    /// The pair reconstructs each dequantized weight to ~2^-22
+    /// relative (the stock fp16 tile alone is ~2^-11), at 2x the
+    /// MMA count of `emit_f16_mma_tile`.
+    fn emit_f16_mma_tile_wres(x_base_expr: &str) -> String {
+        let c0 = Self::emit_f16_mma_direct_chunk("sa", x_base_expr);
+        let c1 = Self::emit_f16_mma_direct_chunk("(sa + 2048u)", x_base_expr);
+        format!(
+            "            threadgroup_barrier(mem_flags::mem_threadgroup);\n{c0}{c1}            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        )
+    }
+
+    /// Q4-D stage 9: BK=64 split-32 weight-residual step — four
+    /// chunks over the plane layout [hiA | hiB | loA | loB]
+    /// (2048 halves each, 16 KB total): hi half-tiles at `sa`
+    /// and `sa + 2048`, their residual planes at `sa + 4096`
+    /// and `sa + 6144`.
+    fn emit_f16_mma_tile_bk64_wres(x_base_lo: &str, x_base_hi: &str) -> String {
+        let c0 = Self::emit_f16_mma_direct_chunk("sa", x_base_lo);
+        let c1 = Self::emit_f16_mma_direct_chunk("(sa + 4096u)", x_base_lo);
+        let c2 = Self::emit_f16_mma_direct_chunk("(sa + 2048u)", x_base_hi);
+        let c3 = Self::emit_f16_mma_direct_chunk("(sa + 6144u)", x_base_hi);
+        format!(
+            "            threadgroup_barrier(mem_flags::mem_threadgroup);\n{c0}{c1}{c2}{c3}            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        )
+    }
+
     /// Emit a complete 2D-grid `BM=64, BN=64` DIRECT_B (`4–8 KB` TG mem, swapped grid, 2-pass FP32
     /// epilogue) `simdgroup_half8x8 -> simdgroup_float8x8` prefill kernel wrapping `k_loop_body`.
     /// Buffer(1) is pre-transposed `x_ht[cols][k_pad]` (`half`, produced by `keel_f32_to_f16_t`);
@@ -3420,6 +3450,188 @@ kernel void {fn_name}(
     /// Lower a batched Q5KMatVec kernel (`k` in `2..=256`).
     pub fn msl_q5k_batch(&self, rows: usize, cols: usize, k: usize) -> String {
         self.msl_q5k_batch_ex(rows, cols, k, true)
+    }
+
+    /// Q4-D stage 9: weight-residual DIRECT_B variant of the
+    /// Q4_K batch kernel (`k >= 9` form only). The dequant runs
+    /// in f32 (exact for Q4_K: fp16 scale/min times 6-bit
+    /// sub-scales and 4-bit quants) and each value is stored as
+    /// an fp16 hi/lo pair — hi at the stock tile offsets, lo in
+    /// the second tile pair — so the MMA step reconstructs the
+    /// weights to ~2^-22 relative instead of the stock tile's
+    /// ~2^-11. 2x the MMA count of the stock kernel; the
+    /// activation side is unchanged (x_ht fp16). Separate
+    /// generator (stock pipes stay byte-identical); selected by
+    /// the stage-9 tier in the runtime, never by default.
+    pub fn msl_q4k_batch_w(&self, rows: usize, cols: usize, k: usize) -> String {
+        assert!(cols % 256 == 0, "q4k_batch_w cols must be a multiple of 256");
+        assert!(rows > 0 && k >= 9 && k <= 512, "q4k_batch_w requires rows>0, k in 9..=512");
+        let nb = cols / 256;
+        let row_bytes = nb * 144;
+        let fn_name = format!("keel_{}_q4k_bw", self.name);
+        let mma_64 = Self::emit_f16_mma_tile_bk64_wres("b * 256u + c * 64u", "b * 256u + c * 64u + 32u");
+        let k_loop = format!(
+            r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 144ul;
+        half2 dm = *(device const half2*)blk;
+        uint s0 = *(device const uint*)(blk + 4u);
+        uint s1 = *(device const uint*)(blk + 8u);
+        uint s2 = *(device const uint*)(blk + 12u);
+
+        #pragma unroll
+        for (uint c = 0u; c < 4u; c++) {{
+            uint sh = (c & 1u) << 4u;
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = (c < 2u) ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = (c < 2u) ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = (c < 2u) ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = (c < 2u) ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            float fd1 = float(dm.x) * float(sc_lo), fmn1 = float(dm.y) * float(m_lo);
+            float fd2 = float(dm.x) * float(sc_hi), fmn2 = float(dm.y) * float(m_hi);
+            uint4 qv = *(device const uint4*)(blk + 16u + c * 32u + t_half * 16u);
+            uchar4 b0 = as_type<uchar4>(qv.x), b1 = as_type<uchar4>(qv.y);
+            uchar4 b2 = as_type<uchar4>(qv.z), b3 = as_type<uchar4>(qv.w);
+            threadgroup half4* d0 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+            threadgroup half4* d1 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
+            threadgroup half4* e0 = (threadgroup half4*)(sa + 4096u + r_loc * 32u + t_half * 16u);
+            threadgroup half4* e1 = (threadgroup half4*)(sa + 6144u + r_loc * 32u + t_half * 16u);
+            float4 v0 = fma(float4(b0 & uchar(0x0Fu)), fd1, -fmn1);
+            float4 v1 = fma(float4(b1 & uchar(0x0Fu)), fd1, -fmn1);
+            float4 v2 = fma(float4(b2 & uchar(0x0Fu)), fd1, -fmn1);
+            float4 v3 = fma(float4(b3 & uchar(0x0Fu)), fd1, -fmn1);
+            half4 g0 = half4(v0); d0[0] = g0; e0[0] = half4(v0 - float4(g0));
+            half4 g1 = half4(v1); d0[1] = g1; e0[1] = half4(v1 - float4(g1));
+            half4 g2 = half4(v2); d0[2] = g2; e0[2] = half4(v2 - float4(g2));
+            half4 g3 = half4(v3); d0[3] = g3; e0[3] = half4(v3 - float4(g3));
+            float4 w0 = fma(float4(b0 >> uchar(4u)), fd2, -fmn2);
+            float4 w1 = fma(float4(b1 >> uchar(4u)), fd2, -fmn2);
+            float4 w2 = fma(float4(b2 >> uchar(4u)), fd2, -fmn2);
+            float4 w3 = fma(float4(b3 >> uchar(4u)), fd2, -fmn2);
+            half4 j0 = half4(w0); d1[0] = j0; e1[0] = half4(w0 - float4(j0));
+            half4 j1 = half4(w1); d1[1] = j1; e1[1] = half4(w1 - float4(j1));
+            half4 j2 = half4(w2); d1[2] = j2; e1[2] = half4(w2 - float4(j2));
+            half4 j3 = half4(w3); d1[3] = j3; e1[3] = half4(w3 - float4(j3));
+{mma_64}        }}
+    }}"#
+        );
+        Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, 0.0, 64 * 128, &k_loop)
+    }
+
+    /// Q4-D stage 9: weight-residual DIRECT_B variant of the
+    /// Q6_K batch kernel (`k >= 9` form only). Same quadrant
+    /// interleave and scale indexing as the stock kernel, but
+    /// the dequant runs in f32 (exact for Q6_K: fp16 scale
+    /// times int8 sub-scales and 6-bit quants) and each value is
+    /// stored as an fp16 hi/lo pair — hi at the stock tile
+    /// offsets, lo one tile later — so the MMA step
+    /// reconstructs the weights to ~2^-22 relative instead of
+    /// the stock tile's ~2^-11. 2x the MMA count.
+    pub fn msl_q6k_batch_w(&self, rows: usize, cols: usize, cap: f32, k: usize) -> String {
+        assert!(cols % 256 == 0, "q6k_batch_w cols must be a multiple of 256");
+        assert!(rows > 0 && k >= 9 && k <= 512, "q6k_batch_w requires rows>0, k in 9..=512");
+        let nb = cols / 256;
+        let row_bytes = nb * 210;
+        let fn_name = format!("keel_{}_q6k_bw", self.name);
+        let stores = |tag: &str, exprs: [&str; 4], fds: &str| -> String {
+            let mut s = String::new();
+            for (j, e) in exprs.iter().enumerate() {
+                s.push_str(&format!(
+                    "                float4 v{tag}{j} = fma(float4({e}), {fds}, -32.0f * {fds});\n                half4 g{tag}{j} = half4(v{tag}{j});\n                d0[{j}] = g{tag}{j};\n                e0[{j}] = half4(v{tag}{j} - float4(g{tag}{j}));\n"
+                ));
+            }
+            s
+        };
+        let q0 = stores("a", [
+            "(l0 & uchar(0x0Fu)) | ((h0 & uchar(0x03u)) << uchar(4u))",
+            "(l1 & uchar(0x0Fu)) | ((h1 & uchar(0x03u)) << uchar(4u))",
+            "(l2 & uchar(0x0Fu)) | ((h2 & uchar(0x03u)) << uchar(4u))",
+            "(l3 & uchar(0x0Fu)) | ((h3 & uchar(0x03u)) << uchar(4u))",
+        ], "fds0");
+        let q2 = stores("b", [
+            "(l0 >> uchar(4u)) | (h0 & uchar(0x30u))",
+            "(l1 >> uchar(4u)) | (h1 & uchar(0x30u))",
+            "(l2 >> uchar(4u)) | (h2 & uchar(0x30u))",
+            "(l3 >> uchar(4u)) | (h3 & uchar(0x30u))",
+        ], "fds2");
+        let q1 = stores("c", [
+            "(l0 & uchar(0x0Fu)) | ((h0 & uchar(0x0Cu)) << uchar(2u))",
+            "(l1 & uchar(0x0Fu)) | ((h1 & uchar(0x0Cu)) << uchar(2u))",
+            "(l2 & uchar(0x0Fu)) | ((h2 & uchar(0x0Cu)) << uchar(2u))",
+            "(l3 & uchar(0x0Fu)) | ((h3 & uchar(0x0Cu)) << uchar(2u))",
+        ], "fds1");
+        let q3 = stores("d", [
+            "(l0 >> uchar(4u)) | ((h0 & uchar(0xC0u)) >> uchar(2u))",
+            "(l1 >> uchar(4u)) | ((h1 & uchar(0xC0u)) >> uchar(2u))",
+            "(l2 >> uchar(4u)) | ((h2 & uchar(0xC0u)) >> uchar(2u))",
+            "(l3 >> uchar(4u)) | ((h3 & uchar(0xC0u)) >> uchar(2u))",
+        ], "fds3");
+        let mma_q0 = Self::emit_f16_mma_tile_wres("b * 256u + n * 128u");
+        let mma_q2 = Self::emit_f16_mma_tile_wres("b * 256u + n * 128u + 64u");
+        let mma_q1 = Self::emit_f16_mma_tile_wres("b * 256u + n * 128u + 32u");
+        let mma_q3 = Self::emit_f16_mma_tile_wres("b * 256u + n * 128u + 96u");
+        let k_loop = format!(
+            r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 210ul;
+        half d = *(device const half*)(blk + 208u);
+        float fd = float(d);
+        #pragma unroll
+        for (uint n = 0u; n < 2u; n++) {{
+            device const ushort* ql0p = (device const ushort*)(blk + n * 64u + t_half * 16u);
+            device const ushort* ql1p = ql0p + 16u;
+            device const ushort* qhp  = (device const ushort*)(blk + 128u + n * 32u + t_half * 16u);
+            device const char* sc = (device const char*)(blk + 192u + n * 8u + t_half);
+            float fds0 = fd * float(sc[0]), fds1 = fd * float(sc[2]), fds2 = fd * float(sc[4]), fds3 = fd * float(sc[6]);
+            threadgroup half4* d0 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+            threadgroup half4* e0 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
+            uchar4 h0 = as_type<uchar4>(ushort2(qhp[0], qhp[1])), h1 = as_type<uchar4>(ushort2(qhp[2], qhp[3]));
+            uchar4 h2 = as_type<uchar4>(ushort2(qhp[4], qhp[5])), h3 = as_type<uchar4>(ushort2(qhp[6], qhp[7]));
+            {{
+                uchar4 l0 = as_type<uchar4>(ushort2(ql0p[0], ql0p[1])), l1 = as_type<uchar4>(ushort2(ql0p[2], ql0p[3]));
+                uchar4 l2 = as_type<uchar4>(ushort2(ql0p[4], ql0p[5])), l3 = as_type<uchar4>(ushort2(ql0p[6], ql0p[7]));
+{q0}{mma_q0}{q2}{mma_q2}            }}
+            {{
+                uchar4 l0 = as_type<uchar4>(ushort2(ql1p[0], ql1p[1])), l1 = as_type<uchar4>(ushort2(ql1p[2], ql1p[3]));
+                uchar4 l2 = as_type<uchar4>(ushort2(ql1p[4], ql1p[5])), l3 = as_type<uchar4>(ushort2(ql1p[6], ql1p[7]));
+{q1}{mma_q1}{q3}{mma_q3}            }}
+        }}
+    }}"#
+        );
+        Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, cap, 64 * 64, &k_loop)
+    }
+
+    /// Q4-D stage 9: weight-residual DIRECT_B variant of the
+    /// Q8_0 batch kernel (`k >= 9` form only). The dequant runs
+    /// in f32 (exact for Q8_0: fp16 scale times int8 quants)
+    /// and each value is stored as an fp16 hi/lo pair — hi at
+    /// the stock tile offsets, lo one tile later — so the MMA
+    /// step reconstructs the weights to ~2^-22 relative
+    /// instead of the stock tile's ~2^-11. 2x the MMA count.
+    pub fn msl_q8_0_batch_w(&self, rows: usize, cols: usize, k: usize) -> String {
+        assert!(cols % 32 == 0, "q8_0_batch_w cols must be a multiple of 32");
+        assert!(rows > 0 && k >= 9 && k <= 512, "q8_0_batch_w requires rows>0, k in 9..=512");
+        let nb = cols / 32;
+        let row_bytes = nb * 34;
+        let fn_name = format!("keel_{}_q8_0_bw", self.name);
+        let mma_tile = Self::emit_f16_mma_tile_wres("b * 32u");
+        let k_loop = format!(
+            r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 34ul;
+        half hd = *(device const half*)blk;
+        float fd = float(hd);
+        device const ushort* q0 = (device const ushort*)(blk + 2u + t_half * 16u);
+        threadgroup half4* da4 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+        threadgroup half4* db4 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
+        float4 v0 = float4(as_type<char4>(ushort2(q0[0], q0[1]))) * fd;
+        float4 v1 = float4(as_type<char4>(ushort2(q0[2], q0[3]))) * fd;
+        float4 v2 = float4(as_type<char4>(ushort2(q0[4], q0[5]))) * fd;
+        float4 v3 = float4(as_type<char4>(ushort2(q0[6], q0[7]))) * fd;
+        half4 g0 = half4(v0); da4[0] = g0; db4[0] = half4(v0 - float4(g0));
+        half4 g1 = half4(v1); da4[1] = g1; db4[1] = half4(v1 - float4(g1));
+        half4 g2 = half4(v2); da4[2] = g2; db4[2] = half4(v2 - float4(g2));
+        half4 g3 = half4(v3); da4[3] = g3; db4[3] = half4(v3 - float4(g3));
+{mma_tile}    }}"#
+        );
+        Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, 0.0, 64 * 64, &k_loop)
     }
 
     pub fn msl_q5k_batch_ex(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> String {
