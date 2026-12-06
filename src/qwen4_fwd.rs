@@ -14,6 +14,15 @@
 //! - The PLE n-gram table is NEVER materialized: rows are dequantized on
 //!   demand from the host mmap (Q4-B: the 11.52 GB table stays out of the
 //!   loaded weight set by design).
+//! - The MoE expert stacks are NEVER materialized either: they stay in
+//!   the host mapping and each selected expert's slice is dequantized on
+//!   demand (see ExpertStack). Materializing them as f32 is not a
+//!   staging option — on the 35B they measure ~120 GiB as f32 against
+//!   12 GiB on disk (Q4-A plan classes), which no target machine holds;
+//!   per token only top-k of the stack is ever read. This is the
+//!   driver's general MoE staging on every platform, not a per-model
+//!   or per-OS special case: dense tensors materialize at load, the
+//!   expert-major stacks stream from the mapping.
 //! - Anything this driver cannot execute faithfully is a named load-time
 //!   error, never a silent approximation: mixed nonzero compress ratios,
 //!   more than one PLE layer, a non-recurrent PLE layer, dense (non-MoE)
@@ -133,6 +142,54 @@ fn dequant_tensor(model: &GgufModel, t: &TensorInfo) -> Result<Vec<f32>, String>
     }
 }
 
+/// Dequantize a contiguous range of rows of a tensor straight from the
+/// host mapping. A "row" is dims[0] elements — the layout dequant_tensor
+/// produces for the whole tensor — and every row dequantizer is
+/// row-independent, so the result is bit-identical to the matching slice
+/// of a full materialization.
+fn dequant_tensor_rows(
+    model: &GgufModel,
+    t: &TensorInfo,
+    row_start: usize,
+    n_rows: usize,
+) -> Result<Vec<f32>, String> {
+    let nelem: usize = t.dims.iter().map(|&d| d as usize).product();
+    let cols = t.dims[0] as usize;
+    let total_rows = nelem / cols;
+    if row_start + n_rows > total_rows {
+        return Err(format!(
+            "qwen4exp forward: row range {row_start}..{} out of bounds for tensor '{}' ({total_rows} rows)",
+            row_start + n_rows,
+            t.name
+        ));
+    }
+    let bytes = model.tensor_bytes(t).map_err(|e| e.to_string())?;
+    let row_bytes = bytes.len() / total_rows;
+    dequant_bytes_rows(
+        &bytes[row_start * row_bytes..(row_start + n_rows) * row_bytes],
+        t.dtype,
+        cols,
+        &t.name,
+    )
+}
+
+/// One expert-major weight stack ([n_expert][rows_per_expert][cols])
+/// held as a host-mapping reference instead of a materialized f32 copy.
+/// The forward reads only the top-k selected experts per token, so the
+/// stack is dequantized one expert slice at a time and the slice is
+/// dropped after use: resident memory stays bounded by the dense
+/// weight set plus one expert slice, independent of stack size.
+struct ExpertStack {
+    t: TensorInfo,
+    rows_per_expert: usize,
+}
+
+impl ExpertStack {
+    fn expert(&self, model: &GgufModel, e: usize) -> Result<Vec<f32>, String> {
+        dequant_tensor_rows(model, &self.t, e * self.rows_per_expert, self.rows_per_expert)
+    }
+}
+
 fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) & 1) as u32;
     let exp = ((h >> 10) & 0x1f) as i32;
@@ -197,7 +254,7 @@ fn dequant_bytes_rows(
             Ok(out)
         }
         dt => Err(format!(
-            "qwen4exp forward: PLE table tensor '{name}' has dtype {} ({}), unsupported for lazy row reads",
+            "qwen4exp forward: tensor '{name}' has dtype {} ({}), unsupported for row reads",
             dt,
             crate::gguf::dtype_name(dt)
         )),
@@ -258,10 +315,10 @@ struct PleWeights {
 }
 
 struct MoeWeights {
-    router: Vec<f32>,       // [n_expert][H]
-    gate_exps: Vec<f32>,    // [n_expert][expert_ff][H]
-    up_exps: Vec<f32>,
-    down_exps: Vec<f32>,    // [n_expert][H][expert_ff]
+    router: Vec<f32>,          // [n_expert][H]
+    gate_exps: ExpertStack,    // [n_expert][expert_ff][H] — host-resident
+    up_exps: ExpertStack,
+    down_exps: ExpertStack,    // [n_expert][H][expert_ff] — host-resident
     gate_shexp: Vec<f32>,   // [shared_ff][H]
     up_shexp: Vec<f32>,
     down_shexp: Vec<f32>,   // [H][shared_ff]
@@ -504,11 +561,20 @@ impl Qwen4Model {
             } else {
                 None
             };
+            // Expert stacks are referenced, not loaded: they stay in
+            // the host mapping (ExpertStack) and are not counted in
+            // `loaded` — nothing about them is materialized at load.
+            let stack = |name: &str, rows_per_expert: usize| -> Result<ExpertStack, String> {
+                let t = hdr
+                    .tensor(name)
+                    .ok_or_else(|| format!("qwen4exp forward: missing tensor '{name}'"))?;
+                Ok(ExpertStack { t: t.clone(), rows_per_expert })
+            };
             let moe = MoeWeights {
                 router: gw!(&format!("{p}ffn_gate_inp.weight"))?,
-                gate_exps: gw!(&format!("{p}ffn_gate_exps.weight"))?,
-                up_exps: gw!(&format!("{p}ffn_up_exps.weight"))?,
-                down_exps: gw!(&format!("{p}ffn_down_exps.weight"))?,
+                gate_exps: stack(&format!("{p}ffn_gate_exps.weight"), cfg.expert_ff)?,
+                up_exps: stack(&format!("{p}ffn_up_exps.weight"), cfg.expert_ff)?,
+                down_exps: stack(&format!("{p}ffn_down_exps.weight"), cfg.hidden)?,
                 gate_shexp: gw!(&format!("{p}ffn_gate_shexp.weight"))?,
                 up_shexp: gw!(&format!("{p}ffn_up_shexp.weight"))?,
                 down_shexp: gw!(&format!("{p}ffn_down_shexp.weight"))?,
@@ -947,7 +1013,7 @@ impl Qwen4Model {
 
     // ---- MoE + shared expert (one token) ----
 
-    fn moe(&self, il: usize, cur: &[f32]) -> Vec<f32> {
+    fn moe(&self, il: usize, cur: &[f32]) -> Result<Vec<f32>, String> {
         let cfg = &self.cfg;
         let mw = &self.w.layers[il].moe;
         let (h, ne, eff, sff) = (cfg.hidden, cfg.expert_count, cfg.expert_ff, cfg.shared_expert_ff);
@@ -960,10 +1026,15 @@ impl Qwen4Model {
         let mut out = vec![0f32; h];
         for &e in sel {
             let wgt = probs[e] / wsum;
-            let g = matvec(&mw.gate_exps[e * eff * h..(e + 1) * eff * h], cur, eff, h);
-            let u = matvec(&mw.up_exps[e * eff * h..(e + 1) * eff * h], cur, eff, h);
+            // One expert slice at a time, dequantized from the host
+            // mapping and dropped after use (ExpertStack).
+            let gate = mw.gate_exps.expert(&self.host, e)?;
+            let g = matvec(&gate, cur, eff, h);
+            let up = mw.up_exps.expert(&self.host, e)?;
+            let u = matvec(&up, cur, eff, h);
             let act: Vec<f32> = g.iter().zip(u.iter()).map(|(gv, uv)| silu(*gv) * uv).collect();
-            let d = matvec(&mw.down_exps[e * h * eff..(e + 1) * h * eff], &act, h, eff);
+            let down = mw.down_exps.expert(&self.host, e)?;
+            let d = matvec(&down, &act, h, eff);
             for i in 0..h {
                 out[i] += wgt * d[i];
             }
@@ -977,7 +1048,7 @@ impl Qwen4Model {
         for i in 0..h {
             out[i] += sg * d[i];
         }
-        out
+        Ok(out)
     }
 
     // ---- full forward ----
@@ -1006,7 +1077,7 @@ impl Qwen4Model {
             let inject = inject.unwrap_or_else(|| vec![0f32; hc]);
             self.hc_combine(&mut res, &out, &inject);
             let (cur, inject) = self.hc_mix(&res, &self.w.layers[il].hc_ffn);
-            let out = self.moe(il, &cur);
+            let out = self.moe(il, &cur)?;
             let inject = inject.unwrap_or_else(|| vec![0f32; hc]);
             self.hc_combine(&mut res, &out, &inject);
             if let Some(trace) = &mut self.trace_hook {
@@ -1128,22 +1199,24 @@ mod tests {
             .map(|v| v.as_u64().unwrap() as u32)
             .collect();
         let mut model = Qwen4Model::load(&gguf).expect("fixture loads");
-        // The PLE table must NOT be part of the loaded weight set: the
-        // loaded f32 bytes equal the file's total tensor bytes minus the
-        // table's 168 rows x 8 dims x 4 B (the fixture is all-F32, so
-        // on-disk bytes == dequantized bytes for everything else).
+        // Neither the PLE table nor the expert stacks are part of the
+        // loaded weight set: the loaded f32 bytes equal the file's total
+        // tensor bytes minus the table's 168 rows x 8 dims x 4 B and
+        // minus every *_exps tensor (the fixture is all-F32, so on-disk
+        // bytes == dequantized bytes for everything else).
         {
             let host = GgufModel::open(&gguf).unwrap();
-            let total: usize = host
-                .hdr
-                .tensors
-                .iter()
-                .map(|t| {
-                    let n: u64 = t.dims.iter().product();
-                    crate::gguf::dtype_byte_len(t.dtype, n).unwrap()
-                })
-                .sum();
-            assert_eq!(model.loaded_weight_bytes + 168 * 8 * 4, total);
+            let mut total: usize = 0;
+            let mut exps: usize = 0;
+            for t in &host.hdr.tensors {
+                let n: u64 = t.dims.iter().product();
+                let b = crate::gguf::dtype_byte_len(t.dtype, n).unwrap();
+                total += b;
+                if t.name.ends_with("_exps.weight") {
+                    exps += b;
+                }
+            }
+            assert_eq!(model.loaded_weight_bytes + 168 * 8 * 4 + exps, total);
         }
         let (layers, logits) = model.forward_trace(&tokens).expect("forward runs");
         let positions = trace_json["positions"].as_array().unwrap();
@@ -1183,5 +1256,34 @@ mod tests {
         // Determinism: a fresh run reproduces the logits bitwise.
         let (_, logits2) = model.forward_trace(&tokens).expect("forward reruns");
         assert_eq!(logits, logits2, "forward must be deterministic");
+    }
+
+    /// The lazy expert reads must be bit-identical to the matching
+    /// slices of a full-tensor materialization — the staging change is
+    /// a memory change, never a numerics change.
+    #[test]
+    fn expert_rows_match_full_materialization() {
+        let dir = fixture_dir();
+        let gguf = dir.join("mini-qwen4exp.gguf");
+        if !gguf.exists() {
+            eprintln!("fixture missing (run make_mini.py + qwen4_ref.py); skipping");
+            return;
+        }
+        let host = GgufModel::open(&gguf).unwrap();
+        let mut checked = 0usize;
+        for t in &host.hdr.tensors {
+            if !t.name.ends_with("_exps.weight") {
+                continue;
+            }
+            let full = dequant_tensor(&host, t).unwrap();
+            let cols = t.dims[0] as usize;
+            let rows = full.len() / cols;
+            for r in 0..rows {
+                let one = dequant_tensor_rows(&host, t, r, 1).unwrap();
+                assert_eq!(one, full[r * cols..(r + 1) * cols], "{} row {r}", t.name);
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "fixture has expert stacks to check");
     }
 }
