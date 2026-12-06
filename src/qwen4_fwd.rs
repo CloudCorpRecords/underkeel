@@ -409,6 +409,57 @@ pub struct DeltaTrace {
     pub out: Vec<f32>,
 }
 
+/// One captured full-attention block call (Q4-D stage
+/// capture): the block input, the normed + roped q/k and the
+/// values of the current position, the output gate, the
+/// lightning indexer's block scores (block order; `Some`
+/// whenever the layer carries an indexer, empty until the
+/// first block completes) and the keep set the step attended
+/// over, the gated pre-projection vector, and the block
+/// output. The keep set is captured because sparse selection
+/// agreement is an exactness gate of its own — a selection
+/// that differs in one position is a different model, not a
+/// rounding difference. Captured only when
+/// `Qwen4Model::attn_trace_hook` is set; the hook is a
+/// diagnostic surface for differential gates and changes no
+/// math.
+#[derive(Debug, Clone)]
+pub struct AttnTrace {
+    pub layer: usize,
+    pub input: Vec<f32>,
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub gate: Vec<f32>,
+    pub scores: Option<Vec<f32>>,
+    pub keep: Vec<usize>,
+    pub mixed: Vec<f32>,
+    pub out: Vec<f32>,
+}
+
+/// One captured PLE injection call (Q4-D stage capture): the
+/// wide residual entering the injection, the gathered
+/// embedding (the host trigram-hash rows, dequantized), the
+/// key/query/value projections, the gated vector, its
+/// grouped-normed form (the conv's input), the conv
+/// correction, and the wide residual after the injection.
+/// Captured only when `Qwen4Model::ple_trace_hook` is set;
+/// the hook is a diagnostic surface for differential gates
+/// and changes no math.
+#[derive(Debug, Clone)]
+pub struct PleTrace {
+    pub layer: usize,
+    pub res_in: Vec<f32>,
+    pub emb: Vec<f32>,
+    pub key: Vec<f32>,
+    pub query: Vec<f32>,
+    pub value: Vec<f32>,
+    pub gated: Vec<f32>,
+    pub normed: Vec<f32>,
+    pub conv: Vec<f32>,
+    pub res_out: Vec<f32>,
+}
+
 // ---------------------------------------------------------------------------
 // the model
 // ---------------------------------------------------------------------------
@@ -442,6 +493,14 @@ pub struct Qwen4Model {
     /// one [`DeltaTrace`] per DeltaNet block call of every
     /// forward_token call.
     pub delta_trace_hook: Option<Vec<DeltaTrace>>,
+    /// Test/diagnostic hook (Q4-D stage capture): when set, receives
+    /// one [`AttnTrace`] per full-attention block call of every
+    /// forward_token call.
+    pub attn_trace_hook: Option<Vec<AttnTrace>>,
+    /// Test/diagnostic hook (Q4-D stage capture): when set, receives
+    /// one [`PleTrace`] per PLE injection call of every
+    /// forward_token call.
+    pub ple_trace_hook: Option<Vec<PleTrace>>,
     logits: Vec<f32>,
     /// Bytes of weight data materialized at load (excludes the PLE table).
     pub loaded_weight_bytes: usize,
@@ -627,6 +686,8 @@ impl Qwen4Model {
             hc_trace_hook: None,
             moe_trace_hook: None,
             delta_trace_hook: None,
+            attn_trace_hook: None,
+            ple_trace_hook: None,
             logits: Vec::new(),
             loaded_weight_bytes: loaded,
         })
@@ -720,6 +781,7 @@ impl Qwen4Model {
         let cfg = &self.cfg;
         let (h, hc) = (cfg.hidden, cfg.hc_count);
         let hcd = h * hc;
+        let cap_res_in = if self.ple_trace_hook.is_some() { Some(res.to_vec()) } else { None };
         let emb = self.ple_embedding()?;
         let pw = self.w.layers[il].ple.as_ref().unwrap();
         let key = self.grouped_norm(&matvec(&pw.key, &emb, hcd, emb.len()), &pw.norm_key);
@@ -760,10 +822,27 @@ impl Qwen4Model {
             }
             conv[c] = silu(acc);
         }
+        let cap_normed = if self.ple_trace_hook.is_some() { Some(normed.clone()) } else { None };
         self.state.ple_hist.push(normed);
         self.state.ple_hist.remove(0);
         for i in 0..hcd {
             res[i] += gated[i] + conv[i];
+        }
+        if let (Some(hook), Some(res_in), Some(normed)) =
+            (&mut self.ple_trace_hook, cap_res_in, cap_normed)
+        {
+            hook.push(PleTrace {
+                layer: il,
+                res_in,
+                emb,
+                key,
+                query,
+                value,
+                gated,
+                normed,
+                conv,
+                res_out: res.to_vec(),
+            });
         }
         Ok(())
     }
@@ -959,6 +1038,8 @@ impl Qwen4Model {
             MixerWeights::Attn(aw) => aw,
             _ => unreachable!(),
         };
+        let capture = self.attn_trace_hook.is_some();
+        let cap_input = if capture { cur.to_vec() } else { Vec::new() };
         let qf = matvec(&aw.q, cur, nh * 2 * hd, cfg.hidden);
         let mut q = vec![0f32; nh * hd];
         let mut gate = vec![0f32; nh * hd];
@@ -979,13 +1060,14 @@ impl Qwen4Model {
             rope_in_place(&mut k[h * hd..(h + 1) * hd], pos, cfg.rope_dim, &self.inv_freq);
         }
         let v = matvec(&aw.v, cur, nkv * hd, cfg.hidden);
+        let (cap_k, cap_v) = if capture { (k.clone(), v.clone()) } else { (Vec::new(), Vec::new()) };
 
         let ratio = cfg.compress_ratios.get(il).copied().unwrap_or(0);
-        let (kc, vc, keep) = match &mut self.state.layers[il] {
+        let (kc, vc, keep, cap_scores) = match &mut self.state.layers[il] {
             LayerState::Attn { k: kc, v: vc, idx_raw, idx_pool } => {
                 kc.push(k);
                 vc.push(v);
-                let keep: Vec<usize> = if ratio > 0 {
+                let (keep, cap_scores): (Vec<usize>, Option<Vec<f32>>) = if ratio > 0 {
                     let iw = aw.indexer.as_ref().expect("indexer weights for ratio > 0");
                     let raw = matvec(&iw.k_proj, cur, cfg.indexer_head_dim, cfg.hidden);
                     idx_raw.push(raw);
@@ -1025,6 +1107,7 @@ impl Qwen4Model {
                             (sc / (id as f32).sqrt(), b)
                         })
                         .collect();
+                    let scores_only: Vec<f32> = scores.iter().map(|s| s.0).collect();
                     scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
                     let n_top = nb.min(cfg.indexer_top_k / r);
                     let mut keep: Vec<usize> = Vec::new();
@@ -1033,11 +1116,11 @@ impl Qwen4Model {
                     }
                     keep.extend(nb * r..=pos); // the incomplete tail
                     keep.sort_unstable();
-                    keep
+                    (keep, Some(scores_only))
                 } else {
-                    (0..=pos).collect()
+                    ((0..=pos).collect(), None)
                 };
-                (kc.clone(), vc.clone(), keep)
+                (kc.clone(), vc.clone(), keep, cap_scores)
             }
             _ => unreachable!(),
         };
@@ -1075,7 +1158,24 @@ impl Qwen4Model {
                 out[h * hd + i] *= sigmoid(gate[h * hd + i]);
             }
         }
-        matvec(&aw.out, &out, cfg.hidden, nh * hd)
+        let block_out = matvec(&aw.out, &out, cfg.hidden, nh * hd);
+        if capture {
+            if let Some(hook) = &mut self.attn_trace_hook {
+                hook.push(AttnTrace {
+                    layer: il,
+                    input: cap_input,
+                    q,
+                    k: cap_k,
+                    v: cap_v,
+                    gate,
+                    scores: cap_scores,
+                    keep,
+                    mixed: out,
+                    out: block_out.clone(),
+                });
+            }
+        }
+        block_out
     }
 
     // ---- MoE + shared expert (one token) ----

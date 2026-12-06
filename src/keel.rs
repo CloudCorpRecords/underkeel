@@ -8176,6 +8176,804 @@ impl DeltaNetProgram {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Attention + lightning-indexer + PLE ops: composites over
+// KernelPrograms.
+//
+// A full-attention block is a stateful sequence op, not a
+// pipeline: projections fork into a KV cache, a sparse arch's
+// indexer pools/scores/selects over that cache, and the core
+// attends over the selected positions before a per-element
+// output gate closes the block. The PLE injection is a fork
+// too: a host-gathered per-layer embedding is projected three
+// ways, gated against the residual, and convolved with a
+// per-channel history before it joins the wide stream. Those
+// blocks land here as parameterized ops with cache/state
+// structs, in the same style as the DeltaNet arena: the op's
+// parameters are the arch's config (head geometry, rope width,
+// block size, top-k, conv width, dilation); nothing about a
+// specific model is baked in.
+// ---------------------------------------------------------------------------
+
+/// RMS norm with a gamma vector, in the oracle's exact form:
+/// mean square over the vector, `x * (1/sqrt(ms + eps)) * gamma`,
+/// sequential accumulation. The per-head norm epilogue of the
+/// attention projections and the indexer.
+fn keel_rms_norm(x: &[f32], gamma: &[f32], eps: f32) -> Vec<f32> {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (ms + eps).sqrt();
+    x.iter().zip(gamma.iter()).map(|(v, g)| v * inv * g).collect()
+}
+
+/// NEOX rotate-half rotary embedding over the first `dim`
+/// components, in place — the partial-rotary form: components
+/// at and beyond `dim` are untouched. `inv_freq` carries the
+/// per-pair inverse frequencies (dim/2 of them).
+fn keel_rope_neox(x: &mut [f32], pos: usize, dim: usize, inv_freq: &[f32]) {
+    let half = dim / 2;
+    for i in 0..half {
+        let ang = pos as f32 * inv_freq[i];
+        let (c, s) = (ang.cos(), ang.sin());
+        let a = x[i];
+        let b = x[i + half];
+        x[i] = a * c - b * s;
+        x[i + half] = a * s + b * c;
+    }
+}
+
+/// Which positions a full-attention step attends over. Dense
+/// is the correctness-first fallback (every cached position);
+/// Sparse is the lightning-indexer selection (top blocks +
+/// the incomplete tail). The mode is a program parameter —
+/// the fallback is selected by config, never hardwired, and
+/// the two modes share everything except the keep set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttnSelection {
+    Dense,
+    Sparse,
+}
+
+/// Weights for [`LightningIndexerProgram`], row-major f32:
+/// the query/key projections and their per-head norm gammas.
+pub struct IndexerWeights<'a> {
+    pub q_proj: &'a [f32],
+    pub k_proj: &'a [f32],
+    pub q_norm: &'a [f32],
+    pub k_norm: &'a [f32],
+}
+
+/// The lightning indexer: the sparse-selection half of a
+/// sparse-attention block. Raw per-position keys are mean-
+/// pooled over fixed blocks of `block` positions; each pooled
+/// key is RMS-normed and roped at its block's first position.
+/// A step's query (projected, normed, roped at the current
+/// position) scores every completed block by the per-head
+/// ReLU dot sum, scaled by 1/sqrt(dim); selection keeps the
+/// top `top_k / block` blocks (ties broken by the lower block
+/// index — a total order) plus the incomplete tail, always.
+/// Stateless: the raw keys and pooled blocks live in the
+/// attention cache; the program is the math. Parameterized by
+/// head count, key dim, rope width, block size, top-k and
+/// eps — the arch supplies them from its config.
+#[derive(Debug, Clone, Copy)]
+pub struct LightningIndexerProgram {
+    pub heads: usize,
+    pub dim: usize,
+    pub rope_dim: usize,
+    pub block: usize,
+    pub top_k: usize,
+    pub eps: f32,
+}
+
+impl LightningIndexerProgram {
+    pub fn new(
+        heads: usize,
+        dim: usize,
+        rope_dim: usize,
+        block: usize,
+        top_k: usize,
+        eps: f32,
+    ) -> Result<Self, KeelError> {
+        if heads == 0 {
+            return Err(KeelError::BadGroup(heads));
+        }
+        if dim == 0 {
+            return Err(KeelError::ShapeMismatch("indexer: dim must be >= 1".into()));
+        }
+        if rope_dim == 0 || rope_dim > dim || rope_dim % 2 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "indexer: rope_dim {rope_dim} must be even, >= 2 and <= dim {dim}"
+            )));
+        }
+        if block == 0 {
+            return Err(KeelError::ShapeMismatch("indexer: block must be >= 1".into()));
+        }
+        if top_k == 0 {
+            return Err(KeelError::ShapeMismatch("indexer: top_k must be >= 1".into()));
+        }
+        if eps <= 0.0 {
+            return Err(KeelError::BadEps(eps));
+        }
+        Ok(Self { heads, dim, rope_dim, block, top_k, eps })
+    }
+
+    /// Blocks a step may select: the position budget divided
+    /// by the block size (the arch's top-k is in positions).
+    pub fn block_budget(&self) -> usize {
+        self.top_k / self.block
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "keel[lightning_indexer]: mean_pool(block={}) -> rms_norm(eps={}) -> rope_neox({}) ; score = sum_h relu(q.k)/sqrt({}) ; select top {} blocks + tail",
+            self.block, self.eps, self.rope_dim, self.dim, self.block_budget()
+        )
+    }
+
+    /// Pool one completed block: `rows` are the block's raw
+    /// keys in position order (exactly `block` of them). The
+    /// mean divides each addend by the block size as it
+    /// accumulates; the pooled key is then RMS-normed and
+    /// roped at `block_start` (the block's first position).
+    pub fn pool(
+        &self,
+        rows: &[Vec<f32>],
+        block_start: usize,
+        gamma: &[f32],
+        inv_freq: &[f32],
+    ) -> Result<Vec<f32>, KeelError> {
+        if rows.len() != self.block {
+            return Err(KeelError::ShapeMismatch(format!(
+                "indexer pool: {} rows vs block {}",
+                rows.len(),
+                self.block
+            )));
+        }
+        if gamma.len() != self.dim || inv_freq.len() < self.rope_dim / 2 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "indexer pool: gamma {} inv_freq {} vs dim {} rope_dim {}",
+                gamma.len(),
+                inv_freq.len(),
+                self.dim,
+                self.rope_dim
+            )));
+        }
+        let mut pooled = vec![0f32; self.dim];
+        for row in rows {
+            if row.len() != self.dim {
+                return Err(KeelError::ShapeMismatch(format!(
+                    "indexer pool: row len {} vs dim {}",
+                    row.len(),
+                    self.dim
+                )));
+            }
+            for i in 0..self.dim {
+                pooled[i] += row[i] / self.block as f32;
+            }
+        }
+        let mut pooled = keel_rms_norm(&pooled, gamma, self.eps);
+        keel_rope_neox(&mut pooled, block_start, self.rope_dim, inv_freq);
+        Ok(pooled)
+    }
+
+    /// This step's indexer query: project, per-head RMS norm,
+    /// rope at the current position.
+    pub fn query(
+        &self,
+        x: &[f32],
+        w: &IndexerWeights,
+        pos: usize,
+        inv_freq: &[f32],
+    ) -> Result<Vec<f32>, KeelError> {
+        let hidden = x.len();
+        if hidden == 0
+            || w.q_proj.len() != self.heads * self.dim * hidden
+            || w.q_norm.len() != self.dim
+            || inv_freq.len() < self.rope_dim / 2
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "indexer query: q_proj {} q_norm {} inv_freq {} vs heads {} dim {} hidden {hidden}",
+                w.q_proj.len(),
+                w.q_norm.len(),
+                inv_freq.len(),
+                self.heads,
+                self.dim
+            )));
+        }
+        let mut qi = f32_matvec_program("indexer_q")
+            .run_cpu_f32(x, None, w.q_proj, self.heads * self.dim, hidden)?;
+        for h in 0..self.heads {
+            let seg = keel_rms_norm(&qi[h * self.dim..(h + 1) * self.dim], w.q_norm, self.eps);
+            qi[h * self.dim..(h + 1) * self.dim].copy_from_slice(&seg);
+            keel_rope_neox(&mut qi[h * self.dim..(h + 1) * self.dim], pos, self.rope_dim, inv_freq);
+        }
+        Ok(qi)
+    }
+
+    /// Block scores, in block order: per block, the sum over
+    /// heads of the ReLU'd query·pool dot, scaled by
+    /// 1/sqrt(dim).
+    pub fn scores(&self, qi: &[f32], pools: &[Vec<f32>]) -> Result<Vec<f32>, KeelError> {
+        if qi.len() != self.heads * self.dim {
+            return Err(KeelError::ShapeMismatch(format!(
+                "indexer scores: query len {} vs heads*dim {}",
+                qi.len(),
+                self.heads * self.dim
+            )));
+        }
+        let mut out = Vec::with_capacity(pools.len());
+        for pool in pools {
+            if pool.len() != self.dim {
+                return Err(KeelError::ShapeMismatch(format!(
+                    "indexer scores: pool len {} vs dim {}",
+                    pool.len(),
+                    self.dim
+                )));
+            }
+            let mut sc = 0f32;
+            for h in 0..self.heads {
+                let mut dot = 0f32;
+                for i in 0..self.dim {
+                    dot += qi[h * self.dim + i] * pool[i];
+                }
+                sc += dot.max(0.0);
+            }
+            // A division, not a reciprocal multiply — the
+            // oracle divides, and the two differ by an ulp.
+            out.push(sc / (self.dim as f32).sqrt());
+        }
+        Ok(out)
+    }
+
+    /// The keep set for a step at `pos`: the top-scoring
+    /// completed blocks' positions (descending score, ties by
+    /// lower block index), plus every position of the
+    /// incomplete tail, sorted ascending. `scores` are the
+    /// completed blocks' scores in block order.
+    pub fn select(&self, scores: &[f32], pos: usize) -> Vec<usize> {
+        let nb = scores.len();
+        let mut ranked: Vec<(f32, usize)> =
+            scores.iter().enumerate().map(|(b, &s)| (s, b)).collect();
+        ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        let n_top = nb.min(self.block_budget());
+        let mut keep: Vec<usize> = Vec::new();
+        for &(_, b) in ranked.iter().take(n_top) {
+            keep.extend(b * self.block..(b + 1) * self.block);
+        }
+        keep.extend(nb * self.block..=pos);
+        keep.sort_unstable();
+        keep
+    }
+}
+
+/// One attention layer's cache in the Keel arena: the roped
+/// keys and the values per position, plus — for sparse archs —
+/// the indexer's raw keys per position and pooled keys per
+/// completed block. The CPU driver's exact shapes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AttnCache {
+    pub k: Vec<Vec<f32>>,
+    pub v: Vec<Vec<f32>>,
+    pub idx_raw: Vec<Vec<f32>>,
+    pub idx_pool: Vec<Vec<f32>>,
+}
+
+impl AttnCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Back to the empty cache a fresh sequence starts from.
+    pub fn reset(&mut self) {
+        self.k.clear();
+        self.v.clear();
+        self.idx_raw.clear();
+        self.idx_pool.clear();
+    }
+
+    /// Positions cached so far.
+    pub fn positions(&self) -> usize {
+        self.k.len()
+    }
+}
+
+/// The Keel-managed attention-cache arena: one [`AttnCache`]
+/// slot per attention layer of an arch. Snapshot/restore is
+/// the prefix contract, as with the recurrent arena: KV
+/// state is append-only, so a prefix restore truncates the
+/// slots back to the snapshot's lengths — the state the
+/// engine's reset+replay path materializes, without the
+/// replay.
+#[derive(Debug, Clone)]
+pub struct AttnCacheArena {
+    pub layers: Vec<AttnCache>,
+}
+
+impl AttnCacheArena {
+    pub fn new(layers: usize) -> Self {
+        Self { layers: (0..layers).map(|_| AttnCache::new()).collect() }
+    }
+
+    pub fn reset(&mut self) {
+        for l in &mut self.layers {
+            l.reset();
+        }
+    }
+
+    /// Deep copy of every slot, for prefix reuse.
+    pub fn snapshot(&self) -> Vec<AttnCache> {
+        self.layers.clone()
+    }
+
+    /// Restore a snapshot taken from an arena with the same
+    /// slot count; a count disagreement is a loud error.
+    pub fn restore(&mut self, snap: &[AttnCache]) -> Result<(), KeelError> {
+        if snap.len() != self.layers.len() {
+            return Err(KeelError::ShapeMismatch(format!(
+                "attn arena restore: {} slots vs {} layers",
+                snap.len(),
+                self.layers.len()
+            )));
+        }
+        for (dst, src) in self.layers.iter_mut().zip(snap.iter()) {
+            dst.clone_from(src);
+        }
+        Ok(())
+    }
+}
+
+/// Weights for [`FullAttnProgram`], row-major f32: the fused
+/// q+gate projection ([q | gate] interleaved per head), the
+/// k/v projections, the per-head norm gammas, the output
+/// projection, and — for sparse archs — the indexer's
+/// weights.
+pub struct AttnWeights<'a> {
+    pub q: &'a [f32],
+    pub k: &'a [f32],
+    pub v: &'a [f32],
+    pub q_norm: &'a [f32],
+    pub k_norm: &'a [f32],
+    pub out: &'a [f32],
+    pub indexer: Option<IndexerWeights<'a>>,
+}
+
+/// The intermediates of one [`FullAttnProgram`] step,
+/// exposed because the block's differential gate compares at
+/// the surfaces where selection and gating happen (normed +
+/// roped q/k, the indexer scores, the keep set, the gated
+/// pre-projection vector), not just at the output.
+pub struct AttnIntermediates {
+    /// Normed + roped queries [heads * head_dim].
+    pub q: Vec<f32>,
+    /// Normed + roped keys of the current position [kv_heads * head_dim].
+    pub k: Vec<f32>,
+    /// Values of the current position [kv_heads * head_dim].
+    pub v: Vec<f32>,
+    /// The per-element output gate [heads * head_dim].
+    pub gate: Vec<f32>,
+    /// Indexer block scores in block order (sparse mode only).
+    pub scores: Option<Vec<f32>>,
+    /// Positions attended over, ascending.
+    pub keep: Vec<usize>,
+    /// Attention output after the sigmoid gate, before the
+    /// output projection [heads * head_dim].
+    pub mixed: Vec<f32>,
+    /// Block output [hidden].
+    pub out: Vec<f32>,
+}
+
+/// A full-attention block (one decode step): fused q+gate
+/// projection -> per-head RMS norm + partial NEOX rope on
+/// q/k -> KV cache append -> position selection (dense, or
+/// the lightning indexer's sparse keep set) -> grouped-query
+/// attention with a max-subtracted softmax -> per-element
+/// sigmoid output gate -> output projection. Parameterized
+/// by head geometry (heads, kv_heads, head_dim), rope width,
+/// eps, and the selection mode — the arch supplies them from
+/// its config; the KV/indexer state lives in the caller's
+/// [`AttnCache`] slot.
+#[derive(Debug, Clone, Copy)]
+pub struct FullAttnProgram {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub eps: f32,
+    pub selection: AttnSelection,
+}
+
+impl FullAttnProgram {
+    pub fn new(
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        eps: f32,
+        selection: AttnSelection,
+    ) -> Result<Self, KeelError> {
+        if heads == 0 {
+            return Err(KeelError::BadGroup(heads));
+        }
+        if kv_heads == 0 {
+            return Err(KeelError::BadGroup(kv_heads));
+        }
+        if heads % kv_heads != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "full attn: heads {heads} not divisible by kv_heads {kv_heads}"
+            )));
+        }
+        if head_dim == 0 {
+            return Err(KeelError::ShapeMismatch("full attn: head_dim must be >= 1".into()));
+        }
+        if rope_dim == 0 || rope_dim > head_dim || rope_dim % 2 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "full attn: rope_dim {rope_dim} must be even, >= 2 and <= head_dim {head_dim}"
+            )));
+        }
+        if eps <= 0.0 {
+            return Err(KeelError::BadEps(eps));
+        }
+        Ok(Self { heads, kv_heads, head_dim, rope_dim, eps, selection })
+    }
+
+    pub fn describe(&self) -> String {
+        let sel = match self.selection {
+            AttnSelection::Dense => "dense(all positions)",
+            AttnSelection::Sparse => "sparse(lightning indexer)",
+        };
+        format!(
+            "keel[full_attn]: f32_matvec(q|gate) -> rms_norm(eps={}) + rope_neox({}) -> kv append -> select[{sel}] -> gqa softmax -> sigmoid gate -> f32_matvec(out)",
+            self.eps, self.rope_dim
+        )
+    }
+
+    /// CPU reference: run one decode step at position `pos`.
+    /// `cache` is the layer's arena slot and must hold exactly
+    /// `pos` past positions on entry (the lockstep contract
+    /// the differential gate steps under); it is appended to
+    /// in place. Mirrors the f32 oracle's loop order exactly,
+    /// so the gate can demand bitwise agreement.
+    pub fn run_cpu(
+        &self,
+        x: &[f32],
+        w: &AttnWeights,
+        indexer: Option<&LightningIndexerProgram>,
+        inv_freq: &[f32],
+        cache: &mut AttnCache,
+        pos: usize,
+    ) -> Result<AttnIntermediates, KeelError> {
+        let (nh, nkv, hd) = (self.heads, self.kv_heads, self.head_dim);
+        let hidden = x.len();
+        if hidden == 0
+            || w.q.len() != nh * 2 * hd * hidden
+            || w.k.len() != nkv * hd * hidden
+            || w.v.len() != nkv * hd * hidden
+            || w.q_norm.len() != hd
+            || w.k_norm.len() != hd
+            || w.out.len() != hidden * nh * hd
+            || inv_freq.len() < self.rope_dim / 2
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "full attn: weights q {} k {} v {} q_norm {} k_norm {} out {} inv_freq {} vs heads {nh} kv_heads {nkv} head_dim {hd} hidden {hidden}",
+                w.q.len(),
+                w.k.len(),
+                w.v.len(),
+                w.q_norm.len(),
+                w.k_norm.len(),
+                w.out.len(),
+                inv_freq.len()
+            )));
+        }
+        if cache.positions() != pos {
+            return Err(KeelError::ShapeMismatch(format!(
+                "full attn: cache holds {} positions at step pos {pos} (lockstep contract)",
+                cache.positions()
+            )));
+        }
+
+        let qf = f32_matvec_program("attn_q_gate")
+            .run_cpu_f32(x, None, w.q, nh * 2 * hd, hidden)?;
+        let mut q = vec![0f32; nh * hd];
+        let mut gate = vec![0f32; nh * hd];
+        for h in 0..nh {
+            let src = &qf[h * 2 * hd..(h + 1) * 2 * hd];
+            q[h * hd..(h + 1) * hd].copy_from_slice(&src[..hd]);
+            gate[h * hd..(h + 1) * hd].copy_from_slice(&src[hd..]);
+        }
+        for h in 0..nh {
+            let n = keel_rms_norm(&q[h * hd..(h + 1) * hd], w.q_norm, self.eps);
+            q[h * hd..(h + 1) * hd].copy_from_slice(&n);
+            keel_rope_neox(&mut q[h * hd..(h + 1) * hd], pos, self.rope_dim, inv_freq);
+        }
+        let mut k = f32_matvec_program("attn_k").run_cpu_f32(x, None, w.k, nkv * hd, hidden)?;
+        for h in 0..nkv {
+            let n = keel_rms_norm(&k[h * hd..(h + 1) * hd], w.k_norm, self.eps);
+            k[h * hd..(h + 1) * hd].copy_from_slice(&n);
+            keel_rope_neox(&mut k[h * hd..(h + 1) * hd], pos, self.rope_dim, inv_freq);
+        }
+        let v = f32_matvec_program("attn_v").run_cpu_f32(x, None, w.v, nkv * hd, hidden)?;
+        cache.k.push(k.clone());
+        cache.v.push(v.clone());
+
+        let (scores, keep) = match self.selection {
+            AttnSelection::Dense => (None, (0..=pos).collect::<Vec<usize>>()),
+            AttnSelection::Sparse => {
+                let idx = indexer.ok_or(KeelError::MissingInput("indexer program"))?;
+                let iw = w.indexer.as_ref().ok_or(KeelError::MissingInput("indexer weights"))?;
+                if iw.k_proj.len() != idx.dim * hidden {
+                    return Err(KeelError::ShapeMismatch(format!(
+                        "full attn: indexer k_proj {} vs dim {} hidden {hidden}",
+                        iw.k_proj.len(),
+                        idx.dim
+                    )));
+                }
+                let raw = f32_matvec_program("indexer_k")
+                    .run_cpu_f32(x, None, iw.k_proj, idx.dim, hidden)?;
+                cache.idx_raw.push(raw);
+                if (pos + 1) % idx.block == 0 {
+                    let b = pos / idx.block;
+                    let rows: Vec<Vec<f32>> =
+                        cache.idx_raw[b * idx.block..(b + 1) * idx.block].to_vec();
+                    let pooled = idx.pool(&rows, b * idx.block, iw.k_norm, inv_freq)?;
+                    cache.idx_pool.push(pooled);
+                }
+                let qi = idx.query(x, iw, pos, inv_freq)?;
+                let scores = idx.scores(&qi, &cache.idx_pool)?;
+                let keep = idx.select(&scores, pos);
+                (Some(scores), keep)
+            }
+        };
+
+        let grp = nh / nkv;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut mixed = vec![0f32; nh * hd];
+        for h in 0..nh {
+            let kvh = h / grp;
+            let mut sc = Vec::with_capacity(keep.len());
+            let mut mx = f32::NEG_INFINITY;
+            for &t in &keep {
+                let kt = &cache.k[t][kvh * hd..(kvh + 1) * hd];
+                let mut dot = 0f32;
+                for i in 0..hd {
+                    dot += q[h * hd + i] * kt[i];
+                }
+                let s = dot * scale;
+                mx = mx.max(s);
+                sc.push(s);
+            }
+            let mut sum = 0f32;
+            for s in sc.iter_mut() {
+                *s = (*s - mx).exp();
+                sum += *s;
+            }
+            for (j, &t) in keep.iter().enumerate() {
+                let wgt = sc[j] / sum;
+                let vt = &cache.v[t][kvh * hd..(kvh + 1) * hd];
+                for i in 0..hd {
+                    mixed[h * hd + i] += wgt * vt[i];
+                }
+            }
+            for i in 0..hd {
+                mixed[h * hd + i] *= keel_sigmoid(gate[h * hd + i]);
+            }
+        }
+        let out = f32_matvec_program("attn_out")
+            .run_cpu_f32(&mixed, None, w.out, hidden, nh * hd)?;
+        Ok(AttnIntermediates { q, k, v, gate, scores, keep, mixed, out })
+    }
+}
+
+/// Weights for [`PleInjectProgram`], row-major f32: the key /
+/// value projections over the gathered per-layer embedding,
+/// the three grouped-norm gammas (key, query, conv), and the
+/// channel-major depthwise conv ([wide][kernel], tap-
+/// contiguous).
+pub struct PleWeights<'a> {
+    pub key: &'a [f32],
+    pub value: &'a [f32],
+    pub norm_key: &'a [f32],
+    pub norm_query: &'a [f32],
+    pub norm_conv: &'a [f32],
+    pub conv1d: &'a [f32],
+}
+
+/// The intermediates of one [`PleInjectProgram`] step: the
+/// gated vector and its conv correction are what the block
+/// adds to the wide residual, and both are gate surfaces.
+pub struct PleIntermediates {
+    /// Grouped-normed key projection [wide].
+    pub key: Vec<f32>,
+    /// Grouped-normed residual (the query) [wide].
+    pub query: Vec<f32>,
+    /// Value projection [hidden].
+    pub value: Vec<f32>,
+    /// The per-stream gated value, broadcast over streams [wide].
+    pub gated: Vec<f32>,
+    /// Grouped-normed gated vector (the conv's input) [wide].
+    pub normed: Vec<f32>,
+    /// The conv correction [wide].
+    pub conv: Vec<f32>,
+    /// The wide residual after the injection [wide].
+    pub res_out: Vec<f32>,
+}
+
+/// One PLE layer's conv history in the Keel arena: the past
+/// normed rows (oldest first) the dilated depthwise conv
+/// reads. The row count is managed by the program exactly as
+/// the oracle manages it (zero-padded to the history length
+/// on first use, then a rolling window).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PleConvState {
+    pub hist: Vec<Vec<f32>>,
+}
+
+impl PleConvState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Back to the empty history a fresh sequence starts from.
+    pub fn reset(&mut self) {
+        self.hist.clear();
+    }
+}
+
+/// A per-layer-embedding (PLE) injection block: the gathered
+/// embedding (host-side trigram-hash rows, dequantized — the
+/// gather is the host's, shared with the oracle) is projected
+/// to a key and a value; the key scores against the grouped-
+/// normed wide residual per stream through a signed-sqrt
+/// sigmoid gate; the gated value is grouped-normed and run
+/// through a depthwise causal conv (kernel `conv_kernel`,
+/// dilation `dilation`) over its own history; the residual
+/// gains gated + conv. Parameterized by hidden size, stream
+/// count, gathered-embedding width, conv kernel, dilation
+/// and eps — the arch supplies them from its config.
+#[derive(Debug, Clone, Copy)]
+pub struct PleInjectProgram {
+    pub hidden: usize,
+    pub streams: usize,
+    pub emb_width: usize,
+    pub conv_kernel: usize,
+    pub dilation: usize,
+    pub eps: f32,
+}
+
+impl PleInjectProgram {
+    pub fn new(
+        hidden: usize,
+        streams: usize,
+        emb_width: usize,
+        conv_kernel: usize,
+        dilation: usize,
+        eps: f32,
+    ) -> Result<Self, KeelError> {
+        if hidden == 0 {
+            return Err(KeelError::ShapeMismatch("ple inject: hidden must be >= 1".into()));
+        }
+        if streams == 0 {
+            return Err(KeelError::BadGroup(streams));
+        }
+        if emb_width == 0 {
+            return Err(KeelError::ShapeMismatch("ple inject: emb_width must be >= 1".into()));
+        }
+        if conv_kernel == 0 {
+            return Err(KeelError::ShapeMismatch("ple inject: conv_kernel must be >= 1".into()));
+        }
+        if dilation == 0 {
+            return Err(KeelError::ShapeMismatch("ple inject: dilation must be >= 1".into()));
+        }
+        if eps <= 0.0 {
+            return Err(KeelError::BadEps(eps));
+        }
+        Ok(Self { hidden, streams, emb_width, conv_kernel, dilation, eps })
+    }
+
+    /// Wide (all-streams) vector width.
+    pub fn wide(&self) -> usize {
+        self.hidden * self.streams
+    }
+
+    /// Conv history length in rows: (kernel - 1) * dilation.
+    pub fn hist_len(&self) -> usize {
+        (self.conv_kernel - 1) * self.dilation
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "keel[ple_inject]: grouped_norm(f32_matvec(key)) . grouped_norm(res) -> signed-sqrt sigmoid gate -> grouped_norm -> depthwise_conv(k={}, dil={}) + silu -> residual add",
+            self.conv_kernel, self.dilation
+        )
+    }
+
+    /// CPU reference: inject one position's gathered
+    /// embedding into the wide residual. `state` is the
+    /// layer's conv-history slot, updated in place. Mirrors
+    /// the f32 oracle's loop order exactly, so the gate can
+    /// demand bitwise agreement.
+    pub fn run_cpu(
+        &self,
+        emb: &[f32],
+        res: &[f32],
+        w: &PleWeights,
+        state: &mut PleConvState,
+    ) -> Result<PleIntermediates, KeelError> {
+        let (h, hc) = (self.hidden, self.streams);
+        let wide = self.wide();
+        if emb.len() != self.emb_width
+            || res.len() != wide
+            || w.key.len() != wide * self.emb_width
+            || w.value.len() != h * self.emb_width
+            || w.norm_key.len() != wide
+            || w.norm_query.len() != wide
+            || w.norm_conv.len() != wide
+            || w.conv1d.len() != wide * self.conv_kernel
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "ple inject: emb {} res {} key {} value {} norms {}/{}/{} conv {} vs hidden {h} streams {hc} emb_width {} kernel {}",
+                emb.len(),
+                res.len(),
+                w.key.len(),
+                w.value.len(),
+                w.norm_key.len(),
+                w.norm_query.len(),
+                w.norm_conv.len(),
+                w.conv1d.len(),
+                self.emb_width,
+                self.conv_kernel
+            )));
+        }
+        let norm_prog = grouped_norm_f32_program("ple_grouped_norm", self.eps, hc);
+        let key = norm_prog.run_cpu_norm(
+            &f32_matvec_program("ple_key")
+                .run_cpu_f32(emb, None, w.key, wide, self.emb_width)?,
+            Some(w.norm_key),
+        )?;
+        let query = norm_prog.run_cpu_norm(res, Some(w.norm_query))?;
+        let value =
+            f32_matvec_program("ple_value").run_cpu_f32(emb, None, w.value, h, self.emb_width)?;
+        // Per-stream gate from the key.query score: signed
+        // sqrt of the scaled dot, through a sigmoid.
+        let mut gated = vec![0f32; wide];
+        for s in 0..hc {
+            let mut dot = 0f32;
+            for i in 0..h {
+                dot += key[s * h + i] * query[s * h + i];
+            }
+            let sc = dot / (h as f32).sqrt();
+            let gate = keel_sigmoid(sc.signum() * sc.abs().max(1e-6).sqrt());
+            for i in 0..h {
+                gated[s * h + i] = value[i] * gate;
+            }
+        }
+        let normed = norm_prog.run_cpu_norm(&gated, Some(w.norm_conv))?;
+        // Depthwise causal conv over the normed history,
+        // kernel taps dilated by `dilation`.
+        let kern = self.conv_kernel;
+        let hist_len = self.hist_len();
+        if state.hist.len() < hist_len {
+            state.hist = vec![vec![0f32; wide]; hist_len];
+        }
+        let mut conv = vec![0f32; wide];
+        for c in 0..wide {
+            let mut acc = 0f32;
+            for k in 0..kern {
+                let lag = (kern - 1 - k) * self.dilation;
+                let src = if lag == 0 { normed[c] } else { state.hist[hist_len - lag][c] };
+                acc += w.conv1d[c * kern + k] * src;
+            }
+            conv[c] = keel_silu(acc);
+        }
+        state.hist.push(normed.clone());
+        state.hist.remove(0);
+        let mut res_out = res.to_vec();
+        for i in 0..wide {
+            res_out[i] += gated[i] + conv[i];
+        }
+        Ok(PleIntermediates { key, query, value, gated, normed, conv, res_out })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9883,5 +10681,287 @@ mod tests {
         let desc = prog.describe();
         assert!(desc.contains("delta_step_g") && desc.contains("pairing=tiled"));
         assert!(desc.contains("delta_gnorm_g") && desc.contains("gate=sigmoid"));
+    }
+
+    // ---- Stage 5: attention / indexer / PLE unit gates ----
+
+    fn attn_maxd(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+    }
+
+    /// Deterministic pseudo-random f32 vector in [-1, 1).
+    fn attn_synth(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((s >> 9) as f32 / (1u32 << 23) as f32) - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn indexer_select_ties_cap_and_tail() {
+        // block 2, top_k 4 positions -> budget 2 blocks.
+        let idx = LightningIndexerProgram::new(1, 4, 2, 2, 4, 1e-6).unwrap();
+        assert_eq!(idx.block_budget(), 2);
+        // Scores tie between blocks 0 and 1: the lower index
+        // ranks first; both fit the budget here.
+        let keep = idx.select(&[0.5, 0.5, 0.25], 6);
+        assert_eq!(keep, vec![0, 1, 2, 3, 6]);
+        // Budget binds: only the best block survives, plus tail.
+        let idx1 = LightningIndexerProgram::new(1, 4, 2, 2, 2, 1e-6).unwrap();
+        assert_eq!(idx1.select(&[0.1, 0.9, 0.5], 7), vec![2, 3, 6, 7]);
+        // No completed blocks: the tail is everything.
+        assert_eq!(idx.select(&[], 3), vec![0, 1, 2, 3]);
+        // Negative scores still rank (ReLU happens in scores(),
+        // not in select): the least-negative block wins.
+        assert_eq!(idx1.select(&[-3.0, -1.0], 4), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn indexer_pool_and_score_match_hand_math() {
+        // heads 1, dim 4, rope_dim 2, block 2.
+        let idx = LightningIndexerProgram::new(1, 4, 2, 2, 8, 1e-6).unwrap();
+        let gamma = vec![1.0f32; 4];
+        let inv_freq = vec![0.5f32, 0.25];
+        let rows = vec![vec![1.0, 2.0, 3.0, 4.0], vec![3.0, 2.0, 1.0, 0.0]];
+        let pooled = idx.pool(&rows, 0, &gamma, &inv_freq).unwrap();
+        // Mean row is [2,2,2,2]; rms norm of a constant vector
+        // with gamma 1 is [1,1,1,1] (up to eps); rope at pos 0
+        // is the identity.
+        assert!(attn_maxd(&pooled, &[1.0, 1.0, 1.0, 1.0]) < 1e-5, "pooled {pooled:?}");
+        // Score of the pooled key against itself: relu(4)/2 = 2.
+        let sc = idx.scores(&pooled, &[pooled.clone()]).unwrap();
+        assert!((sc[0] - 2.0).abs() < 1e-4, "score {}", sc[0]);
+        // A query orthogonal in the ReLU sense contributes 0.
+        let neg = vec![-1.0f32; 4];
+        let sc2 = idx.scores(&neg, &[pooled]).unwrap();
+        assert_eq!(sc2[0], 0.0);
+        // Pool rejects a short block loudly.
+        assert!(idx.pool(&rows[..1], 0, &gamma, &inv_freq).is_err());
+    }
+
+    #[test]
+    fn full_attn_dense_matches_naive_and_modes_differ() {
+        // hidden 8, heads 2, kv_heads 1, head_dim 4, rope_dim 4.
+        let (hidden, nh, nkv, hd) = (8usize, 2usize, 1usize, 4usize);
+        let eps = 1e-6f32;
+        let inv_freq: Vec<f32> =
+            (0..2).map(|i| 10000f32.powf(-2.0 * i as f32 / 4.0)).collect();
+        let (qw, kw, vw, qn, kn, ow) = (
+            attn_synth(nh * 2 * hd * hidden, 11),
+            attn_synth(nkv * hd * hidden, 22),
+            attn_synth(nkv * hd * hidden, 33),
+            attn_synth(hd, 44),
+            attn_synth(hd, 55),
+            attn_synth(hidden * nh * hd, 66),
+        );
+        let w = AttnWeights {
+            q: &qw,
+            k: &kw,
+            v: &vw,
+            q_norm: &qn,
+            k_norm: &kn,
+            out: &ow,
+            indexer: None,
+        };
+        let dense =
+            FullAttnProgram::new(nh, nkv, hd, 4, eps, AttnSelection::Dense).unwrap();
+        let mut cache = AttnCache::new();
+        let mut naive_k: Vec<Vec<f32>> = Vec::new();
+        let mut naive_v: Vec<Vec<f32>> = Vec::new();
+        for pos in 0..5usize {
+            let x = attn_synth(hidden, 100 + pos as u32);
+            let r = dense.run_cpu(&x, &w, None, &inv_freq, &mut cache, pos).unwrap();
+            assert_eq!(r.keep, (0..=pos).collect::<Vec<usize>>());
+            assert!(r.scores.is_none());
+            // Naive dense recomputation from the raw weights.
+            let mv = |wm: &[f32], rows: usize| -> Vec<f32> {
+                (0..rows)
+                    .map(|o| {
+                        let mut acc = 0f32;
+                        for i in 0..hidden {
+                            acc += wm[o * hidden + i] * x[i];
+                        }
+                        acc
+                    })
+                    .collect()
+            };
+            let qf = mv(&qw, nh * 2 * hd);
+            let mut q = vec![0f32; nh * hd];
+            let mut gate = vec![0f32; nh * hd];
+            for h in 0..nh {
+                q[h * hd..(h + 1) * hd].copy_from_slice(&qf[h * 2 * hd..h * 2 * hd + hd]);
+                gate[h * hd..(h + 1) * hd]
+                    .copy_from_slice(&qf[h * 2 * hd + hd..(h + 1) * 2 * hd]);
+            }
+            let nrm = |v: &[f32], g: &[f32]| -> Vec<f32> {
+                let ms = v.iter().map(|t| t * t).sum::<f32>() / v.len() as f32;
+                let inv = 1.0 / (ms + eps).sqrt();
+                v.iter().zip(g.iter()).map(|(t, gg)| t * inv * gg).collect()
+            };
+            for h in 0..nh {
+                let n = nrm(&q[h * hd..(h + 1) * hd], &qn);
+                q[h * hd..(h + 1) * hd].copy_from_slice(&n);
+                keel_rope_neox(&mut q[h * hd..(h + 1) * hd], pos, 4, &inv_freq);
+            }
+            let mut k = mv(&kw, nkv * hd);
+            for h in 0..nkv {
+                let n = nrm(&k[h * hd..(h + 1) * hd], &kn);
+                k[h * hd..(h + 1) * hd].copy_from_slice(&n);
+                keel_rope_neox(&mut k[h * hd..(h + 1) * hd], pos, 4, &inv_freq);
+            }
+            naive_k.push(k);
+            naive_v.push(mv(&vw, nkv * hd));
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut mixed = vec![0f32; nh * hd];
+            for h in 0..nh {
+                let mut sc: Vec<f32> = (0..=pos)
+                    .map(|t| {
+                        let mut dot = 0f32;
+                        for i in 0..hd {
+                            dot += q[h * hd + i] * naive_k[t][i];
+                        }
+                        dot * scale
+                    })
+                    .collect();
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0f32;
+                for s in sc.iter_mut() {
+                    *s = (*s - mx).exp();
+                    sum += *s;
+                }
+                for (j, t) in (0..=pos).enumerate() {
+                    let wgt = sc[j] / sum;
+                    for i in 0..hd {
+                        mixed[h * hd + i] += wgt * naive_v[t][i];
+                    }
+                }
+                for i in 0..hd {
+                    mixed[h * hd + i] *= keel_sigmoid(gate[h * hd + i]);
+                }
+            }
+            assert!(attn_maxd(&r.mixed, &mixed) < 1e-6, "mixed diff at pos {pos}");
+            // The program's out is the projection of its mixed.
+            let proj = f32_matvec_program("attn_out_check")
+                .run_cpu_f32(&r.mixed, None, &ow, hidden, nh * hd)
+                .unwrap();
+            assert!(attn_maxd(&r.out, &proj) < 1e-6);
+            assert_eq!(cache.positions(), pos + 1);
+        }
+        // Validation: bad geometry is loud.
+        assert!(FullAttnProgram::new(3, 2, 4, 4, eps, AttnSelection::Dense).is_err());
+        assert!(FullAttnProgram::new(2, 1, 4, 6, eps, AttnSelection::Dense).is_err());
+        assert!(FullAttnProgram::new(2, 1, 4, 4, 0.0, AttnSelection::Dense).is_err());
+        // The lockstep contract is loud too.
+        let x = attn_synth(hidden, 7);
+        let mut fresh = AttnCache::new();
+        assert!(dense.run_cpu(&x, &w, None, &inv_freq, &mut fresh, 3).is_err());
+    }
+
+    #[test]
+    fn ple_inject_matches_unfused_composition() {
+        // hidden 4, streams 2, emb 6, kernel 3, dilation 2.
+        let (h, hc, emb_w, kern, dil) = (4usize, 2usize, 6usize, 3usize, 2usize);
+        let wide = h * hc;
+        let eps = 1e-6f32;
+        let prog = PleInjectProgram::new(h, hc, emb_w, kern, dil, eps).unwrap();
+        assert_eq!(prog.hist_len(), 4);
+        let (kw, vw, nk, nq, nc, cw) = (
+            attn_synth(wide * emb_w, 201),
+            attn_synth(h * emb_w, 202),
+            attn_synth(wide, 203),
+            attn_synth(wide, 204),
+            attn_synth(wide, 205),
+            attn_synth(wide * kern, 206),
+        );
+        let w = PleWeights {
+            key: &kw,
+            value: &vw,
+            norm_key: &nk,
+            norm_query: &nq,
+            norm_conv: &nc,
+            conv1d: &cw,
+        };
+        let mut state = PleConvState::new();
+        let mut hist: Vec<Vec<f32>> = Vec::new();
+        for step in 0..4usize {
+            let emb = attn_synth(emb_w, 300 + step as u32);
+            let res = attn_synth(wide, 400 + step as u32);
+            let r = prog.run_cpu(&emb, &res, &w, &mut state).unwrap();
+            // Unfused composition from the same formulas.
+            let mv = |wm: &[f32], inp: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+                (0..rows)
+                    .map(|o| {
+                        let mut acc = 0f32;
+                        for i in 0..cols {
+                            acc += wm[o * cols + i] * inp[i];
+                        }
+                        acc
+                    })
+                    .collect()
+            };
+            let gn = |v: &[f32], g: &[f32]| -> Vec<f32> {
+                let mut out = vec![0f32; wide];
+                for s in 0..hc {
+                    let seg = &v[s * h..(s + 1) * h];
+                    let ms = seg.iter().map(|t| t * t).sum::<f32>() / h as f32;
+                    let inv = 1.0 / (ms + eps).sqrt();
+                    for i in 0..h {
+                        out[s * h + i] = seg[i] * inv * g[s * h + i];
+                    }
+                }
+                out
+            };
+            let key = gn(&mv(&kw, &emb, wide, emb_w), &nk);
+            let query = gn(&res, &nq);
+            let value = mv(&vw, &emb, h, emb_w);
+            let mut gated = vec![0f32; wide];
+            for s in 0..hc {
+                let mut dot = 0f32;
+                for i in 0..h {
+                    dot += key[s * h + i] * query[s * h + i];
+                }
+                let sc = dot / (h as f32).sqrt();
+                let gate = keel_sigmoid(sc.signum() * sc.abs().max(1e-6).sqrt());
+                for i in 0..h {
+                    gated[s * h + i] = value[i] * gate;
+                }
+            }
+            let normed = gn(&gated, &nc);
+            let hist_len = (kern - 1) * dil;
+            if hist.len() < hist_len {
+                hist = vec![vec![0f32; wide]; hist_len];
+            }
+            let mut conv = vec![0f32; wide];
+            for c in 0..wide {
+                let mut acc = 0f32;
+                for k in 0..kern {
+                    let lag = (kern - 1 - k) * dil;
+                    let src = if lag == 0 { normed[c] } else { hist[hist_len - lag][c] };
+                    acc += cw[c * kern + k] * src;
+                }
+                conv[c] = keel_silu(acc);
+            }
+            hist.push(normed.clone());
+            hist.remove(0);
+            let mut res_out = res.clone();
+            for i in 0..wide {
+                res_out[i] += gated[i] + conv[i];
+            }
+            assert!(attn_maxd(&r.key, &key) < 1e-6, "key step {step}");
+            assert!(attn_maxd(&r.gated, &gated) < 1e-6, "gated step {step}");
+            assert!(attn_maxd(&r.conv, &conv) < 1e-6, "conv step {step}");
+            assert!(attn_maxd(&r.res_out, &res_out) < 1e-6, "res step {step}");
+            assert_eq!(state.hist.len(), hist_len);
+        }
+        // Validation + shape loudness.
+        assert!(PleInjectProgram::new(0, 2, 6, 3, 2, eps).is_err());
+        assert!(PleInjectProgram::new(4, 2, 6, 3, 0, eps).is_err());
+        let bad = PleWeights { key: &kw[..4], ..w };
+        let mut st = PleConvState::new();
+        assert!(prog.run_cpu(&attn_synth(emb_w, 1), &attn_synth(wide, 2), &bad, &mut st).is_err());
     }
 }

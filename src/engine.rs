@@ -120,7 +120,7 @@ impl UnderkeelEngine {
                     format!(
                         "{}\n{}",
                         crate::qwen4::admission_message(&plan),
-                        crate::qwen4_metal::stage4_refusal(&plan)
+                        crate::qwen4_metal::stage5_refusal(&plan)
                     ),
                 ));
             }
