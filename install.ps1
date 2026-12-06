@@ -2,7 +2,7 @@
 #
 #   irm https://raw.githubusercontent.com/CloudCorpRecords/underkeel/main/install.ps1 | iex
 #
-# Downloads the pinned v0.3.0 Windows x64 CUDA binary from GitHub Releases,
+# Downloads the pinned v0.4.0 Windows x64 CUDA binary from GitHub Releases,
 # verifies it against the release SHA256SUMS file, and installs it as
 # underkeel.exe under %LOCALAPPDATA%\Underkeel\bin (added to your user PATH).
 # Fails closed: a missing checksum entry or a checksum mismatch aborts the
@@ -12,13 +12,13 @@
 # (the CUDA runtime is loaded dynamically from nvcuda.dll).
 #
 # Overrides:
-#   $env:UNDERKEEL_VERSION       release version to install (default: 0.3.0)
+#   $env:UNDERKEEL_VERSION       release version to install (default: 0.4.0)
 #   $env:UNDERKEEL_INSTALL_DIR   install location
 
 $ErrorActionPreference = 'Stop'
 
 $Repo    = 'CloudCorpRecords/underkeel'
-$Version = if ($env:UNDERKEEL_VERSION) { $env:UNDERKEEL_VERSION } else { '0.3.0' }
+$Version = if ($env:UNDERKEEL_VERSION) { $env:UNDERKEEL_VERSION } else { '0.4.0' }
 $Asset   = "underkeel-$Version-windows-x64-cuda.exe"
 $Base    = "https://github.com/$Repo/releases/download/v$Version"
 
