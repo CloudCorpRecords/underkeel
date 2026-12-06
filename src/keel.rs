@@ -7439,6 +7439,295 @@ impl StreamEmbedProgram {
     }
 }
 
+// ---------------------------------------------------------------------------
+// MoE block ops: composites over KernelPrograms.
+//
+// A mixture-of-experts block is not a linear pipeline either: it
+// routes (one matvec + a softmax over ALL experts + a top-k
+// selection), fans out to per-expert gate/up/down chains, joins
+// with renormalized weights, and — in the archs that carry one —
+// adds a shared expert under a scalar sigmoid gate of its own.
+// Those pieces land here as general epilogues plus one
+// parameterized block op. The block's parameters are the arch's
+// config (expert count, top-k, expert widths, the renorm weight
+// floor); the weight layout (stacked per-expert slabs) is the
+// GGUF convention every MoE arch in the tree already uses.
+// ---------------------------------------------------------------------------
+
+/// Softmax over the full vector: max-subtracted, sequential-sum
+/// normalization — the router epilogue every softmax-gated MoE
+/// arch shares (score all experts first, select after).
+pub fn softmax_all(x: &[f32]) -> Result<Vec<f32>, KeelError> {
+    if x.is_empty() {
+        return Err(KeelError::ShapeMismatch("softmax_all: empty input".into()));
+    }
+    let mx = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut out: Vec<f32> = x.iter().map(|v| (v - mx).exp()).collect();
+    let s: f32 = out.iter().sum();
+    for v in out.iter_mut() {
+        *v /= s;
+    }
+    Ok(out)
+}
+
+/// Top-k selection + renormalization over router probabilities:
+/// experts are ordered by descending probability with ties broken
+/// by the lower expert index (a total order, so the selection is
+/// deterministic on any platform), the selected mass is summed
+/// and clamped below at `weight_floor`, and each selected weight
+/// is `p / clamped_sum`. Returns (selected indices in selection
+/// order, renormalized weights in the same order).
+pub fn topk_renorm(
+    probs: &[f32],
+    k: usize,
+    weight_floor: f32,
+) -> Result<(Vec<usize>, Vec<f32>), KeelError> {
+    if k == 0 || k > probs.len() {
+        return Err(KeelError::ShapeMismatch(format!(
+            "topk_renorm: k {k} over {} experts",
+            probs.len()
+        )));
+    }
+    if !(weight_floor > 0.0) || weight_floor > 1.0 {
+        return Err(KeelError::ShapeMismatch(format!(
+            "topk_renorm: weight floor {weight_floor} outside (0, 1]"
+        )));
+    }
+    let mut order: Vec<usize> = (0..probs.len()).collect();
+    order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap().then(a.cmp(&b)));
+    let sel = &order[..k];
+    let wsum: f32 = sel.iter().map(|&e| probs[e]).sum::<f32>().max(weight_floor);
+    let weights: Vec<f32> = sel.iter().map(|&e| probs[e] / wsum).collect();
+    Ok((sel.to_vec(), weights))
+}
+
+/// The shared-expert gate epilogue: a scalar `sigmoid(w . x)` —
+/// one learned gate vector read against the block input, scaling
+/// the whole shared expert's contribution.
+pub fn shared_gate_epilogue(gate_inp: &[f32], x: &[f32]) -> Result<f32, KeelError> {
+    if gate_inp.len() != x.len() || x.is_empty() {
+        return Err(KeelError::ShapeMismatch(format!(
+            "shared_gate: gate len {} vs x len {}",
+            gate_inp.len(),
+            x.len()
+        )));
+    }
+    let dot: f32 = gate_inp.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+    Ok(keel_sigmoid(dot))
+}
+
+/// Weights for [`MoeBlockProgram`], row-major f32. The routed
+/// experts are stacked slabs: `gate_exps` / `up_exps` are
+/// [expert][expert_ff][hidden], `down_exps` is
+/// [expert][hidden][expert_ff]. The shared expert is a single
+/// gate/up/down triple plus its gate vector; the four shared
+/// slices are all-or-none and must agree with the program's
+/// configuration.
+pub struct MoeWeights<'a> {
+    pub router: &'a [f32],
+    pub gate_exps: &'a [f32],
+    pub up_exps: &'a [f32],
+    pub down_exps: &'a [f32],
+    pub gate_shexp: Option<&'a [f32]>,
+    pub up_shexp: Option<&'a [f32]>,
+    pub down_shexp: Option<&'a [f32]>,
+    pub gate_inp_shexp: Option<&'a [f32]>,
+}
+
+/// A mixture-of-experts block: router matvec -> softmax over all
+/// experts -> top-k renorm (floor-clamped) -> per-expert
+/// gate/up/down chains (silu(gate)*up activation) joined under
+/// the renormalized weights -> optional shared expert under its
+/// scalar sigmoid gate. Parameterized by expert count, top-k,
+/// expert feed-forward width, the optional shared width, and the
+/// renorm weight floor — the arch supplies them from its config.
+#[derive(Debug, Clone, Copy)]
+pub struct MoeBlockProgram {
+    pub experts: usize,
+    pub top_k: usize,
+    pub expert_ff: usize,
+    pub shared_ff: Option<usize>,
+    pub renorm_floor: f32,
+}
+
+impl MoeBlockProgram {
+    pub fn new(
+        experts: usize,
+        top_k: usize,
+        expert_ff: usize,
+        shared_ff: Option<usize>,
+        renorm_floor: f32,
+    ) -> Result<Self, KeelError> {
+        if experts == 0 {
+            return Err(KeelError::BadGroup(experts));
+        }
+        if top_k == 0 || top_k > experts {
+            return Err(KeelError::ShapeMismatch(format!(
+                "moe block: top_k {top_k} over {experts} experts"
+            )));
+        }
+        if expert_ff == 0 {
+            return Err(KeelError::ShapeMismatch(
+                "moe block: expert_ff must be >= 1".into(),
+            ));
+        }
+        if let Some(sff) = shared_ff {
+            if sff == 0 {
+                return Err(KeelError::ShapeMismatch(
+                    "moe block: shared_ff must be >= 1 when present".into(),
+                ));
+            }
+        }
+        if !(renorm_floor > 0.0) || renorm_floor > 1.0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "moe block: renorm floor {renorm_floor} outside (0, 1]"
+            )));
+        }
+        Ok(Self { experts, top_k, expert_ff, shared_ff, renorm_floor })
+    }
+
+    pub fn describe(&self) -> String {
+        match self.shared_ff {
+            Some(sff) => format!(
+                "keel[moe_block]: f32_matvec -> softmax_all -> topk_renorm(k={}, floor={}) -> grouped expert chains (ff={}) + shared expert (ff={sff}) under shared_gate_epilogue",
+                self.top_k, self.renorm_floor, self.expert_ff
+            ),
+            None => format!(
+                "keel[moe_block]: f32_matvec -> softmax_all -> topk_renorm(k={}, floor={}) -> grouped expert chains (ff={})",
+                self.top_k, self.renorm_floor, self.expert_ff
+            ),
+        }
+    }
+
+    /// The routing half of the block, exposed separately because
+    /// selection agreement is a gate of its own (and the device
+    /// wiring reuses it ahead of the grouped expert GEMM):
+    /// returns (selected expert ids in selection order,
+    /// renormalized weights, full router probabilities).
+    pub fn route(
+        &self,
+        x: &[f32],
+        router_w: &[f32],
+    ) -> Result<(Vec<usize>, Vec<f32>, Vec<f32>), KeelError> {
+        let hidden = x.len();
+        if hidden == 0 || router_w.len() != self.experts * hidden {
+            return Err(KeelError::ShapeMismatch(format!(
+                "moe route: router len {} vs {} experts x hidden {hidden}",
+                router_w.len(),
+                self.experts
+            )));
+        }
+        let logits =
+            f32_matvec_program("moe_router").run_cpu_f32(x, None, router_w, self.experts, hidden)?;
+        let probs = softmax_all(&logits)?;
+        let (sel, weights) = topk_renorm(&probs, self.top_k, self.renorm_floor)?;
+        Ok((sel, weights, probs))
+    }
+
+    /// CPU reference: run the whole block over one input vector.
+    /// The per-expert chains run through the substrate's dense
+    /// f32 matvec program — the same program class the device
+    /// grouped path lowers — so the differential gate for this
+    /// op is the same machinery as every other Keel program.
+    pub fn run_cpu(&self, x: &[f32], w: &MoeWeights) -> Result<Vec<f32>, KeelError> {
+        let hidden = x.len();
+        let (ne, eff) = (self.experts, self.expert_ff);
+        if hidden == 0 {
+            return Err(KeelError::ShapeMismatch("moe block: empty input".into()));
+        }
+        if w.gate_exps.len() != ne * eff * hidden
+            || w.up_exps.len() != ne * eff * hidden
+            || w.down_exps.len() != ne * hidden * eff
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "moe block: expert slabs gate {} up {} down {} vs {ne} experts x ff {eff} x hidden {hidden}",
+                w.gate_exps.len(),
+                w.up_exps.len(),
+                w.down_exps.len()
+            )));
+        }
+        let shared = match (
+            self.shared_ff,
+            w.gate_shexp,
+            w.up_shexp,
+            w.down_shexp,
+            w.gate_inp_shexp,
+        ) {
+            (Some(sff), Some(g), Some(u), Some(d), Some(gi)) => {
+                if g.len() != sff * hidden
+                    || u.len() != sff * hidden
+                    || d.len() != hidden * sff
+                    || gi.len() != hidden
+                {
+                    return Err(KeelError::ShapeMismatch(format!(
+                        "moe block: shared slabs gate {} up {} down {} gate_inp {} vs shared ff {sff} x hidden {hidden}",
+                        g.len(),
+                        u.len(),
+                        d.len(),
+                        gi.len()
+                    )));
+                }
+                Some((sff, g, u, d, gi))
+            }
+            (Some(_), ..) => {
+                return Err(KeelError::MissingInput(
+                    "shared expert weights (program configures a shared expert)",
+                ))
+            }
+            (None, None, None, None, None) => None,
+            (None, ..) => {
+                return Err(KeelError::ShapeMismatch(
+                    "moe block: shared weights supplied but no shared expert configured".into(),
+                ))
+            }
+        };
+        let (sel, weights, _probs) = self.route(x, w.router)?;
+        let prog = f32_matvec_program("moe_expert");
+        let mut out = vec![0f32; hidden];
+        for (idx, &e) in sel.iter().enumerate() {
+            let g = prog.run_cpu_f32(
+                x,
+                None,
+                &w.gate_exps[e * eff * hidden..(e + 1) * eff * hidden],
+                eff,
+                hidden,
+            )?;
+            let u = prog.run_cpu_f32(
+                x,
+                None,
+                &w.up_exps[e * eff * hidden..(e + 1) * eff * hidden],
+                eff,
+                hidden,
+            )?;
+            let act: Vec<f32> =
+                g.iter().zip(u.iter()).map(|(gv, uv)| keel_silu(*gv) * uv).collect();
+            let d = prog.run_cpu_f32(
+                &act,
+                None,
+                &w.down_exps[e * hidden * eff..(e + 1) * hidden * eff],
+                hidden,
+                eff,
+            )?;
+            for i in 0..hidden {
+                out[i] += weights[idx] * d[i];
+            }
+        }
+        if let Some((sff, gw, uw, dw, gi)) = shared {
+            let sp = f32_matvec_program("moe_shared");
+            let g = sp.run_cpu_f32(x, None, gw, sff, hidden)?;
+            let u = sp.run_cpu_f32(x, None, uw, sff, hidden)?;
+            let act: Vec<f32> =
+                g.iter().zip(u.iter()).map(|(gv, uv)| keel_silu(*gv) * uv).collect();
+            let d = sp.run_cpu_f32(&act, None, dw, hidden, sff)?;
+            let sg = shared_gate_epilogue(gi, x)?;
+            for i in 0..hidden {
+                out[i] += sg * d[i];
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8700,5 +8989,172 @@ mod tests {
             assert_eq!(&emb[s * seg..(s + 1) * seg], &table[3 * seg..4 * seg]);
         }
         assert!(StreamEmbedProgram::new(streams).unwrap().run_cpu(&table, seg, 5).is_err());
+    }
+
+    #[test]
+    fn moe_block_matches_unfused_composition() {
+        let (hidden, ne, k, eff, sff) = (6usize, 5usize, 2usize, 4usize, 3usize);
+        let floor = 6.103515625e-5f32;
+        let x = det_vec(hidden, 0x1111);
+        let router = det_vec(ne * hidden, 0x2222);
+        let gate_exps = det_vec(ne * eff * hidden, 0x3333);
+        let up_exps = det_vec(ne * eff * hidden, 0x4444);
+        let down_exps = det_vec(ne * hidden * eff, 0x5555);
+        let gate_sh = det_vec(sff * hidden, 0x6666);
+        let up_sh = det_vec(sff * hidden, 0x7777);
+        let down_sh = det_vec(hidden * sff, 0x8888);
+        let gate_inp = det_vec(hidden, 0x9999);
+        let prog = MoeBlockProgram::new(ne, k, eff, Some(sff), floor).unwrap();
+        assert!(prog.describe().contains("moe_block"));
+        let got = prog
+            .run_cpu(
+                &x,
+                &MoeWeights {
+                    router: &router,
+                    gate_exps: &gate_exps,
+                    up_exps: &up_exps,
+                    down_exps: &down_exps,
+                    gate_shexp: Some(&gate_sh),
+                    up_shexp: Some(&up_sh),
+                    down_shexp: Some(&down_sh),
+                    gate_inp_shexp: Some(&gate_inp),
+                },
+            )
+            .unwrap();
+        // Independent unfused composition of the same math.
+        let mv = |w: &[f32], v: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+            (0..rows)
+                .map(|r| (0..cols).map(|c| w[r * cols + c] * v[c]).sum::<f32>())
+                .collect()
+        };
+        let logits = mv(&router, &x, ne, hidden);
+        let probs = softmax_all(&logits).unwrap();
+        let (sel, wts) = topk_renorm(&probs, k, floor).unwrap();
+        let mut want = vec![0f32; hidden];
+        for (idx, &e) in sel.iter().enumerate() {
+            let g = mv(&gate_exps[e * eff * hidden..(e + 1) * eff * hidden], &x, eff, hidden);
+            let u = mv(&up_exps[e * eff * hidden..(e + 1) * eff * hidden], &x, eff, hidden);
+            let act: Vec<f32> = g.iter().zip(u.iter()).map(|(a, b)| keel_silu(*a) * b).collect();
+            let d = mv(&down_exps[e * hidden * eff..(e + 1) * hidden * eff], &act, hidden, eff);
+            for i in 0..hidden {
+                want[i] += wts[idx] * d[i];
+            }
+        }
+        let g = mv(&gate_sh, &x, sff, hidden);
+        let u = mv(&up_sh, &x, sff, hidden);
+        let act: Vec<f32> = g.iter().zip(u.iter()).map(|(a, b)| keel_silu(*a) * b).collect();
+        let d = mv(&down_sh, &act, hidden, sff);
+        let sg = shared_gate_epilogue(&gate_inp, &x).unwrap();
+        for i in 0..hidden {
+            want[i] += sg * d[i];
+        }
+        let maxd = got.iter().zip(want.iter()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(maxd < 1e-6, "moe block vs unfused: {maxd}");
+        // route() agrees with the composition's routing.
+        let (rsel, rwts, rprobs) = prog.route(&x, &router).unwrap();
+        assert_eq!(rsel, sel);
+        assert_eq!(rwts, wts);
+        assert_eq!(rprobs, probs);
+    }
+
+    #[test]
+    fn moe_route_ties_break_by_index() {
+        // Experts 0 and 1 share a router row, so their
+        // probabilities are bitwise equal; the total order must
+        // select the lower indices first, and the renorm splits
+        // the selected mass evenly.
+        let (ne, k) = (4usize, 2usize);
+        let x = vec![0.5f32, -0.25, 1.0];
+        let row = [0.3f32, 0.9, -0.6];
+        let mut router = Vec::new();
+        router.extend_from_slice(&row);
+        router.extend_from_slice(&row);
+        router.extend_from_slice(&[-3.0, 0.0, 0.0]);
+        router.extend_from_slice(&[-4.0, 0.0, 0.0]);
+        let prog = MoeBlockProgram::new(ne, k, 2, None, 6.103515625e-5).unwrap();
+        let (sel, wts, probs) = prog.route(&x, &router).unwrap();
+        assert_eq!(probs[0], probs[1]);
+        assert_eq!(sel, vec![0, 1]);
+        assert!((wts[0] - 0.5).abs() < 1e-6 && (wts[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn moe_renorm_floor_clamps_tiny_selected_mass() {
+        // Near-uniform routing over 100k experts: the top-4 mass
+        // (4e-5) sits below the 2^-14 floor, so the renorm must
+        // divide by the floor, not the true sum.
+        let (hidden, ne, k) = (2usize, 100_000usize, 4usize);
+        let floor = 6.103515625e-5f32;
+        let router = vec![0f32; ne * hidden];
+        let x = vec![0.25f32, -0.5];
+        let prog = MoeBlockProgram::new(ne, k, 1, None, floor).unwrap();
+        let (sel, wts, probs) = prog.route(&x, &router).unwrap();
+        assert_eq!(sel, vec![0, 1, 2, 3]);
+        assert!((probs[0] - 1e-5).abs() < 1e-9);
+        let want = 1e-5f32 / floor;
+        for w in &wts {
+            assert!((w - want).abs() < 1e-6, "weight {w} vs floor-clamped {want}");
+        }
+        // Without the clamp the weights would each be 0.25.
+        assert!((wts[0] - 0.25).abs() > 0.05);
+    }
+
+    #[test]
+    fn moe_block_rejects_bad_configs_and_weight_mismatches() {
+        let floor = 6.103515625e-5f32;
+        assert!(MoeBlockProgram::new(0, 1, 2, None, floor).is_err());
+        assert!(MoeBlockProgram::new(4, 0, 2, None, floor).is_err());
+        assert!(MoeBlockProgram::new(4, 5, 2, None, floor).is_err());
+        assert!(MoeBlockProgram::new(4, 2, 0, None, floor).is_err());
+        assert!(MoeBlockProgram::new(4, 2, 2, Some(0), floor).is_err());
+        assert!(MoeBlockProgram::new(4, 2, 2, None, 0.0).is_err());
+        assert!(MoeBlockProgram::new(4, 2, 2, None, 1.5).is_err());
+        let (hidden, ne, eff) = (2usize, 2usize, 2usize);
+        let x = vec![0.5f32, 0.25];
+        let router = det_vec(ne * hidden, 0x1111);
+        let gate = det_vec(ne * eff * hidden, 0x2222);
+        let up = det_vec(ne * eff * hidden, 0x3333);
+        let down = det_vec(ne * hidden * eff, 0x4444);
+        let base = MoeWeights {
+            router: &router,
+            gate_exps: &gate,
+            up_exps: &up,
+            down_exps: &down,
+            gate_shexp: None,
+            up_shexp: None,
+            down_shexp: None,
+            gate_inp_shexp: None,
+        };
+        // No shared expert configured or supplied: runs.
+        let plain = MoeBlockProgram::new(ne, 1, eff, None, floor).unwrap();
+        assert_eq!(plain.run_cpu(&x, &base).unwrap().len(), hidden);
+        // Configured but not supplied: named missing input.
+        let with_shared = MoeBlockProgram::new(ne, 1, eff, Some(2), floor).unwrap();
+        assert!(matches!(with_shared.run_cpu(&x, &base), Err(KeelError::MissingInput(_))));
+        // Supplied but not configured: shape disagreement, loud.
+        let sh = det_vec(2 * hidden, 0x5555);
+        let shd = det_vec(hidden * 2, 0x6666);
+        let gi = det_vec(hidden, 0x7777);
+        let supplied = MoeWeights {
+            router: &router,
+            gate_exps: &gate,
+            up_exps: &up,
+            down_exps: &down,
+            gate_shexp: Some(&sh),
+            up_shexp: Some(&sh),
+            down_shexp: Some(&shd),
+            gate_inp_shexp: Some(&gi),
+        };
+        assert!(plain.run_cpu(&x, &supplied).is_err());
+        // And the fully supplied shared configuration runs.
+        assert_eq!(with_shared.run_cpu(&x, &supplied).unwrap().len(), hidden);
+        // Truncated expert slab: shape error.
+        let short = MoeWeights { gate_exps: &gate[..4], ..supplied };
+        assert!(with_shared.run_cpu(&x, &short).is_err());
+        // Epilogue guards.
+        assert!(topk_renorm(&[0.5, 0.5], 3, floor).is_err());
+        assert!(topk_renorm(&[0.5, 0.5], 1, 0.0).is_err());
+        assert!(shared_gate_epilogue(&[1.0], &[1.0, 2.0]).is_err());
+        assert!(softmax_all(&[]).is_err());
     }
 }

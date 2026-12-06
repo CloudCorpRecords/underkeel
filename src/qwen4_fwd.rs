@@ -360,6 +360,23 @@ pub struct HcTrace {
     pub res_out: Option<Vec<f32>>,
 }
 
+/// One captured MoE block call (Q4-D stage capture): the block
+/// input (the FFN site's mixed vector), the router's selected
+/// expert ids in selection order, the renormalized weights they
+/// were joined with, the shared expert's scalar gate, and the
+/// block output. Captured only when `Qwen4Model::moe_trace_hook`
+/// is set; the hook is a diagnostic surface for differential
+/// gates and changes no math.
+#[derive(Debug, Clone)]
+pub struct MoeTrace {
+    pub layer: usize,
+    pub input: Vec<f32>,
+    pub selected: Vec<usize>,
+    pub weights: Vec<f32>,
+    pub shared_gate: f32,
+    pub out: Vec<f32>,
+}
+
 // ---------------------------------------------------------------------------
 // the model
 // ---------------------------------------------------------------------------
@@ -386,6 +403,9 @@ pub struct Qwen4Model {
     /// one [`HcTrace`] per hyper-connection call (attn mix+combine,
     /// ffn mix+combine, head mix) of every forward_token call.
     pub hc_trace_hook: Option<Vec<HcTrace>>,
+    /// Test/diagnostic hook (Q4-D stage capture): when set, receives
+    /// one [`MoeTrace`] per MoE block call of every forward_token call.
+    pub moe_trace_hook: Option<Vec<MoeTrace>>,
     logits: Vec<f32>,
     /// Bytes of weight data materialized at load (excludes the PLE table).
     pub loaded_weight_bytes: usize,
@@ -569,6 +589,7 @@ impl Qwen4Model {
             state,
             trace_hook: None,
             hc_trace_hook: None,
+            moe_trace_hook: None,
             logits: Vec::new(),
             loaded_weight_bytes: loaded,
         })
@@ -980,7 +1001,7 @@ impl Qwen4Model {
 
     // ---- MoE + shared expert (one token) ----
 
-    fn moe(&self, il: usize, cur: &[f32]) -> Vec<f32> {
+    fn moe(&mut self, il: usize, cur: &[f32]) -> Vec<f32> {
         let cfg = &self.cfg;
         let mw = &self.w.layers[il].moe;
         let (h, ne, eff, sff) = (cfg.hidden, cfg.expert_count, cfg.expert_ff, cfg.shared_expert_ff);
@@ -990,9 +1011,15 @@ impl Qwen4Model {
         order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap().then(a.cmp(&b)));
         let sel = &order[..cfg.expert_used];
         let wsum: f32 = sel.iter().map(|&e| probs[e]).sum::<f32>().max(6.103515625e-5);
+        let cap = self.moe_trace_hook.is_some();
+        let (mut cap_sel, mut cap_w): (Vec<usize>, Vec<f32>) = (Vec::new(), Vec::new());
         let mut out = vec![0f32; h];
         for &e in sel {
             let wgt = probs[e] / wsum;
+            if cap {
+                cap_sel.push(e);
+                cap_w.push(wgt);
+            }
             let g = matvec(&mw.gate_exps[e * eff * h..(e + 1) * eff * h], cur, eff, h);
             let u = matvec(&mw.up_exps[e * eff * h..(e + 1) * eff * h], cur, eff, h);
             let act: Vec<f32> = g.iter().zip(u.iter()).map(|(gv, uv)| silu(*gv) * uv).collect();
@@ -1009,6 +1036,18 @@ impl Qwen4Model {
         let sg = sigmoid(mw.gate_inp_shexp.iter().zip(cur.iter()).map(|(a, b)| a * b).sum::<f32>());
         for i in 0..h {
             out[i] += sg * d[i];
+        }
+        if cap {
+            if let Some(hook) = &mut self.moe_trace_hook {
+                hook.push(MoeTrace {
+                    layer: il,
+                    input: cur.to_vec(),
+                    selected: cap_sel,
+                    weights: cap_w,
+                    shared_gate: sg,
+                    out: out.clone(),
+                });
+            }
         }
         out
     }

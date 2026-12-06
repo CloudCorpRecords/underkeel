@@ -13,18 +13,25 @@
 //!   accounted here so the byte budget is proven before any
 //!   kernel work starts. Load returns a named refusal — the path
 //!   is never silently half-wired.
-//! - Stage 2 (this code): the hyper-connection mix/combine,
+//! - Stage 2: the hyper-connection mix/combine,
 //!   stream-seeded embedding, and the output head land as Keel
 //!   programs (`crate::keel` graph ops), driven from an arch
 //!   descriptor — the model-specific numbers live in
 //!   [`HcDescriptor`], the ops are general substrate. Gated by a
 //!   block-level differential against the CPU driver on the
 //!   fixture (see the tests).
-//! - Later stages add, in order: the MoE block on the existing
-//!   grouped path, DeltaNet state plumbing on the core.rs
-//!   Qwen3.5 kernel family, sparse attention + PLE injection,
-//!   the lightning indexer, and chunked prefill. Each stage
-//!   gates against the CPU driver before the next begins.
+//! - Stage 3 (this code): the MoE block on the Keel grouped
+//!   path — router + softmax-all + top-k renorm with the weight
+//!   floor, per-expert chains, and the shared expert under its
+//!   scalar sigmoid gate — as a general Keel block program,
+//!   driven from [`MoeDescriptor`]. Gated by a block-level
+//!   differential against the CPU driver on the fixture, with
+//!   router/top-k selection required to agree exactly.
+//! - Later stages add, in order: DeltaNet state plumbing on the
+//!   core.rs Qwen3.5 kernel family, sparse attention + PLE
+//!   injection, the lightning indexer, and chunked prefill.
+//!   Each stage gates against the CPU driver before the next
+//!   begins.
 
 use crate::keel;
 use crate::qwen4::{Disposition, Qwen4Config, Qwen4LoadPlan};
@@ -130,6 +137,35 @@ pub fn stage2_refusal(plan: &Qwen4LoadPlan) -> String {
          PLE host-resident {:.2} GB; unsupported {:.2} GB excluded) and the \
          HC mix/combine + embedding + head Keel programs are built and gated, \
          but the device graph wiring is not built yet. \
+         Unset UNDERKEEL_QWEN4_METAL (or set it to 0) to run the verified CPU driver.",
+        r.tensor_count,
+        r.device_bytes as f64 / 1e9,
+        r.state_bytes as f64 / 1e9,
+        DEVICE_BUFFER_CAP_BYTES as f64 / 1e9,
+        r.host_bytes as f64 / 1e9,
+        r.unsupported_bytes as f64 / 1e9,
+    )
+}
+
+/// Stage 3 status: stages 1-3 have landed (residency validated;
+/// HC mix/combine + embedding + head and the MoE block exist as
+/// gated Keel programs), but the device graph wiring (DeltaNet,
+/// attention, PLE, indexer, prefill) is not built yet, so a
+/// flag-on load still refuses — by name, with the byte accounting
+/// that proves the plan validation ran.
+pub fn stage3_refusal(plan: &Qwen4LoadPlan) -> String {
+    let r = residency(plan);
+    let fits = if r.device_bytes + r.state_bytes <= DEVICE_BUFFER_CAP_BYTES {
+        "fits"
+    } else {
+        "EXCEEDS"
+    };
+    format!(
+        "Metal fast path (Q4-D) stage 3: residency validated for {} tensors \
+         (device {:.2} GB + state {:.3} GB {fits} the {:.2} GB buffer cap; \
+         PLE host-resident {:.2} GB; unsupported {:.2} GB excluded) and the \
+         HC mix/combine + embedding + head and MoE block Keel programs are \
+         built and gated, but the device graph wiring is not built yet. \
          Unset UNDERKEEL_QWEN4_METAL (or set it to 0) to run the verified CPU driver.",
         r.tensor_count,
         r.device_bytes as f64 / 1e9,
@@ -272,6 +308,127 @@ pub fn head_logits(
     keel::f32_matvec_program("lm_head")
         .run_cpu_f32(&mixed, None, output, vocab, desc.hidden)
         .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: the MoE block on the Keel grouped path.
+//
+// The block itself is general Keel substrate (crate::keel
+// MoeBlockProgram + the softmax_all / topk_renorm /
+// shared_gate_epilogue epilogues). The expert chains run through
+// the substrate's dense f32 matvec program here because the
+// gate's weights are f32; the composition is the same one the
+// device path drives with the grouped expert GEMM programs.
+// Everything specific to this arch — hidden size, expert count,
+// top-k, expert widths, the renorm weight floor — is read from
+// the GGUF config into this descriptor; the next MoE arch writes
+// its own descriptor and reuses the block unchanged.
+// ---------------------------------------------------------------------------
+
+/// The renorm weight floor: the selected experts' probability
+/// mass is clamped below at 2^-14 before renormalizing (the
+/// routing convention this arch family ships with). It lives in
+/// the descriptor, not in the Keel op, which takes the floor as
+/// a parameter.
+pub const RENORM_WEIGHT_FLOOR: f32 = 6.103515625e-5; // 2^-14
+
+/// Arch descriptor for the MoE block: the config half of the
+/// plug-and-play split. Built from the parsed GGUF config, never
+/// from constants in the op.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoeDescriptor {
+    /// Single-stream width (hidden size).
+    pub hidden: usize,
+    /// Routed expert count.
+    pub experts: usize,
+    /// Experts selected per token.
+    pub top_k: usize,
+    /// Routed expert feed-forward width.
+    pub expert_ff: usize,
+    /// Shared expert feed-forward width, when the arch carries one.
+    pub shared_ff: Option<usize>,
+    /// Renorm weight floor (selected-mass clamp).
+    pub renorm_floor: f32,
+}
+
+impl MoeDescriptor {
+    pub fn from_config(cfg: &Qwen4Config) -> Self {
+        Self {
+            hidden: cfg.hidden,
+            experts: cfg.expert_count,
+            top_k: cfg.expert_used,
+            expert_ff: cfg.expert_ff,
+            shared_ff: if cfg.shared_expert_ff > 0 {
+                Some(cfg.shared_expert_ff)
+            } else {
+                None
+            },
+            renorm_floor: RENORM_WEIGHT_FLOOR,
+        }
+    }
+
+    fn block_program(&self) -> Result<keel::MoeBlockProgram, String> {
+        keel::MoeBlockProgram::new(
+            self.experts,
+            self.top_k,
+            self.expert_ff,
+            self.shared_ff,
+            self.renorm_floor,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Borrowed view of one layer's MoE weights (row-major f32),
+/// mirroring the CPU driver's layout: stacked per-expert slabs
+/// plus the shared expert's gate/up/down triple and gate vector.
+pub struct MoeWeightsRef<'a> {
+    pub router: &'a [f32],
+    pub gate_exps: &'a [f32],
+    pub up_exps: &'a [f32],
+    pub down_exps: &'a [f32],
+    pub gate_shexp: Option<&'a [f32]>,
+    pub up_shexp: Option<&'a [f32]>,
+    pub down_shexp: Option<&'a [f32]>,
+    pub gate_inp_shexp: Option<&'a [f32]>,
+}
+
+/// MoE block via the Keel op: block input in, block output out.
+pub fn moe_block(desc: &MoeDescriptor, x: &[f32], w: &MoeWeightsRef) -> Result<Vec<f32>, String> {
+    desc.block_program()?
+        .run_cpu(
+            x,
+            &keel::MoeWeights {
+                router: w.router,
+                gate_exps: w.gate_exps,
+                up_exps: w.up_exps,
+                down_exps: w.down_exps,
+                gate_shexp: w.gate_shexp,
+                up_shexp: w.up_shexp,
+                down_shexp: w.down_shexp,
+                gate_inp_shexp: w.gate_inp_shexp,
+            },
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// The routing half of the MoE block via the Keel op: (selected
+/// expert ids in selection order, renormalized weights).
+pub fn moe_route(
+    desc: &MoeDescriptor,
+    x: &[f32],
+    router: &[f32],
+) -> Result<(Vec<usize>, Vec<f32>), String> {
+    let (sel, weights, _probs) = desc
+        .block_program()?
+        .route(x, router)
+        .map_err(|e| e.to_string())?;
+    Ok((sel, weights))
+}
+
+/// The shared expert's scalar gate via the Keel epilogue.
+pub fn moe_shared_gate(gate_inp: &[f32], x: &[f32]) -> Result<f32, String> {
+    keel::shared_gate_epilogue(gate_inp, x).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -501,6 +658,140 @@ mod tests {
         let plan = crate::qwen4::build_plan(&host.hdr).expect("fixture load plan");
         let refusal = stage2_refusal(&plan);
         assert!(refusal.contains("stage 2"));
+        assert!(refusal.contains("CPU driver"));
+    }
+
+    /// Stage 3 gate: block-level differential of the Keel MoE
+    /// block against the CPU driver's own captured MoE calls on
+    /// the fixture (the stage-capture harness:
+    /// `Qwen4Model::moe_trace_hook`). Router/top-k selection must
+    /// agree EXACTLY (same expert ids, same order); the
+    /// renormalized weights, the shared gate, and the block
+    /// outputs are compared numerically. The block input is the
+    /// FFN site's mixed vector from the HC capture of the same
+    /// forward pass, and that pairing is itself asserted.
+    #[test]
+    fn stage3_moe_differential_on_fixture() {
+        use crate::qwen4_fwd::{HcSite, Qwen4Model};
+        let dir = fixture_dir();
+        let gguf = format!("{dir}/mini-qwen4exp.gguf");
+        let trace_path = format!("{dir}/trace.json");
+        if !std::path::Path::new(&gguf).exists() || !std::path::Path::new(&trace_path).exists() {
+            return;
+        }
+        let trace_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&trace_path).unwrap()).unwrap();
+        let tokens: Vec<u32> = trace_json["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+
+        let host = crate::gguf_llm::GgufModel::open(std::path::Path::new(&gguf))
+            .expect("open fixture");
+        let hdr = &host.hdr;
+        let get = |name: &str| -> Vec<f32> {
+            let t = hdr.tensor(name).unwrap_or_else(|| panic!("missing tensor {name}"));
+            host.tensor_f32(t).unwrap_or_else(|e| panic!("tensor_f32 {name}: {e}"))
+        };
+
+        let mut model = Qwen4Model::load(&gguf).expect("fixture loads");
+        let desc = MoeDescriptor::from_config(&model.cfg);
+        assert_eq!(
+            (desc.hidden, desc.experts, desc.top_k, desc.expert_ff, desc.shared_ff),
+            (32, 4, 2, 16, Some(16))
+        );
+        assert_eq!(desc.renorm_floor, RENORM_WEIGHT_FLOOR);
+        let layers = model.cfg.layers;
+        type MoeOwned = (
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+        );
+        let moe_w: Vec<MoeOwned> = (0..layers)
+            .map(|il| {
+                let p = format!("blk.{il}.");
+                (
+                    get(&format!("{p}ffn_gate_inp.weight")),
+                    get(&format!("{p}ffn_gate_exps.weight")),
+                    get(&format!("{p}ffn_up_exps.weight")),
+                    get(&format!("{p}ffn_down_exps.weight")),
+                    get(&format!("{p}ffn_gate_shexp.weight")),
+                    get(&format!("{p}ffn_up_shexp.weight")),
+                    get(&format!("{p}ffn_down_shexp.weight")),
+                    get(&format!("{p}ffn_gate_inp_shexp.weight")),
+                )
+            })
+            .collect();
+
+        let maxd = |a: &[f32], b: &[f32]| -> f32 {
+            assert_eq!(a.len(), b.len());
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+        };
+        let (mut d_in, mut d_w, mut d_out) = (0f32, 0f32, 0f32);
+        let mut d_gate = 0f32;
+        let mut n_blocks = 0usize;
+        model.hc_trace_hook = Some(Vec::new());
+        model.moe_trace_hook = Some(Vec::new());
+        for &tok in &tokens {
+            let nh = model.hc_trace_hook.as_ref().unwrap().len();
+            let nm = model.moe_trace_hook.as_ref().unwrap().len();
+            model.forward_token(tok).expect("forward runs");
+            let hc = model.hc_trace_hook.as_ref().unwrap();
+            let moe = model.moe_trace_hook.as_ref().unwrap();
+            let hc_recs = &hc[nh..];
+            let moe_recs = &moe[nm..];
+            assert_eq!(moe_recs.len(), layers, "one MoE record per layer");
+            for rec in moe_recs {
+                let il = rec.layer;
+                // Pair with the FFN site's HC record of this layer:
+                // its mixed vector is the MoE block's input.
+                let ffn = hc_recs
+                    .iter()
+                    .find(|r| r.site == HcSite::Ffn && r.layer == Some(il))
+                    .expect("ffn hc record");
+                d_in = d_in.max(maxd(&ffn.mixed, &rec.input));
+                let mw = &moe_w[il];
+                let w = MoeWeightsRef {
+                    router: &mw.0,
+                    gate_exps: &mw.1,
+                    up_exps: &mw.2,
+                    down_exps: &mw.3,
+                    gate_shexp: Some(&mw.4),
+                    up_shexp: Some(&mw.5),
+                    down_shexp: Some(&mw.6),
+                    gate_inp_shexp: Some(&mw.7),
+                };
+                let (sel, wts) = moe_route(&desc, &rec.input, w.router).expect("keel route");
+                assert_eq!(sel, rec.selected, "expert ids must agree exactly (layer {il})");
+                d_w = d_w.max(maxd(&wts, &rec.weights));
+                let sg = moe_shared_gate(w.gate_inp_shexp.unwrap(), &rec.input)
+                    .expect("keel shared gate");
+                d_gate = d_gate.max((sg - rec.shared_gate).abs());
+                let out = moe_block(&desc, &rec.input, &w).expect("keel moe block");
+                d_out = d_out.max(maxd(&out, &rec.out));
+                n_blocks += 1;
+            }
+        }
+        eprintln!(
+            "qwen4 stage3 differential: {n_blocks} MoE blocks, input {d_in:.3e} weights {d_w:.3e} shared_gate {d_gate:.3e} out {d_out:.3e} over {} positions",
+            tokens.len()
+        );
+        assert_eq!(n_blocks, layers * tokens.len());
+        assert!(
+            d_in < 1e-4 && d_w < 1e-4 && d_gate < 1e-4 && d_out < 1e-4,
+            "stage3 diffs: in {d_in} w {d_w} gate {d_gate} out {d_out}"
+        );
+        // The stage-3 refusal names the stage and the driver.
+        let plan = crate::qwen4::build_plan(&host.hdr).expect("fixture load plan");
+        let refusal = stage3_refusal(&plan);
+        assert!(refusal.contains("stage 3"));
         assert!(refusal.contains("CPU driver"));
     }
 }
