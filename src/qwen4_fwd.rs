@@ -332,6 +332,34 @@ impl Qwen4State {
     }
 }
 
+/// Which HC call site an [`HcTrace`] record belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HcSite {
+    Attn,
+    Ffn,
+    Head,
+}
+
+/// One captured hyper-connection block call (Q4-D stage-capture
+/// harness): the wide residual entering `hc_mix`, its mixed
+/// output, the effective inject the combine consumed (after the
+/// no-inject default is applied), the block output that was
+/// scattered, and the wide residual after the combine. Head
+/// records carry no inject/block_out/res_out — the head mix is
+/// terminal. Captured only when `Qwen4Model::hc_trace_hook` is
+/// set; the hook is a diagnostic surface for differential gates
+/// and changes no math.
+#[derive(Debug, Clone)]
+pub struct HcTrace {
+    pub layer: Option<usize>,
+    pub site: HcSite,
+    pub res_in: Vec<f32>,
+    pub mixed: Vec<f32>,
+    pub inject: Option<Vec<f32>>,
+    pub block_out: Option<Vec<f32>>,
+    pub res_out: Option<Vec<f32>>,
+}
+
 // ---------------------------------------------------------------------------
 // the model
 // ---------------------------------------------------------------------------
@@ -354,6 +382,10 @@ pub struct Qwen4Model {
     /// Test/diagnostic hook: when set, receives the wide residual after
     /// every layer of every forward_token call.
     pub trace_hook: Option<Vec<Vec<f32>>>,
+    /// Test/diagnostic hook (Q4-D stage capture): when set, receives
+    /// one [`HcTrace`] per hyper-connection call (attn mix+combine,
+    /// ffn mix+combine, head mix) of every forward_token call.
+    pub hc_trace_hook: Option<Vec<HcTrace>>,
     logits: Vec<f32>,
     /// Bytes of weight data materialized at load (excludes the PLE table).
     pub loaded_weight_bytes: usize,
@@ -536,6 +568,7 @@ impl Qwen4Model {
             inv_freq,
             state,
             trace_hook: None,
+            hc_trace_hook: None,
             logits: Vec::new(),
             loaded_weight_bytes: loaded,
         })
@@ -1004,16 +1037,51 @@ impl Qwen4Model {
             // A module without an inject tensor scatters with weight
             // 2*sigmoid(0) = 1: a plain residual add (llama's convention).
             let inject = inject.unwrap_or_else(|| vec![0f32; hc]);
+            let cap_in = if self.hc_trace_hook.is_some() { Some(res.clone()) } else { None };
             self.hc_combine(&mut res, &out, &inject);
+            if let (Some(hook), Some(res_in)) = (&mut self.hc_trace_hook, cap_in) {
+                hook.push(HcTrace {
+                    layer: Some(il),
+                    site: HcSite::Attn,
+                    res_in,
+                    mixed: cur.clone(),
+                    inject: Some(inject.clone()),
+                    block_out: Some(out.clone()),
+                    res_out: Some(res.clone()),
+                });
+            }
             let (cur, inject) = self.hc_mix(&res, &self.w.layers[il].hc_ffn);
             let out = self.moe(il, &cur);
             let inject = inject.unwrap_or_else(|| vec![0f32; hc]);
+            let cap_in = if self.hc_trace_hook.is_some() { Some(res.clone()) } else { None };
             self.hc_combine(&mut res, &out, &inject);
+            if let (Some(hook), Some(res_in)) = (&mut self.hc_trace_hook, cap_in) {
+                hook.push(HcTrace {
+                    layer: Some(il),
+                    site: HcSite::Ffn,
+                    res_in,
+                    mixed: cur.clone(),
+                    inject: Some(inject.clone()),
+                    block_out: Some(out.clone()),
+                    res_out: Some(res.clone()),
+                });
+            }
             if let Some(trace) = &mut self.trace_hook {
                 trace.push(res.clone());
             }
         }
         let (mixed, _) = self.hc_mix(&res, &self.w.head);
+        if let Some(hook) = &mut self.hc_trace_hook {
+            hook.push(HcTrace {
+                layer: None,
+                site: HcSite::Head,
+                res_in: res.clone(),
+                mixed: mixed.clone(),
+                inject: None,
+                block_out: None,
+                res_out: None,
+            });
+        }
         self.logits = matvec(&self.w.output, &mixed, self.cfg.vocab, h);
         self.state.pos += 1;
         Ok(&self.logits)
@@ -1048,7 +1116,21 @@ mod tests {
 
     fn fixture_dir() -> std::path::PathBuf {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        manifest.join("../../qwen4-trial/mini-qwen4exp")
+        let conventional = manifest.join("../../qwen4-trial/mini-qwen4exp");
+        if conventional.join("mini-qwen4exp.gguf").exists() {
+            return conventional;
+        }
+        // Worktrees that sit one level below home (e.g.
+        // ~/underkeel-q4d-metal) overshoot with the ../..
+        // convention; fall back to the home-relative canonical
+        // path so the gate executes there too instead of skipping.
+        if let Ok(home) = std::env::var("HOME") {
+            let home_dir = std::path::Path::new(&home).join("qwen4-trial/mini-qwen4exp");
+            if home_dir.join("mini-qwen4exp.gguf").exists() {
+                return home_dir;
+            }
+        }
+        conventional
     }
 
     /// PLE trigram hash: constants computed independently (Python, from

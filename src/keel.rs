@@ -80,6 +80,23 @@ pub enum Stage {
     F16MatVec,
     /// GGUF BF16 matvec: y = W x, W in raw bfloat16 row-major layout (2 bytes/elem).
     BF16MatVec,
+    /// Dense f32 matvec: y = W x, W in plain row-major f32 layout.
+    /// The weight class for the small dense matrices that recur
+    /// across archs (low-rank projections, gates, mixers) where the
+    /// model stores f32 directly. No block structure, so there is
+    /// no group parameter.
+    F32MatVec,
+    /// Grouped RMSNorm over the input vector: the vector is read
+    /// as `streams` independent segments of equal width, and each
+    /// segment is RMS-normed with its own slice of the gamma
+    /// vector. This is the multi-stream residual layout (hyper-
+    /// connection style wide streams, grouped heads, per-stream
+    /// PLE norms): the stream count is a program parameter, the
+    /// segment width comes from the shape. If present it must be
+    /// first, like RmsNorm. Today it lowers only through the f32
+    /// runner (the dense-weight chains it exists for); the builder
+    /// rejects pairing it with a quantized matvec stage.
+    GroupedRmsNorm { eps: f32, streams: usize },
     /// y = silu(gate) * up. Only legal directly after DualTernaryMatVec.
     SiluMul,
 }
@@ -119,6 +136,19 @@ impl KernelBuilder {
                         return Err(KeelError::BadGroup(group));
                     }
                 }
+                Stage::GroupedRmsNorm { eps, streams } => {
+                    if eps <= 0.0 {
+                        return Err(KeelError::BadEps(eps));
+                    }
+                    if streams == 0 {
+                        return Err(KeelError::BadGroup(streams));
+                    }
+                    if i != 0 {
+                        return Err(KeelError::BadStageOrder(
+                            "GroupedRmsNorm must be the first stage".into(),
+                        ));
+                    }
+                }
                 Stage::Q4MatVec
                 | Stage::Q6KMatVec
                 | Stage::Q4KMatVec
@@ -126,7 +156,8 @@ impl KernelBuilder {
                 | Stage::Q8_0MatVec
                 | Stage::Mxfp4MatVec
                 | Stage::F16MatVec
-                | Stage::BF16MatVec => {}
+                | Stage::BF16MatVec
+                | Stage::F32MatVec => {}
                 Stage::SiluMul => {
                     let prev_ok = i > 0
                         && matches!(self.stages[i - 1], Stage::DualTernaryMatVec { .. });
@@ -151,11 +182,39 @@ impl KernelBuilder {
                 | Stage::Mxfp4MatVec
                 | Stage::F16MatVec
                 | Stage::BF16MatVec
+                | Stage::F32MatVec
             )
         });
         if !has_matvec {
             return Err(KeelError::BadStageOrder(
                 "program needs at least one matvec stage".into(),
+            ));
+        }
+        // GroupedRmsNorm lowers only through the f32 runner today;
+        // reject pairing it with a quantized matvec stage here so
+        // no other runner can silently skip the norm.
+        if self
+            .stages
+            .iter()
+            .any(|s| matches!(s, Stage::GroupedRmsNorm { .. }))
+            && self.stages.iter().any(|s| {
+                matches!(
+                    s,
+                    Stage::TernaryMatVec { .. }
+                        | Stage::DualTernaryMatVec { .. }
+                        | Stage::Q4MatVec
+                        | Stage::Q6KMatVec
+                        | Stage::Q4KMatVec
+                        | Stage::Q5KMatVec
+                        | Stage::Q8_0MatVec
+                        | Stage::Mxfp4MatVec
+                        | Stage::F16MatVec
+                        | Stage::BF16MatVec
+                )
+            })
+        {
+            return Err(KeelError::BadStageOrder(
+                "GroupedRmsNorm pairs only with F32MatVec stages".into(),
             ));
         }
         Ok(KernelProgram { name: self.name, stages: self.stages })
@@ -199,6 +258,46 @@ impl KernelProgram {
             _ => None,
         })
     }
+    fn grouped_norm(&self) -> Option<(f32, usize)> {
+        self.stages.iter().find_map(|s| match s {
+            Stage::GroupedRmsNorm { eps, streams } => Some((*eps, *streams)),
+            _ => None,
+        })
+    }
+
+    /// Materialize the program's head norm (RmsNorm or
+    /// GroupedRmsNorm) on a CPU input vector. The generated Metal
+    /// kernels recompute the norm internally; composite ops that
+    /// need the normed vector itself (gate mixes that read both
+    /// the normed input and a projection of it) use this instead
+    /// of re-deriving it outside the program. A program with no
+    /// norm head returns the input unchanged.
+    pub fn run_cpu_norm(&self, x: &[f32], norm_w: Option<&[f32]>) -> Result<Vec<f32>, KeelError> {
+        if let Some(eps) = self.eps() {
+            let w = norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+            if w.len() != x.len() {
+                return Err(KeelError::ShapeMismatch("norm_w len != x len".into()));
+            }
+            return Ok(kernels::rmsnorm(x, w, eps));
+        }
+        if let Some((eps, streams)) = self.grouped_norm() {
+            let w = norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+            if w.len() != x.len() || streams == 0 || x.len() % streams != 0 {
+                return Err(KeelError::ShapeMismatch(format!(
+                    "grouped norm: x len {} over {streams} streams",
+                    x.len()
+                )));
+            }
+            let seg = x.len() / streams;
+            let mut out = vec![0f32; x.len()];
+            for s in 0..streams {
+                let n = kernels::rmsnorm(&x[s * seg..(s + 1) * seg], &w[s * seg..(s + 1) * seg], eps);
+                out[s * seg..(s + 1) * seg].copy_from_slice(&n);
+            }
+            return Ok(out);
+        }
+        Ok(x.to_vec())
+    }
     fn is_dual(&self) -> bool {
         self.stages
             .iter()
@@ -224,6 +323,10 @@ impl KernelProgram {
                 Stage::Mxfp4MatVec => "mxfp4_matvec(gguf-block32)".to_string(),
                 Stage::F16MatVec => "f16_matvec".to_string(),
                 Stage::BF16MatVec => "bf16_matvec".to_string(),
+                Stage::F32MatVec => "f32_matvec".to_string(),
+                Stage::GroupedRmsNorm { eps, streams } => {
+                    format!("grouped_rmsnorm(eps={eps}, streams={streams})")
+                }
                 Stage::SiluMul => "silu_mul".to_string(),
             })
             .collect();
@@ -627,6 +730,59 @@ impl KernelProgram {
                 let bits = u16::from_le_bytes([row[2 * c], row[2 * c + 1]]);
                 let w = f32::from_bits((bits as u32) << 16);
                 acc += w * x[c];
+            }
+            *out = acc;
+        });
+        Ok(y)
+    }
+
+    /// CPU reference for a program whose matvec stage is F32MatVec:
+    /// plain dense f32 dot products, one row at a time, with the
+    /// program's head norm (RmsNorm or GroupedRmsNorm) applied
+    /// first when present (same contract as the other `run_cpu_*`
+    /// runners). `w` is the row-major [rows x cols] f32 matrix.
+    /// This is the gate reference for the dense-weight chains
+    /// (low-rank projections, mixers, gates) whose weights models
+    /// store as f32.
+    pub fn run_cpu_f32(
+        &self,
+        x_in: &[f32],
+        norm_w: Option<&[f32]>,
+        w: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if !self.stages.iter().any(|s| matches!(s, Stage::F32MatVec)) {
+            return Err(KeelError::BadStageOrder(
+                "run_cpu_f32 needs an F32MatVec stage".into(),
+            ));
+        }
+        if rows == 0 || cols == 0 || x_in.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!(
+                "f32 bad shape {rows}x{cols} for x len {}",
+                x_in.len()
+            )));
+        }
+        if w.len() != rows * cols {
+            return Err(KeelError::ShapeMismatch(format!(
+                "f32 weights len {} != rows*cols {}",
+                w.len(),
+                rows * cols
+            )));
+        }
+        let normed;
+        let x: &[f32] = if self.eps().is_some() || self.grouped_norm().is_some() {
+            normed = self.run_cpu_norm(x_in, norm_w)?;
+            &normed
+        } else {
+            x_in
+        };
+        let mut y = vec![0f32; rows];
+        y.par_iter_mut().enumerate().for_each(|(r, out)| {
+            let row = &w[r * cols..(r + 1) * cols];
+            let mut acc = 0f32;
+            for c in 0..cols {
+                acc += row[c] * x[c];
             }
             *out = acc;
         });
@@ -6982,6 +7138,307 @@ pub fn dual_silu_program() -> KernelProgram {
         .expect("dual silu program is valid")
 }
 
+/// A single dense f32 matvec program (no norm head).
+pub fn f32_matvec_program(name: &str) -> KernelProgram {
+    KernelBuilder::new(name)
+        .stage(Stage::F32MatVec)
+        .build()
+        .expect("f32 matvec program is valid")
+}
+
+/// A grouped-norm + dense f32 matvec program: the chain head for
+/// multi-stream residual layouts (each stream RMS-normed with its
+/// own gamma slice, then one dense projection over the wide
+/// vector).
+pub fn grouped_norm_f32_program(name: &str, eps: f32, streams: usize) -> KernelProgram {
+    KernelBuilder::new(name)
+        .stage(Stage::GroupedRmsNorm { eps, streams })
+        .stage(Stage::F32MatVec)
+        .build()
+        .expect("grouped norm f32 program is valid")
+}
+
+// ---------------------------------------------------------------------------
+// General graph ops: composites over KernelPrograms.
+//
+// A matvec chain is a linear pipeline; graph blocks like the
+// multi-stream (hyper-connection) mixer are not — they fork (a
+// low-rank branch reads the normed input twice) and join (a gated
+// mean over streams). Those blocks land here as named, validated,
+// parameterized ops whose CPU runners are compositions of the
+// KernelPrograms above plus small general epilogues. The op's
+// parameters are the arch's config (stream count, low-rank width,
+// eps); nothing about a specific model is baked in, so the next
+// arch with the same block shape reuses the op by writing its
+// descriptor, not by patching the engine.
+// ---------------------------------------------------------------------------
+
+fn keel_silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+fn keel_sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Gated stream mean, the terminal epilogue of a stream mixer:
+/// `y[i] = (1/streams) * sum_s xn[s*seg + i] * sigmoid(gate[s*seg + i])`
+/// where `seg = xn.len() / streams`. General to any block that
+/// collapses a wide multi-stream vector back to one stream
+/// through per-element sigmoid gates.
+pub fn stream_gate_mean(xn: &[f32], gate: &[f32], streams: usize) -> Result<Vec<f32>, KeelError> {
+    if streams == 0 || xn.len() != gate.len() || xn.is_empty() || xn.len() % streams != 0 {
+        return Err(KeelError::ShapeMismatch(format!(
+            "stream_gate_mean: xn len {} gate len {} over {streams} streams",
+            xn.len(),
+            gate.len()
+        )));
+    }
+    let seg = xn.len() / streams;
+    let mut y = vec![0f32; seg];
+    for s in 0..streams {
+        for i in 0..seg {
+            y[i] += xn[s * seg + i] * keel_sigmoid(gate[s * seg + i]);
+        }
+    }
+    let scale = 1.0 / streams as f32;
+    for v in y.iter_mut() {
+        *v *= scale;
+    }
+    Ok(y)
+}
+
+/// Weights for [`HcMixProgram`], all row-major f32 slices over the
+/// wide `streams * seg` layout. Two storage forms, one semantics:
+/// a merged `down_inject` matrix ([low_rank + streams] rows: the
+/// low-rank branch and the per-stream inject logits in one
+/// projection) or separate `down` ([low_rank] rows) and optional
+/// `inject` ([streams] rows) matrices.
+pub struct HcMixWeights<'a> {
+    pub norm_w: &'a [f32],
+    pub down_inject: Option<&'a [f32]>,
+    pub down: Option<&'a [f32]>,
+    pub inject: Option<&'a [f32]>,
+    pub up: &'a [f32],
+}
+
+/// The multi-stream mixer block (hyper-connection mix): grouped
+/// RMS norm, a low-rank down projection with a SiLU epilogue, an
+/// up projection back to the wide layout, and a sigmoid-gated
+/// stream mean. The down projection also emits one inject logit
+/// per stream (consumed by [`HcCombineProgram`]) when the block
+/// scatters. Parameterized by stream count, low-rank width and
+/// eps — the arch supplies them from its config.
+#[derive(Debug, Clone, Copy)]
+pub struct HcMixProgram {
+    pub streams: usize,
+    pub low_rank: usize,
+    pub eps: f32,
+}
+
+impl HcMixProgram {
+    pub fn new(streams: usize, low_rank: usize, eps: f32) -> Result<Self, KeelError> {
+        if streams == 0 {
+            return Err(KeelError::BadGroup(streams));
+        }
+        if low_rank == 0 {
+            return Err(KeelError::ShapeMismatch("hc mix: low_rank must be >= 1".into()));
+        }
+        if eps <= 0.0 {
+            return Err(KeelError::BadEps(eps));
+        }
+        Ok(Self { streams, low_rank, eps })
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "keel[hc_mix]: grouped_rmsnorm(eps={}, streams={}) -> f32_matvec -> silu/scale split -> f32_matvec -> stream_gate_mean",
+            self.eps, self.streams
+        )
+    }
+
+    /// CPU reference: run the mix over one wide input vector.
+    /// Returns (mixed [seg], inject [streams] when the block
+    /// scatters). Composed from the substrate's own programs —
+    /// the grouped-norm matvec chain for the down projection, a
+    /// plain f32 matvec chain for the up projection — so the
+    /// differential gate for this op is the same machinery as
+    /// every other Keel program.
+    pub fn run_cpu(
+        &self,
+        x: &[f32],
+        w: &HcMixWeights,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), KeelError> {
+        let (streams, lr) = (self.streams, self.low_rank);
+        let wide = w.norm_w.len();
+        if wide == 0 || wide % streams != 0 || x.len() != wide {
+            return Err(KeelError::ShapeMismatch(format!(
+                "hc mix: x len {} vs norm width {wide} over {streams} streams",
+                x.len()
+            )));
+        }
+        if w.up.len() != wide * lr {
+            return Err(KeelError::ShapeMismatch(format!(
+                "hc mix: up len {} != wide*low_rank {}",
+                w.up.len(),
+                wide * lr
+            )));
+        }
+        let down_prog = grouped_norm_f32_program("hc_mix_down", self.eps, streams);
+        let scale = 1.0 / streams as f32;
+        let (lo, inject) = if let Some(di) = w.down_inject {
+            if di.len() != (lr + streams) * wide {
+                return Err(KeelError::ShapeMismatch(format!(
+                    "hc mix: down_inject len {} != (low_rank+streams)*wide {}",
+                    di.len(),
+                    (lr + streams) * wide
+                )));
+            }
+            let li = down_prog.run_cpu_f32(x, Some(w.norm_w), di, lr + streams, wide)?;
+            let lo: Vec<f32> = li[..lr].iter().map(|v| keel_silu(v * scale)).collect();
+            let inj: Vec<f32> = li[lr..].iter().map(|v| v * scale).collect();
+            (lo, Some(inj))
+        } else {
+            let d = w.down.ok_or(KeelError::MissingInput("down"))?;
+            if d.len() != lr * wide {
+                return Err(KeelError::ShapeMismatch(format!(
+                    "hc mix: down len {} != low_rank*wide {}",
+                    d.len(),
+                    lr * wide
+                )));
+            }
+            let lo: Vec<f32> = down_prog
+                .run_cpu_f32(x, Some(w.norm_w), d, lr, wide)?
+                .iter()
+                .map(|v| keel_silu(v * scale))
+                .collect();
+            let inj = match w.inject {
+                Some(iw) => {
+                    if iw.len() != streams * wide {
+                        return Err(KeelError::ShapeMismatch(format!(
+                            "hc mix: inject len {} != streams*wide {}",
+                            iw.len(),
+                            streams * wide
+                        )));
+                    }
+                    Some(
+                        down_prog
+                            .run_cpu_f32(x, Some(w.norm_w), iw, streams, wide)?
+                            .iter()
+                            .map(|v| v * scale)
+                            .collect::<Vec<f32>>(),
+                    )
+                }
+                None => None,
+            };
+            (lo, inj)
+        };
+        let xn = down_prog.run_cpu_norm(x, Some(w.norm_w))?;
+        let up_prog = f32_matvec_program("hc_mix_up");
+        let gate = up_prog.run_cpu_f32(&lo, None, w.up, wide, lr)?;
+        let mixed = stream_gate_mean(&xn, &gate, streams)?;
+        Ok((mixed, inject))
+    }
+}
+
+/// The multi-stream scatter-combine: `res'[s*seg + i] = res[s*seg
+/// + i] + out[i] * 2 * sigmoid(inject[s])`. The terminal form of
+/// the same op (folding a final block output into the wide
+/// residual) is how stream-mixed heads terminate. Parameterized
+/// by stream count only.
+#[derive(Debug, Clone, Copy)]
+pub struct HcCombineProgram {
+    pub streams: usize,
+}
+
+impl HcCombineProgram {
+    pub fn new(streams: usize) -> Result<Self, KeelError> {
+        if streams == 0 {
+            return Err(KeelError::BadGroup(streams));
+        }
+        Ok(Self { streams })
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "keel[hc_combine]: scatter_add(out * 2*sigmoid(inject)) over {} streams",
+            self.streams
+        )
+    }
+
+    /// CPU reference: returns the updated wide residual.
+    pub fn run_cpu(&self, res: &[f32], out: &[f32], inject: &[f32]) -> Result<Vec<f32>, KeelError> {
+        let streams = self.streams;
+        if res.is_empty() || res.len() % streams != 0 || inject.len() != streams {
+            return Err(KeelError::ShapeMismatch(format!(
+                "hc combine: res len {} inject len {} over {streams} streams",
+                res.len(),
+                inject.len()
+            )));
+        }
+        let seg = res.len() / streams;
+        if out.len() != seg {
+            return Err(KeelError::ShapeMismatch(format!(
+                "hc combine: out len {} != segment width {seg}",
+                out.len()
+            )));
+        }
+        let mut y = res.to_vec();
+        for s in 0..streams {
+            let wgt = 2.0 * keel_sigmoid(inject[s]);
+            for i in 0..seg {
+                y[s * seg + i] += out[i] * wgt;
+            }
+        }
+        Ok(y)
+    }
+}
+
+/// Stream-seeded embedding: gather one table row and replicate it
+/// across every stream of a wide residual — how multi-stream
+/// archs seed their residual at a token. Parameterized by stream
+/// count only; the table and row width are call-time shapes.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamEmbedProgram {
+    pub streams: usize,
+}
+
+impl StreamEmbedProgram {
+    pub fn new(streams: usize) -> Result<Self, KeelError> {
+        if streams == 0 {
+            return Err(KeelError::BadGroup(streams));
+        }
+        Ok(Self { streams })
+    }
+
+    pub fn describe(&self) -> String {
+        format!("keel[stream_embed]: gather row, replicate over {} streams", self.streams)
+    }
+
+    /// CPU reference: `table` is row-major [vocab x row_width].
+    pub fn run_cpu(&self, table: &[f32], row_width: usize, tok: u32) -> Result<Vec<f32>, KeelError> {
+        if row_width == 0 || table.len() % row_width != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "stream embed: table len {} vs row width {row_width}",
+                table.len()
+            )));
+        }
+        let start = tok as usize * row_width;
+        if start + row_width > table.len() {
+            return Err(KeelError::ShapeMismatch(format!(
+                "stream embed: token {tok} outside table of {} rows",
+                table.len() / row_width
+            )));
+        }
+        let row = &table[start..start + row_width];
+        let mut y = Vec::with_capacity(row_width * self.streams);
+        for _ in 0..self.streams {
+            y.extend_from_slice(row);
+        }
+        Ok(y)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8050,5 +8507,198 @@ mod tests {
         for (a, b) in got.iter().zip(want.iter()) {
             assert!((a - b).abs() < 1e-5);
         }
+    }
+
+    // ---- Q4-D stage 2: dense f32 stage, grouped norm, HC ops ----
+
+    fn naive_matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+        (0..rows)
+            .map(|r| (0..cols).map(|c| w[r * cols + c] * x[c]).sum())
+            .collect()
+    }
+
+    fn det_vec(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s % 2001) as f32 - 1000.0) * 0.001
+            })
+            .collect()
+    }
+
+    #[test]
+    fn f32_matvec_runner_matches_naive() {
+        let (rows, cols) = (7, 24);
+        let w = det_vec(rows * cols, 0xA5A5);
+        let x = det_vec(cols, 0x1234);
+        let got = f32_matvec_program("t_f32")
+            .run_cpu_f32(&x, None, &w, rows, cols)
+            .unwrap();
+        let want = naive_matvec(&w, &x, rows, cols);
+        for (a, b) in got.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-5, "f32 matvec {a} vs {b}");
+        }
+        // A quantized runner must refuse an f32-only program.
+        assert!(f32_matvec_program("t_f32").run_cpu_q4(&x, None, &[], rows, cols).is_err());
+    }
+
+    #[test]
+    fn grouped_norm_program_matches_per_segment_rmsnorm() {
+        let (streams, seg, rows) = (3usize, 16usize, 5usize);
+        let wide = streams * seg;
+        let x = det_vec(wide, 0x777);
+        let gamma = det_vec(wide, 0x999);
+        let w = det_vec(rows * wide, 0x555);
+        let prog = grouped_norm_f32_program("t_gn", 1e-6, streams);
+        let got = prog.run_cpu_f32(&x, Some(&gamma), &w, rows, wide).unwrap();
+        // Unfused composition: per-segment kernels::rmsnorm, then matvec.
+        let mut xn = vec![0f32; wide];
+        for s in 0..streams {
+            let n = kernels::rmsnorm(&x[s * seg..(s + 1) * seg], &gamma[s * seg..(s + 1) * seg], 1e-6);
+            xn[s * seg..(s + 1) * seg].copy_from_slice(&n);
+        }
+        let want = naive_matvec(&w, &xn, rows, wide);
+        for (a, b) in got.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-5, "grouped norm chain {a} vs {b}");
+        }
+        // run_cpu_norm materializes the same normed vector.
+        let normed = prog.run_cpu_norm(&x, Some(&gamma)).unwrap();
+        for (a, b) in normed.iter().zip(xn.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn grouped_norm_builder_invariants() {
+        // Not first -> rejected.
+        assert!(KernelBuilder::new("bad")
+            .stage(Stage::F32MatVec)
+            .stage(Stage::GroupedRmsNorm { eps: 1e-6, streams: 2 })
+            .build()
+            .is_err());
+        // Zero streams -> rejected.
+        assert!(KernelBuilder::new("bad")
+            .stage(Stage::GroupedRmsNorm { eps: 1e-6, streams: 0 })
+            .stage(Stage::F32MatVec)
+            .build()
+            .is_err());
+        // Paired with a quantized matvec -> rejected (f32 runner only).
+        assert!(KernelBuilder::new("bad")
+            .stage(Stage::GroupedRmsNorm { eps: 1e-6, streams: 2 })
+            .stage(Stage::Q4MatVec)
+            .build()
+            .is_err());
+    }
+
+    #[test]
+    fn hc_mix_matches_unfused_composition_both_forms() {
+        let (streams, seg, lr) = (3usize, 8usize, 4usize);
+        let wide = streams * seg;
+        let eps = 1e-6f32;
+        let x = det_vec(wide, 0x1111);
+        let gamma = det_vec(wide, 0x2222);
+        let up = det_vec(wide * lr, 0x3333);
+        let prog = HcMixProgram::new(streams, lr, eps).unwrap();
+
+        // Independent unfused composition of the same math.
+        let mut xn = vec![0f32; wide];
+        for s in 0..streams {
+            let n = kernels::rmsnorm(&x[s * seg..(s + 1) * seg], &gamma[s * seg..(s + 1) * seg], eps);
+            xn[s * seg..(s + 1) * seg].copy_from_slice(&n);
+        }
+        let scale = 1.0 / streams as f32;
+        let finish = |lo_raw: &[f32], inj_raw: Option<&[f32]>| {
+            let lo: Vec<f32> = lo_raw.iter().map(|v| keel_silu(v * scale)).collect();
+            let gate = naive_matvec(&up, &lo, wide, lr);
+            let mut mixed = vec![0f32; seg];
+            for s in 0..streams {
+                for i in 0..seg {
+                    mixed[i] += xn[s * seg + i] * keel_sigmoid(gate[s * seg + i]);
+                }
+            }
+            for v in mixed.iter_mut() {
+                *v *= scale;
+            }
+            let inj = inj_raw.map(|r| r.iter().map(|v| v * scale).collect::<Vec<f32>>());
+            (mixed, inj)
+        };
+        let check = |got: (Vec<f32>, Option<Vec<f32>>), want: (Vec<f32>, Option<Vec<f32>>)| {
+            for (a, b) in got.0.iter().zip(want.0.iter()) {
+                assert!((a - b).abs() < 1e-5, "hc mix {a} vs {b}");
+            }
+            match (got.1, want.1) {
+                (Some(g), Some(w)) => {
+                    for (a, b) in g.iter().zip(w.iter()) {
+                        assert!((a - b).abs() < 1e-5, "hc inject {a} vs {b}");
+                    }
+                }
+                (None, None) => {}
+                _ => panic!("inject presence mismatch"),
+            }
+        };
+
+        // Merged down_inject form.
+        let di = det_vec((lr + streams) * wide, 0x4444);
+        let li = naive_matvec(&di, &xn, lr + streams, wide);
+        let want = finish(&li[..lr], Some(&li[lr..]));
+        let got = prog
+            .run_cpu(&x, &HcMixWeights { norm_w: &gamma, down_inject: Some(&di), down: None, inject: None, up: &up })
+            .unwrap();
+        check(got, want);
+
+        // Separate down + inject form.
+        let down = det_vec(lr * wide, 0x5555);
+        let inj_m = det_vec(streams * wide, 0x6666);
+        let lo_raw = naive_matvec(&down, &xn, lr, wide);
+        let inj_raw = naive_matvec(&inj_m, &xn, streams, wide);
+        let want = finish(&lo_raw, Some(&inj_raw));
+        let got = prog
+            .run_cpu(&x, &HcMixWeights { norm_w: &gamma, down_inject: None, down: Some(&down), inject: Some(&inj_m), up: &up })
+            .unwrap();
+        check(got, want);
+
+        // Separate down-only form: no inject.
+        let want = finish(&lo_raw, None);
+        let got = prog
+            .run_cpu(&x, &HcMixWeights { norm_w: &gamma, down_inject: None, down: Some(&down), inject: None, up: &up })
+            .unwrap();
+        check(got, want);
+    }
+
+    #[test]
+    fn hc_combine_and_stream_embed_match_formulas() {
+        let (streams, seg) = (4usize, 6usize);
+        let wide = streams * seg;
+        let res = det_vec(wide, 0x7777);
+        let out = det_vec(seg, 0x8888);
+        let inject = det_vec(streams, 0x9999);
+        let got = HcCombineProgram::new(streams).unwrap().run_cpu(&res, &out, &inject).unwrap();
+        for s in 0..streams {
+            let wgt = 2.0 * keel_sigmoid(inject[s]);
+            for i in 0..seg {
+                let want = res[s * seg + i] + out[i] * wgt;
+                assert!((got[s * seg + i] - want).abs() < 1e-6);
+            }
+        }
+        // Zero inject -> weight exactly 1 per stream (plain add).
+        let got = HcCombineProgram::new(streams)
+            .unwrap()
+            .run_cpu(&res, &out, &vec![0f32; streams])
+            .unwrap();
+        for s in 0..streams {
+            for i in 0..seg {
+                assert!((got[s * seg + i] - (res[s * seg + i] + out[i])).abs() < 1e-6);
+            }
+        }
+        let table = det_vec(5 * seg, 0xAAAA);
+        let emb = StreamEmbedProgram::new(streams).unwrap().run_cpu(&table, seg, 3).unwrap();
+        assert_eq!(emb.len(), wide);
+        for s in 0..streams {
+            assert_eq!(&emb[s * seg..(s + 1) * seg], &table[3 * seg..4 * seg]);
+        }
+        assert!(StreamEmbedProgram::new(streams).unwrap().run_cpu(&table, seg, 5).is_err());
     }
 }
