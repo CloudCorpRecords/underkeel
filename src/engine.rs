@@ -108,6 +108,20 @@ impl UnderkeelEngine {
             let plan = crate::qwen4::build_plan(&model.hdr).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, e)
             })?;
+            // Q4-D: the Metal fast path is staged behind an env
+            // flag. Stage 1 validates residency against the plan
+            // and refuses by name; the default (flag unset or "0")
+            // is the verified CPU driver below, unchanged.
+            if std::env::var("UNDERKEEL_QWEN4_METAL").map_or(false, |v| v != "0") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "{}\n{}",
+                        crate::qwen4::admission_message(&plan),
+                        crate::qwen4_metal::stage1_refusal(&plan)
+                    ),
+                ));
+            }
             match crate::qwen4_fwd::Qwen4Model::load(p) {
                 Ok(qm) => {
                     let tokenizer = Tokenizer::from_gguf(p)?;
