@@ -70,6 +70,11 @@ pub enum Stage {
     /// GGUF Q8_0 matvec: y = W x, W in raw GGUF block_q8_0 layout
     /// (34 bytes per 32 elements: f16 d, 32 int8 quants).
     Q8_0MatVec,
+    /// GGUF Q2_K matvec: y = W x, W in raw GGUF block_q2_K layout
+    /// (84 bytes per 256 elements: 16 packed scale/min bytes, 64
+    /// 2-bit quant bytes, f16 d, f16 dmin). The low-bit K-quant
+    /// format (expert stacks in Q2_K-class files).
+    Q2KMatVec,
     /// GGUF MXFP4 matvec: y = W x, W in raw GGUF block_mxfp4 layout
     /// (17 bytes per 32 elements: 1 E8M0 scale byte, then 16 packed
     /// FP4 nibble bytes; elements 0..15 are the low nibbles, elements
@@ -80,6 +85,23 @@ pub enum Stage {
     F16MatVec,
     /// GGUF BF16 matvec: y = W x, W in raw bfloat16 row-major layout (2 bytes/elem).
     BF16MatVec,
+    /// Dense f32 matvec: y = W x, W in plain row-major f32 layout.
+    /// The weight class for the small dense matrices that recur
+    /// across archs (low-rank projections, gates, mixers) where the
+    /// model stores f32 directly. No block structure, so there is
+    /// no group parameter.
+    F32MatVec,
+    /// Grouped RMSNorm over the input vector: the vector is read
+    /// as `streams` independent segments of equal width, and each
+    /// segment is RMS-normed with its own slice of the gamma
+    /// vector. This is the multi-stream residual layout (hyper-
+    /// connection style wide streams, grouped heads, per-stream
+    /// PLE norms): the stream count is a program parameter, the
+    /// segment width comes from the shape. If present it must be
+    /// first, like RmsNorm. Today it lowers only through the f32
+    /// runner (the dense-weight chains it exists for); the builder
+    /// rejects pairing it with a quantized matvec stage.
+    GroupedRmsNorm { eps: f32, streams: usize },
     /// y = silu(gate) * up. Only legal directly after DualTernaryMatVec.
     SiluMul,
 }
@@ -119,14 +141,31 @@ impl KernelBuilder {
                         return Err(KeelError::BadGroup(group));
                     }
                 }
+                Stage::GroupedRmsNorm { eps, streams } => {
+                    if eps <= 0.0 {
+                        return Err(KeelError::BadEps(eps));
+                    }
+                    if streams == 0 {
+                        return Err(KeelError::BadGroup(streams));
+                    }
+                    if i != 0 {
+                        return Err(KeelError::BadStageOrder(
+                            "GroupedRmsNorm must be the first stage".into(),
+                        ));
+                    }
+                }
                 Stage::Q4MatVec
                 | Stage::Q6KMatVec
                 | Stage::Q4KMatVec
                 | Stage::Q5KMatVec
                 | Stage::Q8_0MatVec
+
+                | Stage::Q2KMatVec
+
                 | Stage::Mxfp4MatVec
                 | Stage::F16MatVec
-                | Stage::BF16MatVec => {}
+                | Stage::BF16MatVec
+                | Stage::F32MatVec => {}
                 Stage::SiluMul => {
                     let prev_ok = i > 0
                         && matches!(self.stages[i - 1], Stage::DualTernaryMatVec { .. });
@@ -148,14 +187,48 @@ impl KernelBuilder {
                 | Stage::Q4KMatVec
                 | Stage::Q5KMatVec
                 | Stage::Q8_0MatVec
+
+                | Stage::Q2KMatVec
+
                 | Stage::Mxfp4MatVec
                 | Stage::F16MatVec
                 | Stage::BF16MatVec
+                | Stage::F32MatVec
             )
         });
         if !has_matvec {
             return Err(KeelError::BadStageOrder(
                 "program needs at least one matvec stage".into(),
+            ));
+        }
+        // GroupedRmsNorm lowers only through the f32 runner today;
+        // reject pairing it with a quantized matvec stage here so
+        // no other runner can silently skip the norm.
+        if self
+            .stages
+            .iter()
+            .any(|s| matches!(s, Stage::GroupedRmsNorm { .. }))
+            && self.stages.iter().any(|s| {
+                matches!(
+                    s,
+                    Stage::TernaryMatVec { .. }
+                        | Stage::DualTernaryMatVec { .. }
+                        | Stage::Q4MatVec
+                        | Stage::Q6KMatVec
+                        | Stage::Q4KMatVec
+                        | Stage::Q5KMatVec
+                        | Stage::Q8_0MatVec
+
+                        | Stage::Q2KMatVec
+
+                        | Stage::Mxfp4MatVec
+                        | Stage::F16MatVec
+                        | Stage::BF16MatVec
+                )
+            })
+        {
+            return Err(KeelError::BadStageOrder(
+                "GroupedRmsNorm pairs only with F32MatVec stages".into(),
             ));
         }
         Ok(KernelProgram { name: self.name, stages: self.stages })
@@ -199,6 +272,46 @@ impl KernelProgram {
             _ => None,
         })
     }
+    fn grouped_norm(&self) -> Option<(f32, usize)> {
+        self.stages.iter().find_map(|s| match s {
+            Stage::GroupedRmsNorm { eps, streams } => Some((*eps, *streams)),
+            _ => None,
+        })
+    }
+
+    /// Materialize the program's head norm (RmsNorm or
+    /// GroupedRmsNorm) on a CPU input vector. The generated Metal
+    /// kernels recompute the norm internally; composite ops that
+    /// need the normed vector itself (gate mixes that read both
+    /// the normed input and a projection of it) use this instead
+    /// of re-deriving it outside the program. A program with no
+    /// norm head returns the input unchanged.
+    pub fn run_cpu_norm(&self, x: &[f32], norm_w: Option<&[f32]>) -> Result<Vec<f32>, KeelError> {
+        if let Some(eps) = self.eps() {
+            let w = norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+            if w.len() != x.len() {
+                return Err(KeelError::ShapeMismatch("norm_w len != x len".into()));
+            }
+            return Ok(kernels::rmsnorm(x, w, eps));
+        }
+        if let Some((eps, streams)) = self.grouped_norm() {
+            let w = norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+            if w.len() != x.len() || streams == 0 || x.len() % streams != 0 {
+                return Err(KeelError::ShapeMismatch(format!(
+                    "grouped norm: x len {} over {streams} streams",
+                    x.len()
+                )));
+            }
+            let seg = x.len() / streams;
+            let mut out = vec![0f32; x.len()];
+            for s in 0..streams {
+                let n = kernels::rmsnorm(&x[s * seg..(s + 1) * seg], &w[s * seg..(s + 1) * seg], eps);
+                out[s * seg..(s + 1) * seg].copy_from_slice(&n);
+            }
+            return Ok(out);
+        }
+        Ok(x.to_vec())
+    }
     fn is_dual(&self) -> bool {
         self.stages
             .iter()
@@ -221,9 +334,14 @@ impl KernelProgram {
                 Stage::Q4KMatVec => "q4k_matvec(gguf-block256)".to_string(),
                 Stage::Q5KMatVec => "q5k_matvec(gguf-block256)".to_string(),
                 Stage::Q8_0MatVec => "q8_0_matvec(gguf-block32)".to_string(),
+                Stage::Q2KMatVec => "q2k_matvec(gguf-block256)".to_string(),
                 Stage::Mxfp4MatVec => "mxfp4_matvec(gguf-block32)".to_string(),
                 Stage::F16MatVec => "f16_matvec".to_string(),
                 Stage::BF16MatVec => "bf16_matvec".to_string(),
+                Stage::F32MatVec => "f32_matvec".to_string(),
+                Stage::GroupedRmsNorm { eps, streams } => {
+                    format!("grouped_rmsnorm(eps={eps}, streams={streams})")
+                }
                 Stage::SiluMul => "silu_mul".to_string(),
             })
             .collect();
@@ -509,6 +627,71 @@ impl KernelProgram {
     }
 
     /// CPU reference for GGUF MXFP4 (17 bytes per 32 elements).
+    /// CPU reference for a program whose matvec stage is Q2KMatVec:
+    /// GGUF Q2_K dequantize-and-dot, one row at a time, with the
+    /// optional RmsNorm stage applied first (same contract as
+    /// `run_cpu_q8_0`). `packed` is the raw GGUF block stream
+    /// (rows * (cols/256) * 84 bytes). The row dequantizer is the
+    /// ggml-verified `dequant_q2k_row`; the generated MSL kernel is
+    /// written independently from the same block spec.
+    pub fn run_cpu_q2k(
+        &self,
+        x_in: &[f32],
+        norm_w: Option<&[f32]>,
+        packed: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if !self.stages.iter().any(|s| matches!(s, Stage::Q2KMatVec)) {
+            return Err(KeelError::BadStageOrder(
+                "run_cpu_q2k needs a Q2KMatVec stage".into(),
+            ));
+        }
+        if rows == 0 || cols == 0 || cols % 256 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "q2k needs rows > 0 and cols % 256 == 0, got rows={rows} cols={cols}"
+            )));
+        }
+        if x_in.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!(
+                "x len {} != cols {}",
+                x_in.len(),
+                cols
+            )));
+        }
+        let row_bytes = (cols / 256) * 84;
+        if packed.len() != rows * row_bytes {
+            return Err(KeelError::ShapeMismatch(format!(
+                "packed len {} != rows*row_bytes {}",
+                packed.len(),
+                rows * row_bytes
+            )));
+        }
+        let normed: Vec<f32>;
+        let x: &[f32] = match self.eps() {
+            Some(eps) => {
+                let w = norm_w.ok_or(KeelError::MissingInput("norm_w"))?;
+                if w.len() != cols {
+                    return Err(KeelError::ShapeMismatch("norm_w len != cols".into()));
+                }
+                normed = kernels::rmsnorm(x_in, w, eps);
+                &normed
+            }
+            None => x_in,
+        };
+        let mut y = vec![0f32; rows];
+        let mut rowbuf = vec![0f32; cols];
+        for row in 0..rows {
+            dequant_q2k_row(&packed[row * row_bytes..(row + 1) * row_bytes], &mut rowbuf);
+            let mut acc = 0f32;
+            for j in 0..cols {
+                acc += rowbuf[j] * x[j];
+            }
+            y[row] = acc;
+        }
+        Ok(y)
+    }
+
     pub fn run_cpu_mxfp4(
         &self,
         x: &[f32],
@@ -627,6 +810,59 @@ impl KernelProgram {
                 let bits = u16::from_le_bytes([row[2 * c], row[2 * c + 1]]);
                 let w = f32::from_bits((bits as u32) << 16);
                 acc += w * x[c];
+            }
+            *out = acc;
+        });
+        Ok(y)
+    }
+
+    /// CPU reference for a program whose matvec stage is F32MatVec:
+    /// plain dense f32 dot products, one row at a time, with the
+    /// program's head norm (RmsNorm or GroupedRmsNorm) applied
+    /// first when present (same contract as the other `run_cpu_*`
+    /// runners). `w` is the row-major [rows x cols] f32 matrix.
+    /// This is the gate reference for the dense-weight chains
+    /// (low-rank projections, mixers, gates) whose weights models
+    /// store as f32.
+    pub fn run_cpu_f32(
+        &self,
+        x_in: &[f32],
+        norm_w: Option<&[f32]>,
+        w: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, KeelError> {
+        if !self.stages.iter().any(|s| matches!(s, Stage::F32MatVec)) {
+            return Err(KeelError::BadStageOrder(
+                "run_cpu_f32 needs an F32MatVec stage".into(),
+            ));
+        }
+        if rows == 0 || cols == 0 || x_in.len() != cols {
+            return Err(KeelError::ShapeMismatch(format!(
+                "f32 bad shape {rows}x{cols} for x len {}",
+                x_in.len()
+            )));
+        }
+        if w.len() != rows * cols {
+            return Err(KeelError::ShapeMismatch(format!(
+                "f32 weights len {} != rows*cols {}",
+                w.len(),
+                rows * cols
+            )));
+        }
+        let normed;
+        let x: &[f32] = if self.eps().is_some() || self.grouped_norm().is_some() {
+            normed = self.run_cpu_norm(x_in, norm_w)?;
+            &normed
+        } else {
+            x_in
+        };
+        let mut y = vec![0f32; rows];
+        y.par_iter_mut().enumerate().for_each(|(r, out)| {
+            let row = &w[r * cols..(r + 1) * cols];
+            let mut acc = 0f32;
+            for c in 0..cols {
+                acc += row[c] * x[c];
             }
             *out = acc;
         });
@@ -1507,6 +1743,74 @@ kernel void {fn_name}(
         let c1 = Self::emit_f16_mma_direct_chunk("(sa + 2048u)", x_base_hi);
         format!(
             "            threadgroup_barrier(mem_flags::mem_threadgroup);\n{c0}{c1}            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        )
+    }
+
+    /// Q4-D stage 9: weight-residual MMA step for a 32-column
+    /// tile — the same DIRECT_B chunk run over BOTH weight
+    /// planes: the fp16 hi tile at `sa` and the residual (lo)
+    /// tile at `sa + 2048`, against the same activation tile.
+    /// The pair reconstructs each dequantized weight to ~2^-22
+    /// relative (the stock fp16 tile alone is ~2^-11), at 2x the
+    /// MMA count of `emit_f16_mma_tile`.
+    fn emit_f16_mma_tile_wres(x_base_expr: &str) -> String {
+        let c0 = Self::emit_f16_mma_direct_chunk("sa", x_base_expr);
+        let c1 = Self::emit_f16_mma_direct_chunk("(sa + 2048u)", x_base_expr);
+        format!(
+            "            threadgroup_barrier(mem_flags::mem_threadgroup);\n{c0}{c1}            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        )
+    }
+
+    /// Q4-D stage 9: BK=64 split-32 weight-residual step — four
+    /// chunks over the plane layout [hiA | hiB | loA | loB]
+    /// (2048 halves each, 16 KB total): hi half-tiles at `sa`
+    /// and `sa + 2048`, their residual planes at `sa + 4096`
+    /// and `sa + 6144`.
+    fn emit_f16_mma_tile_bk64_wres(x_base_lo: &str, x_base_hi: &str) -> String {
+        let c0 = Self::emit_f16_mma_direct_chunk("sa", x_base_lo);
+        let c1 = Self::emit_f16_mma_direct_chunk("(sa + 4096u)", x_base_lo);
+        let c2 = Self::emit_f16_mma_direct_chunk("(sa + 2048u)", x_base_hi);
+        let c3 = Self::emit_f16_mma_direct_chunk("(sa + 6144u)", x_base_hi);
+        format!(
+            "            threadgroup_barrier(mem_flags::mem_threadgroup);\n{c0}{c1}{c2}{c3}            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        )
+    }
+
+    /// Q4-D stage 10: fused 3-product weight-residual MMA step
+    /// for a 32-column tile — ONE step accumulating
+    /// hi_w.x_hi + lo_w.x_hi + hi_w.x_lo into the same
+    /// accumulators, dropping only the lo_w.x_lo term (~2^-33
+    /// relative, the product of the two residuals the stage-9
+    /// decomposition priced as second-order). Against stage 9's
+    /// combo B (two `bw` dispatches = 4 chunks + 2 dequant
+    /// passes + a caller-side add), this is 3 chunks, 1 dequant
+    /// pass, no second output. Buffer(1) holds both split
+    /// activation planes back to back ([hi | lo], each
+    /// inn x k_pad halves); `plane` is the lo plane's K-axis
+    /// offset in elements (= inn).
+    fn emit_f16_mma_tile_wres3(x_base_expr: &str, plane: usize) -> String {
+        let c0 = Self::emit_f16_mma_direct_chunk("sa", x_base_expr);
+        let c1 = Self::emit_f16_mma_direct_chunk("(sa + 2048u)", x_base_expr);
+        let c2 = Self::emit_f16_mma_direct_chunk("sa", &format!("({x_base_expr}) + {plane}u"));
+        format!(
+            "            threadgroup_barrier(mem_flags::mem_threadgroup);\n{c0}{c1}{c2}            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        )
+    }
+
+    /// Q4-D stage 10: BK=64 fused 3-product step — six chunks
+    /// over the [hiA | hiB | loA | loB] plane layout (2048
+    /// halves each): both weight planes against x_hi (4
+    /// chunks), the hi weight plane against x_lo (2 chunks);
+    /// the two lo_w.x_lo chunks are dropped.
+    fn emit_f16_mma_tile_bk64_wres3(x_base_lo: &str, x_base_hi: &str, plane: usize) -> String {
+        let c0 = Self::emit_f16_mma_direct_chunk("sa", x_base_lo);
+        let c1 = Self::emit_f16_mma_direct_chunk("(sa + 4096u)", x_base_lo);
+        let c2 = Self::emit_f16_mma_direct_chunk("(sa + 2048u)", x_base_hi);
+        let c3 = Self::emit_f16_mma_direct_chunk("(sa + 6144u)", x_base_hi);
+        let c4 = Self::emit_f16_mma_direct_chunk("sa", &format!("({x_base_lo}) + {plane}u"));
+        let c5 = Self::emit_f16_mma_direct_chunk("(sa + 2048u)", &format!("({x_base_hi}) + {plane}u"));
+        format!(
+            "            threadgroup_barrier(mem_flags::mem_threadgroup);\n{c0}{c1}{c2}{c3}{c4}{c5}            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         )
     }
 
@@ -3186,6 +3490,343 @@ kernel void {fn_name}(
         self.msl_q5k_batch_ex(rows, cols, k, true)
     }
 
+    /// Q4-D stage 9: weight-residual DIRECT_B variant of the
+    /// Q4_K batch kernel (`k >= 9` form only). The dequant runs
+    /// in f32 (exact for Q4_K: fp16 scale/min times 6-bit
+    /// sub-scales and 4-bit quants) and each value is stored as
+    /// an fp16 hi/lo pair — hi at the stock tile offsets, lo in
+    /// the second tile pair — so the MMA step reconstructs the
+    /// weights to ~2^-22 relative instead of the stock tile's
+    /// ~2^-11. 2x the MMA count of the stock kernel; the
+    /// activation side is unchanged (x_ht fp16). Separate
+    /// generator (stock pipes stay byte-identical); selected by
+    /// the stage-9 tier in the runtime, never by default.
+    pub fn msl_q4k_batch_w(&self, rows: usize, cols: usize, k: usize) -> String {
+        assert!(cols % 256 == 0, "q4k_batch_w cols must be a multiple of 256");
+        assert!(rows > 0 && k >= 9 && k <= 512, "q4k_batch_w requires rows>0, k in 9..=512");
+        let nb = cols / 256;
+        let row_bytes = nb * 144;
+        let fn_name = format!("keel_{}_q4k_bw", self.name);
+        let mma_64 = Self::emit_f16_mma_tile_bk64_wres("b * 256u + c * 64u", "b * 256u + c * 64u + 32u");
+        let k_loop = format!(
+            r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 144ul;
+        half2 dm = *(device const half2*)blk;
+        uint s0 = *(device const uint*)(blk + 4u);
+        uint s1 = *(device const uint*)(blk + 8u);
+        uint s2 = *(device const uint*)(blk + 12u);
+
+        #pragma unroll
+        for (uint c = 0u; c < 4u; c++) {{
+            uint sh = (c & 1u) << 4u;
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = (c < 2u) ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = (c < 2u) ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = (c < 2u) ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = (c < 2u) ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            float fd1 = float(dm.x) * float(sc_lo), fmn1 = float(dm.y) * float(m_lo);
+            float fd2 = float(dm.x) * float(sc_hi), fmn2 = float(dm.y) * float(m_hi);
+            uint4 qv = *(device const uint4*)(blk + 16u + c * 32u + t_half * 16u);
+            uchar4 b0 = as_type<uchar4>(qv.x), b1 = as_type<uchar4>(qv.y);
+            uchar4 b2 = as_type<uchar4>(qv.z), b3 = as_type<uchar4>(qv.w);
+            threadgroup half4* d0 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+            threadgroup half4* d1 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
+            threadgroup half4* e0 = (threadgroup half4*)(sa + 4096u + r_loc * 32u + t_half * 16u);
+            threadgroup half4* e1 = (threadgroup half4*)(sa + 6144u + r_loc * 32u + t_half * 16u);
+            float4 v0 = fma(float4(b0 & uchar(0x0Fu)), fd1, -fmn1);
+            float4 v1 = fma(float4(b1 & uchar(0x0Fu)), fd1, -fmn1);
+            float4 v2 = fma(float4(b2 & uchar(0x0Fu)), fd1, -fmn1);
+            float4 v3 = fma(float4(b3 & uchar(0x0Fu)), fd1, -fmn1);
+            half4 g0 = half4(v0); d0[0] = g0; e0[0] = half4(v0 - float4(g0));
+            half4 g1 = half4(v1); d0[1] = g1; e0[1] = half4(v1 - float4(g1));
+            half4 g2 = half4(v2); d0[2] = g2; e0[2] = half4(v2 - float4(g2));
+            half4 g3 = half4(v3); d0[3] = g3; e0[3] = half4(v3 - float4(g3));
+            float4 w0 = fma(float4(b0 >> uchar(4u)), fd2, -fmn2);
+            float4 w1 = fma(float4(b1 >> uchar(4u)), fd2, -fmn2);
+            float4 w2 = fma(float4(b2 >> uchar(4u)), fd2, -fmn2);
+            float4 w3 = fma(float4(b3 >> uchar(4u)), fd2, -fmn2);
+            half4 j0 = half4(w0); d1[0] = j0; e1[0] = half4(w0 - float4(j0));
+            half4 j1 = half4(w1); d1[1] = j1; e1[1] = half4(w1 - float4(j1));
+            half4 j2 = half4(w2); d1[2] = j2; e1[2] = half4(w2 - float4(j2));
+            half4 j3 = half4(w3); d1[3] = j3; e1[3] = half4(w3 - float4(j3));
+{mma_64}        }}
+    }}"#
+        );
+        Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, 0.0, 64 * 128, &k_loop)
+    }
+
+    pub fn msl_q4k_batch_w3(&self, rows: usize, cols: usize, k: usize) -> String {
+        assert!(cols % 256 == 0, "q4k_batch_w cols must be a multiple of 256");
+        assert!(rows > 0 && k >= 9 && k <= 512, "q4k_batch_w requires rows>0, k in 9..=512");
+        let nb = cols / 256;
+        let row_bytes = nb * 144;
+        let fn_name = format!("keel_{}_q4k_bw3", self.name);
+        let mma_64 = Self::emit_f16_mma_tile_bk64_wres3("b * 256u + c * 64u", "b * 256u + c * 64u + 32u", cols);
+        let k_loop = format!(
+            r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 144ul;
+        half2 dm = *(device const half2*)blk;
+        uint s0 = *(device const uint*)(blk + 4u);
+        uint s1 = *(device const uint*)(blk + 8u);
+        uint s2 = *(device const uint*)(blk + 12u);
+
+        #pragma unroll
+        for (uint c = 0u; c < 4u; c++) {{
+            uint sh = (c & 1u) << 4u;
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = (c < 2u) ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = (c < 2u) ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = (c < 2u) ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = (c < 2u) ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            float fd1 = float(dm.x) * float(sc_lo), fmn1 = float(dm.y) * float(m_lo);
+            float fd2 = float(dm.x) * float(sc_hi), fmn2 = float(dm.y) * float(m_hi);
+            uint4 qv = *(device const uint4*)(blk + 16u + c * 32u + t_half * 16u);
+            uchar4 b0 = as_type<uchar4>(qv.x), b1 = as_type<uchar4>(qv.y);
+            uchar4 b2 = as_type<uchar4>(qv.z), b3 = as_type<uchar4>(qv.w);
+            threadgroup half4* d0 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+            threadgroup half4* d1 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
+            threadgroup half4* e0 = (threadgroup half4*)(sa + 4096u + r_loc * 32u + t_half * 16u);
+            threadgroup half4* e1 = (threadgroup half4*)(sa + 6144u + r_loc * 32u + t_half * 16u);
+            float4 v0 = fma(float4(b0 & uchar(0x0Fu)), fd1, -fmn1);
+            float4 v1 = fma(float4(b1 & uchar(0x0Fu)), fd1, -fmn1);
+            float4 v2 = fma(float4(b2 & uchar(0x0Fu)), fd1, -fmn1);
+            float4 v3 = fma(float4(b3 & uchar(0x0Fu)), fd1, -fmn1);
+            half4 g0 = half4(v0); d0[0] = g0; e0[0] = half4(v0 - float4(g0));
+            half4 g1 = half4(v1); d0[1] = g1; e0[1] = half4(v1 - float4(g1));
+            half4 g2 = half4(v2); d0[2] = g2; e0[2] = half4(v2 - float4(g2));
+            half4 g3 = half4(v3); d0[3] = g3; e0[3] = half4(v3 - float4(g3));
+            float4 w0 = fma(float4(b0 >> uchar(4u)), fd2, -fmn2);
+            float4 w1 = fma(float4(b1 >> uchar(4u)), fd2, -fmn2);
+            float4 w2 = fma(float4(b2 >> uchar(4u)), fd2, -fmn2);
+            float4 w3 = fma(float4(b3 >> uchar(4u)), fd2, -fmn2);
+            half4 j0 = half4(w0); d1[0] = j0; e1[0] = half4(w0 - float4(j0));
+            half4 j1 = half4(w1); d1[1] = j1; e1[1] = half4(w1 - float4(j1));
+            half4 j2 = half4(w2); d1[2] = j2; e1[2] = half4(w2 - float4(j2));
+            half4 j3 = half4(w3); d1[3] = j3; e1[3] = half4(w3 - float4(j3));
+{mma_64}        }}
+    }}"#
+        );
+        Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, 0.0, 64 * 128, &k_loop)
+    }
+
+    /// Q4-D stage 9: weight-residual DIRECT_B variant of the
+    /// Q6_K batch kernel (`k >= 9` form only). Same quadrant
+    /// interleave and scale indexing as the stock kernel, but
+    /// the dequant runs in f32 (exact for Q6_K: fp16 scale
+    /// times int8 sub-scales and 6-bit quants) and each value is
+    /// stored as an fp16 hi/lo pair — hi at the stock tile
+    /// offsets, lo one tile later — so the MMA step
+    /// reconstructs the weights to ~2^-22 relative instead of
+    /// the stock tile's ~2^-11. 2x the MMA count.
+    pub fn msl_q6k_batch_w(&self, rows: usize, cols: usize, cap: f32, k: usize) -> String {
+        assert!(cols % 256 == 0, "q6k_batch_w cols must be a multiple of 256");
+        assert!(rows > 0 && k >= 9 && k <= 512, "q6k_batch_w requires rows>0, k in 9..=512");
+        let nb = cols / 256;
+        let row_bytes = nb * 210;
+        let fn_name = format!("keel_{}_q6k_bw", self.name);
+        let stores = |tag: &str, exprs: [&str; 4], fds: &str| -> String {
+            let mut s = String::new();
+            for (j, e) in exprs.iter().enumerate() {
+                s.push_str(&format!(
+                    "                float4 v{tag}{j} = fma(float4({e}), {fds}, -32.0f * {fds});\n                half4 g{tag}{j} = half4(v{tag}{j});\n                d0[{j}] = g{tag}{j};\n                e0[{j}] = half4(v{tag}{j} - float4(g{tag}{j}));\n"
+                ));
+            }
+            s
+        };
+        let q0 = stores("a", [
+            "(l0 & uchar(0x0Fu)) | ((h0 & uchar(0x03u)) << uchar(4u))",
+            "(l1 & uchar(0x0Fu)) | ((h1 & uchar(0x03u)) << uchar(4u))",
+            "(l2 & uchar(0x0Fu)) | ((h2 & uchar(0x03u)) << uchar(4u))",
+            "(l3 & uchar(0x0Fu)) | ((h3 & uchar(0x03u)) << uchar(4u))",
+        ], "fds0");
+        let q2 = stores("b", [
+            "(l0 >> uchar(4u)) | (h0 & uchar(0x30u))",
+            "(l1 >> uchar(4u)) | (h1 & uchar(0x30u))",
+            "(l2 >> uchar(4u)) | (h2 & uchar(0x30u))",
+            "(l3 >> uchar(4u)) | (h3 & uchar(0x30u))",
+        ], "fds2");
+        let q1 = stores("c", [
+            "(l0 & uchar(0x0Fu)) | ((h0 & uchar(0x0Cu)) << uchar(2u))",
+            "(l1 & uchar(0x0Fu)) | ((h1 & uchar(0x0Cu)) << uchar(2u))",
+            "(l2 & uchar(0x0Fu)) | ((h2 & uchar(0x0Cu)) << uchar(2u))",
+            "(l3 & uchar(0x0Fu)) | ((h3 & uchar(0x0Cu)) << uchar(2u))",
+        ], "fds1");
+        let q3 = stores("d", [
+            "(l0 >> uchar(4u)) | ((h0 & uchar(0xC0u)) >> uchar(2u))",
+            "(l1 >> uchar(4u)) | ((h1 & uchar(0xC0u)) >> uchar(2u))",
+            "(l2 >> uchar(4u)) | ((h2 & uchar(0xC0u)) >> uchar(2u))",
+            "(l3 >> uchar(4u)) | ((h3 & uchar(0xC0u)) >> uchar(2u))",
+        ], "fds3");
+        let mma_q0 = Self::emit_f16_mma_tile_wres("b * 256u + n * 128u");
+        let mma_q2 = Self::emit_f16_mma_tile_wres("b * 256u + n * 128u + 64u");
+        let mma_q1 = Self::emit_f16_mma_tile_wres("b * 256u + n * 128u + 32u");
+        let mma_q3 = Self::emit_f16_mma_tile_wres("b * 256u + n * 128u + 96u");
+        let k_loop = format!(
+            r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 210ul;
+        half d = *(device const half*)(blk + 208u);
+        float fd = float(d);
+        #pragma unroll
+        for (uint n = 0u; n < 2u; n++) {{
+            device const ushort* ql0p = (device const ushort*)(blk + n * 64u + t_half * 16u);
+            device const ushort* ql1p = ql0p + 16u;
+            device const ushort* qhp  = (device const ushort*)(blk + 128u + n * 32u + t_half * 16u);
+            device const char* sc = (device const char*)(blk + 192u + n * 8u + t_half);
+            float fds0 = fd * float(sc[0]), fds1 = fd * float(sc[2]), fds2 = fd * float(sc[4]), fds3 = fd * float(sc[6]);
+            threadgroup half4* d0 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+            threadgroup half4* e0 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
+            uchar4 h0 = as_type<uchar4>(ushort2(qhp[0], qhp[1])), h1 = as_type<uchar4>(ushort2(qhp[2], qhp[3]));
+            uchar4 h2 = as_type<uchar4>(ushort2(qhp[4], qhp[5])), h3 = as_type<uchar4>(ushort2(qhp[6], qhp[7]));
+            {{
+                uchar4 l0 = as_type<uchar4>(ushort2(ql0p[0], ql0p[1])), l1 = as_type<uchar4>(ushort2(ql0p[2], ql0p[3]));
+                uchar4 l2 = as_type<uchar4>(ushort2(ql0p[4], ql0p[5])), l3 = as_type<uchar4>(ushort2(ql0p[6], ql0p[7]));
+{q0}{mma_q0}{q2}{mma_q2}            }}
+            {{
+                uchar4 l0 = as_type<uchar4>(ushort2(ql1p[0], ql1p[1])), l1 = as_type<uchar4>(ushort2(ql1p[2], ql1p[3]));
+                uchar4 l2 = as_type<uchar4>(ushort2(ql1p[4], ql1p[5])), l3 = as_type<uchar4>(ushort2(ql1p[6], ql1p[7]));
+{q1}{mma_q1}{q3}{mma_q3}            }}
+        }}
+    }}"#
+        );
+        Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, cap, 64 * 64, &k_loop)
+    }
+
+    pub fn msl_q6k_batch_w3(&self, rows: usize, cols: usize, cap: f32, k: usize) -> String {
+        assert!(cols % 256 == 0, "q6k_batch_w cols must be a multiple of 256");
+        assert!(rows > 0 && k >= 9 && k <= 512, "q6k_batch_w requires rows>0, k in 9..=512");
+        let nb = cols / 256;
+        let row_bytes = nb * 210;
+        let fn_name = format!("keel_{}_q6k_bw3", self.name);
+        let stores = |tag: &str, exprs: [&str; 4], fds: &str| -> String {
+            let mut s = String::new();
+            for (j, e) in exprs.iter().enumerate() {
+                s.push_str(&format!(
+                    "                float4 v{tag}{j} = fma(float4({e}), {fds}, -32.0f * {fds});\n                half4 g{tag}{j} = half4(v{tag}{j});\n                d0[{j}] = g{tag}{j};\n                e0[{j}] = half4(v{tag}{j} - float4(g{tag}{j}));\n"
+                ));
+            }
+            s
+        };
+        let q0 = stores("a", [
+            "(l0 & uchar(0x0Fu)) | ((h0 & uchar(0x03u)) << uchar(4u))",
+            "(l1 & uchar(0x0Fu)) | ((h1 & uchar(0x03u)) << uchar(4u))",
+            "(l2 & uchar(0x0Fu)) | ((h2 & uchar(0x03u)) << uchar(4u))",
+            "(l3 & uchar(0x0Fu)) | ((h3 & uchar(0x03u)) << uchar(4u))",
+        ], "fds0");
+        let q2 = stores("b", [
+            "(l0 >> uchar(4u)) | (h0 & uchar(0x30u))",
+            "(l1 >> uchar(4u)) | (h1 & uchar(0x30u))",
+            "(l2 >> uchar(4u)) | (h2 & uchar(0x30u))",
+            "(l3 >> uchar(4u)) | (h3 & uchar(0x30u))",
+        ], "fds2");
+        let q1 = stores("c", [
+            "(l0 & uchar(0x0Fu)) | ((h0 & uchar(0x0Cu)) << uchar(2u))",
+            "(l1 & uchar(0x0Fu)) | ((h1 & uchar(0x0Cu)) << uchar(2u))",
+            "(l2 & uchar(0x0Fu)) | ((h2 & uchar(0x0Cu)) << uchar(2u))",
+            "(l3 & uchar(0x0Fu)) | ((h3 & uchar(0x0Cu)) << uchar(2u))",
+        ], "fds1");
+        let q3 = stores("d", [
+            "(l0 >> uchar(4u)) | ((h0 & uchar(0xC0u)) >> uchar(2u))",
+            "(l1 >> uchar(4u)) | ((h1 & uchar(0xC0u)) >> uchar(2u))",
+            "(l2 >> uchar(4u)) | ((h2 & uchar(0xC0u)) >> uchar(2u))",
+            "(l3 >> uchar(4u)) | ((h3 & uchar(0xC0u)) >> uchar(2u))",
+        ], "fds3");
+        let mma_q0 = Self::emit_f16_mma_tile_wres3("b * 256u + n * 128u", cols);
+        let mma_q2 = Self::emit_f16_mma_tile_wres3("b * 256u + n * 128u + 64u", cols);
+        let mma_q1 = Self::emit_f16_mma_tile_wres3("b * 256u + n * 128u + 32u", cols);
+        let mma_q3 = Self::emit_f16_mma_tile_wres3("b * 256u + n * 128u + 96u", cols);
+        let k_loop = format!(
+            r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 210ul;
+        half d = *(device const half*)(blk + 208u);
+        float fd = float(d);
+        #pragma unroll
+        for (uint n = 0u; n < 2u; n++) {{
+            device const ushort* ql0p = (device const ushort*)(blk + n * 64u + t_half * 16u);
+            device const ushort* ql1p = ql0p + 16u;
+            device const ushort* qhp  = (device const ushort*)(blk + 128u + n * 32u + t_half * 16u);
+            device const char* sc = (device const char*)(blk + 192u + n * 8u + t_half);
+            float fds0 = fd * float(sc[0]), fds1 = fd * float(sc[2]), fds2 = fd * float(sc[4]), fds3 = fd * float(sc[6]);
+            threadgroup half4* d0 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+            threadgroup half4* e0 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
+            uchar4 h0 = as_type<uchar4>(ushort2(qhp[0], qhp[1])), h1 = as_type<uchar4>(ushort2(qhp[2], qhp[3]));
+            uchar4 h2 = as_type<uchar4>(ushort2(qhp[4], qhp[5])), h3 = as_type<uchar4>(ushort2(qhp[6], qhp[7]));
+            {{
+                uchar4 l0 = as_type<uchar4>(ushort2(ql0p[0], ql0p[1])), l1 = as_type<uchar4>(ushort2(ql0p[2], ql0p[3]));
+                uchar4 l2 = as_type<uchar4>(ushort2(ql0p[4], ql0p[5])), l3 = as_type<uchar4>(ushort2(ql0p[6], ql0p[7]));
+{q0}{mma_q0}{q2}{mma_q2}            }}
+            {{
+                uchar4 l0 = as_type<uchar4>(ushort2(ql1p[0], ql1p[1])), l1 = as_type<uchar4>(ushort2(ql1p[2], ql1p[3]));
+                uchar4 l2 = as_type<uchar4>(ushort2(ql1p[4], ql1p[5])), l3 = as_type<uchar4>(ushort2(ql1p[6], ql1p[7]));
+{q1}{mma_q1}{q3}{mma_q3}            }}
+        }}
+    }}"#
+        );
+        Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, cap, 64 * 64, &k_loop)
+    }
+
+    /// Q4-D stage 9: weight-residual DIRECT_B variant of the
+    /// Q8_0 batch kernel (`k >= 9` form only). The dequant runs
+    /// in f32 (exact for Q8_0: fp16 scale times int8 quants)
+    /// and each value is stored as an fp16 hi/lo pair — hi at
+    /// the stock tile offsets, lo one tile later — so the MMA
+    /// step reconstructs the weights to ~2^-22 relative
+    /// instead of the stock tile's ~2^-11. 2x the MMA count.
+    pub fn msl_q8_0_batch_w(&self, rows: usize, cols: usize, k: usize) -> String {
+        assert!(cols % 32 == 0, "q8_0_batch_w cols must be a multiple of 32");
+        assert!(rows > 0 && k >= 9 && k <= 512, "q8_0_batch_w requires rows>0, k in 9..=512");
+        let nb = cols / 32;
+        let row_bytes = nb * 34;
+        let fn_name = format!("keel_{}_q8_0_bw", self.name);
+        let mma_tile = Self::emit_f16_mma_tile_wres("b * 32u");
+        let k_loop = format!(
+            r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 34ul;
+        half hd = *(device const half*)blk;
+        float fd = float(hd);
+        device const ushort* q0 = (device const ushort*)(blk + 2u + t_half * 16u);
+        threadgroup half4* da4 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+        threadgroup half4* db4 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
+        float4 v0 = float4(as_type<char4>(ushort2(q0[0], q0[1]))) * fd;
+        float4 v1 = float4(as_type<char4>(ushort2(q0[2], q0[3]))) * fd;
+        float4 v2 = float4(as_type<char4>(ushort2(q0[4], q0[5]))) * fd;
+        float4 v3 = float4(as_type<char4>(ushort2(q0[6], q0[7]))) * fd;
+        half4 g0 = half4(v0); da4[0] = g0; db4[0] = half4(v0 - float4(g0));
+        half4 g1 = half4(v1); da4[1] = g1; db4[1] = half4(v1 - float4(g1));
+        half4 g2 = half4(v2); da4[2] = g2; db4[2] = half4(v2 - float4(g2));
+        half4 g3 = half4(v3); da4[3] = g3; db4[3] = half4(v3 - float4(g3));
+{mma_tile}    }}"#
+        );
+        Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, 0.0, 64 * 64, &k_loop)
+    }
+
+    pub fn msl_q8_0_batch_w3(&self, rows: usize, cols: usize, k: usize) -> String {
+        assert!(cols % 32 == 0, "q8_0_batch_w cols must be a multiple of 32");
+        assert!(rows > 0 && k >= 9 && k <= 512, "q8_0_batch_w requires rows>0, k in 9..=512");
+        let nb = cols / 32;
+        let row_bytes = nb * 34;
+        let fn_name = format!("keel_{}_q8_0_bw3", self.name);
+        let mma_tile = Self::emit_f16_mma_tile_wres3("b * 32u", cols);
+        let k_loop = format!(
+            r#"    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = row_p + ulong(b) * 34ul;
+        half hd = *(device const half*)blk;
+        float fd = float(hd);
+        device const ushort* q0 = (device const ushort*)(blk + 2u + t_half * 16u);
+        threadgroup half4* da4 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+        threadgroup half4* db4 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
+        float4 v0 = float4(as_type<char4>(ushort2(q0[0], q0[1]))) * fd;
+        float4 v1 = float4(as_type<char4>(ushort2(q0[2], q0[3]))) * fd;
+        float4 v2 = float4(as_type<char4>(ushort2(q0[4], q0[5]))) * fd;
+        float4 v3 = float4(as_type<char4>(ushort2(q0[6], q0[7]))) * fd;
+        half4 g0 = half4(v0); da4[0] = g0; db4[0] = half4(v0 - float4(g0));
+        half4 g1 = half4(v1); da4[1] = g1; db4[1] = half4(v1 - float4(g1));
+        half4 g2 = half4(v2); da4[2] = g2; db4[2] = half4(v2 - float4(g2));
+        half4 g3 = half4(v3); da4[3] = g3; db4[3] = half4(v3 - float4(g3));
+{mma_tile}    }}"#
+        );
+        Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, 0.0, 64 * 64, &k_loop)
+    }
+
     pub fn msl_q5k_batch_ex(&self, rows: usize, cols: usize, k: usize, fp16_mma: bool) -> String {
         assert!(cols % 256 == 0, "q5k_batch cols must be a multiple of 256");
         assert!(rows > 0 && k >= 2 && k <= 512, "q5k_batch requires rows>0, k in 2..=512");
@@ -3823,6 +4464,179 @@ using namespace metal;
 // coalesced packed_char4 loads, 4x activation reuse.
 kernel void {fn_name}(
     device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 2u;
+    const uint il = (lane & 3u) << 3u;
+{rows_p_decl}    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint b = ix; b < {nb}u; b += 8u) {{
+        device const float* xb = x + b * 32u + il;
+        float4 x0 = *(device const float4*)(xb);
+        float4 x1 = *(device const float4*)(xb + 4u);
+{blk_decl}{row_body}    }}
+    float t0 = simd_sum(sum0);
+    float t1 = simd_sum(sum1);
+    float t2 = simd_sum(sum2);
+    float t3 = simd_sum(sum3);
+    if (lane == 0u) {{
+{s_write}    }}
+}}
+"#
+        )
+    }
+
+    /// Lower a Q2KMatVec program (GGUF block_q2_K, 84 bytes per 256
+    /// elements: 16 packed scale/min bytes, 64 2-bit quant bytes,
+    /// f16 d, f16 dmin) to a statically specialized Metal kernel.
+    /// Geometry: 4 simdgroups x 1 row = 4 rows/TG; each lane owns 8
+    /// consecutive elements of every 256-block, which is exactly one
+    /// (scale, min, shift) group in ggml's dequantize_row_q2_K walk,
+    /// so a lane's partial is dl * sum(q_i * x_i) - ml * sum(x_i).
+    /// Correctness-grade. Dispatch: `q2k_grid(rows)`.
+    pub fn msl_q2k(&self, rows: usize, cols: usize) -> String {
+        assert!(cols % 256 == 0, "q2k cols must be a multiple of 256");
+        assert!(rows > 0, "q2k rows must be > 0");
+        assert!(self.eps().is_none(), "msl_q2k does not yet lower RmsNorm");
+        let nb = cols / 256;
+        let row_bytes = nb * 84;
+        let fn_name = format!("keel_{}_q2k", self.name);
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q2_K v1: 4 simdgroups x 1 row (4 rows/TG); each lane owns 8
+// consecutive elements per 256-block (a single scale group).
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint row = tg * 4u + sg;
+    const uint rr = min(row, {rows}u - 1u);
+    device const uchar* rp = w + ulong(rr) * {row_bytes}ul;
+    const uint e0 = lane * 8u;
+    const uint hf = e0 >> 7u;
+    const uint rem = e0 & 127u;
+    const uint jj = rem >> 5u;
+    const uint grp = (rem >> 4u) & 1u;
+    const uint ll = rem & 15u;
+    const uint sc_idx = hf * 8u + jj * 2u + grp;
+    const uint shift = jj * 2u;
+    const uint qoff = 16u + hf * 32u + grp * 16u + ll;
+    float sum = 0.0f;
+    for (uint b = 0u; b < {nb}u; b++) {{
+        device const uchar* blk = rp + ulong(b) * 84ul;
+        float d = float(*(device const half*)(blk + 80u));
+        float dmin = float(*(device const half*)(blk + 82u));
+        const uint sc = blk[sc_idx];
+        const float dl = d * float(sc & 0xFu);
+        const float ml = dmin * float(sc >> 4u);
+        device const uchar* qb = blk + qoff;
+        device const float* xb = x + b * 256u + e0;
+        float4 x0 = *(device const float4*)(xb);
+        float4 x1 = *(device const float4*)(xb + 4u);
+        float qd = float((qb[0] >> shift) & 3u) * x0.x + float((qb[1] >> shift) & 3u) * x0.y
+                 + float((qb[2] >> shift) & 3u) * x0.z + float((qb[3] >> shift) & 3u) * x0.w
+                 + float((qb[4] >> shift) & 3u) * x1.x + float((qb[5] >> shift) & 3u) * x1.y
+                 + float((qb[6] >> shift) & 3u) * x1.z + float((qb[7] >> shift) & 3u) * x1.w;
+        float xs = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+        sum += dl * qd - ml * xs;
+    }}
+    const float t = simd_sum(sum);
+    if (lane == 0u && row < {rows}u) y[row] = t;
+}}
+"#
+        )
+    }
+
+    /// Lower an F32MatVec program (dense f32 row-major weights) to a
+    /// statically specialized Metal kernel. Same geometry as Q8_0:
+    /// 4 simdgroups x 4 rows = 16 rows/TG, 4 lanes per 32-element
+    /// block (8 blocks per simdgroup/iter), float4 weight loads.
+    /// Dispatch: `f32_grid(rows)`.
+    pub fn msl_f32(&self, rows: usize, cols: usize) -> String {
+        assert!(rows > 0, "f32 rows must be > 0");
+        assert!(self.eps().is_none(), "msl_f32 does not yet lower RmsNorm");
+        if cols % 32 != 0 {
+            // Narrow tensors (small ranks, gates) take the scalar
+            // variant: one thread per row, sequential dot. The
+            // wide path below stays the fast path; the choice is
+            // a shape rule of the lowering, not a model rule.
+            let fn_name = format!("keel_{}_f32s", self.name);
+            return format!(
+                r#"#include <metal_stdlib>
+using namespace metal;
+kernel void {fn_name}(device const float* w [[buffer(0)]],
+                       device const float* x [[buffer(1)]],
+                       device float* y [[buffer(2)]],
+                       uint row [[thread_position_in_grid]]) {{
+    if (row >= {rows}u) return;
+    device const float* wr = w + (ulong)row * {cols}u;
+    float acc = 0.0f;
+    for (uint j = 0; j < {cols}u; j++) acc += wr[j] * x[j];
+    y[row] = acc;
+}}
+"#
+            );
+        }
+        let nb = cols / 32;
+        let nsg = 4usize;
+        let nr = 4usize;
+        let fn_name = format!("keel_{}_f32", self.name);
+        let exact_rows = rows % 16 == 0;
+
+        let mut row_body = String::new();
+        let mut s_write = String::new();
+        for r in 0..nr {
+            let rb_expr = if exact_rows {
+                format!("device const float* rb = blk + {}ul;", r * cols)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const float* rb = w + ulong(rr_{r}) * {cols}ul + ulong(b) * 32ul;",
+                    rows - 1
+                )
+            };
+            row_body.push_str(&format!(
+                r#"        {{
+            {rb_expr}
+            float4 w0 = *(device const float4*)(rb + il);
+            float4 w1 = *(device const float4*)(rb + il + 4u);
+            sum{r} += dot(x0, w0) + dot(x1, w1);
+        }}
+"#
+            ));
+            if exact_rows {
+                s_write.push_str(&format!("        y[first_row + {r}u] = t{r};\n"));
+            } else {
+                s_write.push_str(&format!(
+                    "        if (first_row + {r}u < {rows}u) y[first_row + {r}u] = t{r};\n"
+                ));
+            }
+        }
+        let blk_decl = if exact_rows {
+            "        device const float* blk = rows_p + ulong(b) * 32ul;\n".to_string()
+        } else {
+            String::new()
+        };
+        let rows_p_decl = if exact_rows {
+            format!("    device const float* rows_p = w + ulong(first_row) * {cols}ul;\n")
+        } else {
+            String::new()
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel F32 v1: 4 simdgroups x 4 rows (16 rows/TG), 4 lanes/block
+// (8 blocks/iter), float4 loads, 4x activation reuse.
+kernel void {fn_name}(
+    device const float* w [[buffer(0)]],
     device const float* x [[buffer(1)]],
     device float* y [[buffer(2)]],
     uint tg [[threadgroup_position_in_grid]],
@@ -5944,6 +6758,56 @@ kernel void keel_f32_to_f16_t(
 }
 "#;
 
+
+/// Q4-D stage 8: error-compensated variant of
+/// [`MSL_F32_TO_F16_T`]: the same [k][cols] -> [cols][k_pad]
+/// transpose, but each activation is written as an fp16 pair —
+/// the hi plane at [c][p] holds `half(x)` and the lo plane at
+/// [cols + c][p] holds `half(x - float(half(x)))`, so the two
+/// fp16 MMA passes over the planes reconstruct `x` to ~2^-22
+/// relative instead of the stock tier's ~2^-11. The subtraction
+/// is exact in f32 (Sterbenz), so the only residual is the lo
+/// plane's own fp16 rounding.
+pub const MSL_F32_TO_F16_T2: &str = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void keel_f32_to_f16_t2(
+    device const float* x [[buffer(0)]],
+    device half* x_ht [[buffer(1)]],
+    constant uint3& dims [[buffer(2)]], // k_len, cols, k_pad
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]])
+{
+    const uint p_base = tg.y * 32u;
+    const uint c_base = tg.x * 32u;
+    const uint k_len = dims.x;
+    const uint cols = dims.y;
+    const uint k_pad = dims.z;
+    threadgroup half tile_hi[32][33];
+    threadgroup half tile_lo[32][33];
+    #pragma unroll
+    for (uint dy = 0u; dy < 32u; dy += 8u) {
+        uint py = tid.y + dy;
+        uint p = p_base + py;
+        uint c = c_base + tid.x;
+        float xv = (p < k_len && c < cols) ? x[ulong(p) * cols + c] : 0.0f;
+        half hv = half(xv);
+        tile_hi[py][tid.x] = hv;
+        tile_lo[py][tid.x] = half(xv - float(hv));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint dy = 0u; dy < 32u; dy += 8u) {
+        uint cy = tid.y + dy;
+        uint co = c_base + cy;
+        uint po = p_base + tid.x;
+        if (co < cols && po < k_pad) {
+            x_ht[ulong(co) * k_pad + po] = tile_hi[tid.x][cy];
+            x_ht[ulong(cols + co) * k_pad + po] = tile_lo[tid.x][cy];
+        }
+    }
+}
+"#;
+
 /// 2D dispatch geometry `(tg_x, tg_y, threads)` for DIRECT_B FP16-MMA `k >= 9` prefill kernels:
 /// Swapped grid `tg.x = ceil(rows/64)` (M-tiles), `tg.y = ceil(k/64)` (N-tiles) so all GPU cores
 /// concurrently share the same 64-token slice of `x_ht` hot in L2/SLC!
@@ -6853,6 +7717,28 @@ pub fn q8_0_grid(rows: usize) -> (usize, usize) {
     (rows.div_ceil(16), 128)
 }
 
+/// The GGUF Q2_K Keel program: a single block_q2_K matvec.
+pub fn q2k_matvec_program() -> KernelProgram {
+    KernelBuilder::new("q2k_matvec")
+        .stage(Stage::Q2KMatVec)
+        .build()
+        .expect("q2k program is valid")
+}
+
+/// Dispatch geometry for `KernelProgram::msl_q2k`: 4 simdgroups x 1 row = 4 rows/TG.
+pub fn q2k_grid(rows: usize) -> (usize, usize) {
+    (rows.div_ceil(4), 128)
+}
+
+/// Dispatch geometry for `KernelProgram::msl_f32`: 4 simdgroups x 4 rows = 16 rows/TG.
+pub fn f32_grid(rows: usize, cols: usize) -> (usize, usize) {
+    if cols % 32 != 0 {
+        (rows.div_ceil(256), 256)
+    } else {
+        (rows.div_ceil(16), 128)
+    }
+}
+
 /// The GGUF MXFP4 Keel program: a single block_mxfp4 matvec.
 pub fn mxfp4_matvec_program() -> KernelProgram {
     KernelBuilder::new("mxfp4_matvec")
@@ -6982,6 +7868,1842 @@ pub fn dual_silu_program() -> KernelProgram {
         .expect("dual silu program is valid")
 }
 
+/// A single dense f32 matvec program (no norm head).
+pub fn f32_matvec_program(name: &str) -> KernelProgram {
+    KernelBuilder::new(name)
+        .stage(Stage::F32MatVec)
+        .build()
+        .expect("f32 matvec program is valid")
+}
+
+/// A grouped-norm + dense f32 matvec program: the chain head for
+/// multi-stream residual layouts (each stream RMS-normed with its
+/// own gamma slice, then one dense projection over the wide
+/// vector).
+pub fn grouped_norm_f32_program(name: &str, eps: f32, streams: usize) -> KernelProgram {
+    KernelBuilder::new(name)
+        .stage(Stage::GroupedRmsNorm { eps, streams })
+        .stage(Stage::F32MatVec)
+        .build()
+        .expect("grouped norm f32 program is valid")
+}
+
+// ---------------------------------------------------------------------------
+// General graph ops: composites over KernelPrograms.
+//
+// A matvec chain is a linear pipeline; graph blocks like the
+// multi-stream (hyper-connection) mixer are not — they fork (a
+// low-rank branch reads the normed input twice) and join (a gated
+// mean over streams). Those blocks land here as named, validated,
+// parameterized ops whose CPU runners are compositions of the
+// KernelPrograms above plus small general epilogues. The op's
+// parameters are the arch's config (stream count, low-rank width,
+// eps); nothing about a specific model is baked in, so the next
+// arch with the same block shape reuses the op by writing its
+// descriptor, not by patching the engine.
+// ---------------------------------------------------------------------------
+
+fn keel_silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+fn keel_sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Gated stream mean, the terminal epilogue of a stream mixer:
+/// `y[i] = (1/streams) * sum_s xn[s*seg + i] * sigmoid(gate[s*seg + i])`
+/// where `seg = xn.len() / streams`. General to any block that
+/// collapses a wide multi-stream vector back to one stream
+/// through per-element sigmoid gates.
+pub fn stream_gate_mean(xn: &[f32], gate: &[f32], streams: usize) -> Result<Vec<f32>, KeelError> {
+    if streams == 0 || xn.len() != gate.len() || xn.is_empty() || xn.len() % streams != 0 {
+        return Err(KeelError::ShapeMismatch(format!(
+            "stream_gate_mean: xn len {} gate len {} over {streams} streams",
+            xn.len(),
+            gate.len()
+        )));
+    }
+    let seg = xn.len() / streams;
+    let mut y = vec![0f32; seg];
+    for s in 0..streams {
+        for i in 0..seg {
+            y[i] += xn[s * seg + i] * keel_sigmoid(gate[s * seg + i]);
+        }
+    }
+    let scale = 1.0 / streams as f32;
+    for v in y.iter_mut() {
+        *v *= scale;
+    }
+    Ok(y)
+}
+
+/// Weights for [`HcMixProgram`], all row-major f32 slices over the
+/// wide `streams * seg` layout. Two storage forms, one semantics:
+/// a merged `down_inject` matrix ([low_rank + streams] rows: the
+/// low-rank branch and the per-stream inject logits in one
+/// projection) or separate `down` ([low_rank] rows) and optional
+/// `inject` ([streams] rows) matrices.
+pub struct HcMixWeights<'a> {
+    pub norm_w: &'a [f32],
+    pub down_inject: Option<&'a [f32]>,
+    pub down: Option<&'a [f32]>,
+    pub inject: Option<&'a [f32]>,
+    pub up: &'a [f32],
+}
+
+/// The multi-stream mixer block (hyper-connection mix): grouped
+/// RMS norm, a low-rank down projection with a SiLU epilogue, an
+/// up projection back to the wide layout, and a sigmoid-gated
+/// stream mean. The down projection also emits one inject logit
+/// per stream (consumed by [`HcCombineProgram`]) when the block
+/// scatters. Parameterized by stream count, low-rank width and
+/// eps — the arch supplies them from its config.
+#[derive(Debug, Clone, Copy)]
+pub struct HcMixProgram {
+    pub streams: usize,
+    pub low_rank: usize,
+    pub eps: f32,
+}
+
+impl HcMixProgram {
+    pub fn new(streams: usize, low_rank: usize, eps: f32) -> Result<Self, KeelError> {
+        if streams == 0 {
+            return Err(KeelError::BadGroup(streams));
+        }
+        if low_rank == 0 {
+            return Err(KeelError::ShapeMismatch("hc mix: low_rank must be >= 1".into()));
+        }
+        if eps <= 0.0 {
+            return Err(KeelError::BadEps(eps));
+        }
+        Ok(Self { streams, low_rank, eps })
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "keel[hc_mix]: grouped_rmsnorm(eps={}, streams={}) -> f32_matvec -> silu/scale split -> f32_matvec -> stream_gate_mean",
+            self.eps, self.streams
+        )
+    }
+
+    /// CPU reference: run the mix over one wide input vector.
+    /// Returns (mixed [seg], inject [streams] when the block
+    /// scatters). Composed from the substrate's own programs —
+    /// the grouped-norm matvec chain for the down projection, a
+    /// plain f32 matvec chain for the up projection — so the
+    /// differential gate for this op is the same machinery as
+    /// every other Keel program.
+    pub fn run_cpu(
+        &self,
+        x: &[f32],
+        w: &HcMixWeights,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), KeelError> {
+        let (streams, lr) = (self.streams, self.low_rank);
+        let wide = w.norm_w.len();
+        if wide == 0 || wide % streams != 0 || x.len() != wide {
+            return Err(KeelError::ShapeMismatch(format!(
+                "hc mix: x len {} vs norm width {wide} over {streams} streams",
+                x.len()
+            )));
+        }
+        if w.up.len() != wide * lr {
+            return Err(KeelError::ShapeMismatch(format!(
+                "hc mix: up len {} != wide*low_rank {}",
+                w.up.len(),
+                wide * lr
+            )));
+        }
+        let down_prog = grouped_norm_f32_program("hc_mix_down", self.eps, streams);
+        let scale = 1.0 / streams as f32;
+        let (lo, inject) = if let Some(di) = w.down_inject {
+            if di.len() != (lr + streams) * wide {
+                return Err(KeelError::ShapeMismatch(format!(
+                    "hc mix: down_inject len {} != (low_rank+streams)*wide {}",
+                    di.len(),
+                    (lr + streams) * wide
+                )));
+            }
+            let li = down_prog.run_cpu_f32(x, Some(w.norm_w), di, lr + streams, wide)?;
+            let lo: Vec<f32> = li[..lr].iter().map(|v| keel_silu(v * scale)).collect();
+            let inj: Vec<f32> = li[lr..].iter().map(|v| v * scale).collect();
+            (lo, Some(inj))
+        } else {
+            let d = w.down.ok_or(KeelError::MissingInput("down"))?;
+            if d.len() != lr * wide {
+                return Err(KeelError::ShapeMismatch(format!(
+                    "hc mix: down len {} != low_rank*wide {}",
+                    d.len(),
+                    lr * wide
+                )));
+            }
+            let lo: Vec<f32> = down_prog
+                .run_cpu_f32(x, Some(w.norm_w), d, lr, wide)?
+                .iter()
+                .map(|v| keel_silu(v * scale))
+                .collect();
+            let inj = match w.inject {
+                Some(iw) => {
+                    if iw.len() != streams * wide {
+                        return Err(KeelError::ShapeMismatch(format!(
+                            "hc mix: inject len {} != streams*wide {}",
+                            iw.len(),
+                            streams * wide
+                        )));
+                    }
+                    Some(
+                        down_prog
+                            .run_cpu_f32(x, Some(w.norm_w), iw, streams, wide)?
+                            .iter()
+                            .map(|v| v * scale)
+                            .collect::<Vec<f32>>(),
+                    )
+                }
+                None => None,
+            };
+            (lo, inj)
+        };
+        let xn = down_prog.run_cpu_norm(x, Some(w.norm_w))?;
+        let up_prog = f32_matvec_program("hc_mix_up");
+        let gate = up_prog.run_cpu_f32(&lo, None, w.up, wide, lr)?;
+        let mixed = stream_gate_mean(&xn, &gate, streams)?;
+        Ok((mixed, inject))
+    }
+}
+
+/// The multi-stream scatter-combine: `res'[s*seg + i] = res[s*seg
+/// + i] + out[i] * 2 * sigmoid(inject[s])`. The terminal form of
+/// the same op (folding a final block output into the wide
+/// residual) is how stream-mixed heads terminate. Parameterized
+/// by stream count only.
+#[derive(Debug, Clone, Copy)]
+pub struct HcCombineProgram {
+    pub streams: usize,
+}
+
+impl HcCombineProgram {
+    pub fn new(streams: usize) -> Result<Self, KeelError> {
+        if streams == 0 {
+            return Err(KeelError::BadGroup(streams));
+        }
+        Ok(Self { streams })
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "keel[hc_combine]: scatter_add(out * 2*sigmoid(inject)) over {} streams",
+            self.streams
+        )
+    }
+
+    /// CPU reference: returns the updated wide residual.
+    pub fn run_cpu(&self, res: &[f32], out: &[f32], inject: &[f32]) -> Result<Vec<f32>, KeelError> {
+        let streams = self.streams;
+        if res.is_empty() || res.len() % streams != 0 || inject.len() != streams {
+            return Err(KeelError::ShapeMismatch(format!(
+                "hc combine: res len {} inject len {} over {streams} streams",
+                res.len(),
+                inject.len()
+            )));
+        }
+        let seg = res.len() / streams;
+        if out.len() != seg {
+            return Err(KeelError::ShapeMismatch(format!(
+                "hc combine: out len {} != segment width {seg}",
+                out.len()
+            )));
+        }
+        let mut y = res.to_vec();
+        for s in 0..streams {
+            let wgt = 2.0 * keel_sigmoid(inject[s]);
+            for i in 0..seg {
+                y[s * seg + i] += out[i] * wgt;
+            }
+        }
+        Ok(y)
+    }
+}
+
+/// Stream-seeded embedding: gather one table row and replicate it
+/// across every stream of a wide residual — how multi-stream
+/// archs seed their residual at a token. Parameterized by stream
+/// count only; the table and row width are call-time shapes.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamEmbedProgram {
+    pub streams: usize,
+}
+
+impl StreamEmbedProgram {
+    pub fn new(streams: usize) -> Result<Self, KeelError> {
+        if streams == 0 {
+            return Err(KeelError::BadGroup(streams));
+        }
+        Ok(Self { streams })
+    }
+
+    pub fn describe(&self) -> String {
+        format!("keel[stream_embed]: gather row, replicate over {} streams", self.streams)
+    }
+
+    /// CPU reference: `table` is row-major [vocab x row_width].
+    pub fn run_cpu(&self, table: &[f32], row_width: usize, tok: u32) -> Result<Vec<f32>, KeelError> {
+        if row_width == 0 || table.len() % row_width != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "stream embed: table len {} vs row width {row_width}",
+                table.len()
+            )));
+        }
+        let start = tok as usize * row_width;
+        if start + row_width > table.len() {
+            return Err(KeelError::ShapeMismatch(format!(
+                "stream embed: token {tok} outside table of {} rows",
+                table.len() / row_width
+            )));
+        }
+        let row = &table[start..start + row_width];
+        let mut y = Vec::with_capacity(row_width * self.streams);
+        for _ in 0..self.streams {
+            y.extend_from_slice(row);
+        }
+        Ok(y)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MoE block ops: composites over KernelPrograms.
+//
+// A mixture-of-experts block is not a linear pipeline either: it
+// routes (one matvec + a softmax over ALL experts + a top-k
+// selection), fans out to per-expert gate/up/down chains, joins
+// with renormalized weights, and — in the archs that carry one —
+// adds a shared expert under a scalar sigmoid gate of its own.
+// Those pieces land here as general epilogues plus one
+// parameterized block op. The block's parameters are the arch's
+// config (expert count, top-k, expert widths, the renorm weight
+// floor); the weight layout (stacked per-expert slabs) is the
+// GGUF convention every MoE arch in the tree already uses.
+// ---------------------------------------------------------------------------
+
+/// Softmax over the full vector: max-subtracted, sequential-sum
+/// normalization — the router epilogue every softmax-gated MoE
+/// arch shares (score all experts first, select after).
+pub fn softmax_all(x: &[f32]) -> Result<Vec<f32>, KeelError> {
+    if x.is_empty() {
+        return Err(KeelError::ShapeMismatch("softmax_all: empty input".into()));
+    }
+    let mx = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut out: Vec<f32> = x.iter().map(|v| (v - mx).exp()).collect();
+    let s: f32 = out.iter().sum();
+    for v in out.iter_mut() {
+        *v /= s;
+    }
+    Ok(out)
+}
+
+/// Top-k selection + renormalization over router probabilities:
+/// experts are ordered by descending probability with ties broken
+/// by the lower expert index (a total order, so the selection is
+/// deterministic on any platform), the selected mass is summed
+/// and clamped below at `weight_floor`, and each selected weight
+/// is `p / clamped_sum`. Returns (selected indices in selection
+/// order, renormalized weights in the same order).
+pub fn topk_renorm(
+    probs: &[f32],
+    k: usize,
+    weight_floor: f32,
+) -> Result<(Vec<usize>, Vec<f32>), KeelError> {
+    if k == 0 || k > probs.len() {
+        return Err(KeelError::ShapeMismatch(format!(
+            "topk_renorm: k {k} over {} experts",
+            probs.len()
+        )));
+    }
+    if !(weight_floor > 0.0) || weight_floor > 1.0 {
+        return Err(KeelError::ShapeMismatch(format!(
+            "topk_renorm: weight floor {weight_floor} outside (0, 1]"
+        )));
+    }
+    let mut order: Vec<usize> = (0..probs.len()).collect();
+    order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap().then(a.cmp(&b)));
+    let sel = &order[..k];
+    let wsum: f32 = sel.iter().map(|&e| probs[e]).sum::<f32>().max(weight_floor);
+    let weights: Vec<f32> = sel.iter().map(|&e| probs[e] / wsum).collect();
+    Ok((sel.to_vec(), weights))
+}
+
+/// The shared-expert gate epilogue: a scalar `sigmoid(w . x)` —
+/// one learned gate vector read against the block input, scaling
+/// the whole shared expert's contribution.
+pub fn shared_gate_epilogue(gate_inp: &[f32], x: &[f32]) -> Result<f32, KeelError> {
+    if gate_inp.len() != x.len() || x.is_empty() {
+        return Err(KeelError::ShapeMismatch(format!(
+            "shared_gate: gate len {} vs x len {}",
+            gate_inp.len(),
+            x.len()
+        )));
+    }
+    let dot: f32 = gate_inp.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+    Ok(keel_sigmoid(dot))
+}
+
+/// Weights for [`MoeBlockProgram`], row-major f32. The routed
+/// experts are stacked slabs: `gate_exps` / `up_exps` are
+/// [expert][expert_ff][hidden], `down_exps` is
+/// [expert][hidden][expert_ff]. The shared expert is a single
+/// gate/up/down triple plus its gate vector; the four shared
+/// slices are all-or-none and must agree with the program's
+/// configuration.
+pub struct MoeWeights<'a> {
+    pub router: &'a [f32],
+    pub gate_exps: &'a [f32],
+    pub up_exps: &'a [f32],
+    pub down_exps: &'a [f32],
+    pub gate_shexp: Option<&'a [f32]>,
+    pub up_shexp: Option<&'a [f32]>,
+    pub down_shexp: Option<&'a [f32]>,
+    pub gate_inp_shexp: Option<&'a [f32]>,
+}
+
+/// A mixture-of-experts block: router matvec -> softmax over all
+/// experts -> top-k renorm (floor-clamped) -> per-expert
+/// gate/up/down chains (silu(gate)*up activation) joined under
+/// the renormalized weights -> optional shared expert under its
+/// scalar sigmoid gate. Parameterized by expert count, top-k,
+/// expert feed-forward width, the optional shared width, and the
+/// renorm weight floor — the arch supplies them from its config.
+#[derive(Debug, Clone, Copy)]
+pub struct MoeBlockProgram {
+    pub experts: usize,
+    pub top_k: usize,
+    pub expert_ff: usize,
+    pub shared_ff: Option<usize>,
+    pub renorm_floor: f32,
+}
+
+impl MoeBlockProgram {
+    pub fn new(
+        experts: usize,
+        top_k: usize,
+        expert_ff: usize,
+        shared_ff: Option<usize>,
+        renorm_floor: f32,
+    ) -> Result<Self, KeelError> {
+        if experts == 0 {
+            return Err(KeelError::BadGroup(experts));
+        }
+        if top_k == 0 || top_k > experts {
+            return Err(KeelError::ShapeMismatch(format!(
+                "moe block: top_k {top_k} over {experts} experts"
+            )));
+        }
+        if expert_ff == 0 {
+            return Err(KeelError::ShapeMismatch(
+                "moe block: expert_ff must be >= 1".into(),
+            ));
+        }
+        if let Some(sff) = shared_ff {
+            if sff == 0 {
+                return Err(KeelError::ShapeMismatch(
+                    "moe block: shared_ff must be >= 1 when present".into(),
+                ));
+            }
+        }
+        if !(renorm_floor > 0.0) || renorm_floor > 1.0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "moe block: renorm floor {renorm_floor} outside (0, 1]"
+            )));
+        }
+        Ok(Self { experts, top_k, expert_ff, shared_ff, renorm_floor })
+    }
+
+    pub fn describe(&self) -> String {
+        match self.shared_ff {
+            Some(sff) => format!(
+                "keel[moe_block]: f32_matvec -> softmax_all -> topk_renorm(k={}, floor={}) -> grouped expert chains (ff={}) + shared expert (ff={sff}) under shared_gate_epilogue",
+                self.top_k, self.renorm_floor, self.expert_ff
+            ),
+            None => format!(
+                "keel[moe_block]: f32_matvec -> softmax_all -> topk_renorm(k={}, floor={}) -> grouped expert chains (ff={})",
+                self.top_k, self.renorm_floor, self.expert_ff
+            ),
+        }
+    }
+
+    /// The routing half of the block, exposed separately because
+    /// selection agreement is a gate of its own (and the device
+    /// wiring reuses it ahead of the grouped expert GEMM):
+    /// returns (selected expert ids in selection order,
+    /// renormalized weights, full router probabilities).
+    pub fn route(
+        &self,
+        x: &[f32],
+        router_w: &[f32],
+    ) -> Result<(Vec<usize>, Vec<f32>, Vec<f32>), KeelError> {
+        let hidden = x.len();
+        if hidden == 0 || router_w.len() != self.experts * hidden {
+            return Err(KeelError::ShapeMismatch(format!(
+                "moe route: router len {} vs {} experts x hidden {hidden}",
+                router_w.len(),
+                self.experts
+            )));
+        }
+        let logits =
+            f32_matvec_program("moe_router").run_cpu_f32(x, None, router_w, self.experts, hidden)?;
+        let probs = softmax_all(&logits)?;
+        let (sel, weights) = topk_renorm(&probs, self.top_k, self.renorm_floor)?;
+        Ok((sel, weights, probs))
+    }
+
+    /// CPU reference: run the whole block over one input vector.
+    /// The per-expert chains run through the substrate's dense
+    /// f32 matvec program — the same program class the device
+    /// grouped path lowers — so the differential gate for this
+    /// op is the same machinery as every other Keel program.
+    pub fn run_cpu(&self, x: &[f32], w: &MoeWeights) -> Result<Vec<f32>, KeelError> {
+        let hidden = x.len();
+        let (ne, eff) = (self.experts, self.expert_ff);
+        if hidden == 0 {
+            return Err(KeelError::ShapeMismatch("moe block: empty input".into()));
+        }
+        if w.gate_exps.len() != ne * eff * hidden
+            || w.up_exps.len() != ne * eff * hidden
+            || w.down_exps.len() != ne * hidden * eff
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "moe block: expert slabs gate {} up {} down {} vs {ne} experts x ff {eff} x hidden {hidden}",
+                w.gate_exps.len(),
+                w.up_exps.len(),
+                w.down_exps.len()
+            )));
+        }
+        let shared = match (
+            self.shared_ff,
+            w.gate_shexp,
+            w.up_shexp,
+            w.down_shexp,
+            w.gate_inp_shexp,
+        ) {
+            (Some(sff), Some(g), Some(u), Some(d), Some(gi)) => {
+                if g.len() != sff * hidden
+                    || u.len() != sff * hidden
+                    || d.len() != hidden * sff
+                    || gi.len() != hidden
+                {
+                    return Err(KeelError::ShapeMismatch(format!(
+                        "moe block: shared slabs gate {} up {} down {} gate_inp {} vs shared ff {sff} x hidden {hidden}",
+                        g.len(),
+                        u.len(),
+                        d.len(),
+                        gi.len()
+                    )));
+                }
+                Some((sff, g, u, d, gi))
+            }
+            (Some(_), ..) => {
+                return Err(KeelError::MissingInput(
+                    "shared expert weights (program configures a shared expert)",
+                ))
+            }
+            (None, None, None, None, None) => None,
+            (None, ..) => {
+                return Err(KeelError::ShapeMismatch(
+                    "moe block: shared weights supplied but no shared expert configured".into(),
+                ))
+            }
+        };
+        let (sel, weights, _probs) = self.route(x, w.router)?;
+        let prog = f32_matvec_program("moe_expert");
+        let mut out = vec![0f32; hidden];
+        for (idx, &e) in sel.iter().enumerate() {
+            let g = prog.run_cpu_f32(
+                x,
+                None,
+                &w.gate_exps[e * eff * hidden..(e + 1) * eff * hidden],
+                eff,
+                hidden,
+            )?;
+            let u = prog.run_cpu_f32(
+                x,
+                None,
+                &w.up_exps[e * eff * hidden..(e + 1) * eff * hidden],
+                eff,
+                hidden,
+            )?;
+            let act: Vec<f32> =
+                g.iter().zip(u.iter()).map(|(gv, uv)| keel_silu(*gv) * uv).collect();
+            let d = prog.run_cpu_f32(
+                &act,
+                None,
+                &w.down_exps[e * hidden * eff..(e + 1) * hidden * eff],
+                hidden,
+                eff,
+            )?;
+            for i in 0..hidden {
+                out[i] += weights[idx] * d[i];
+            }
+        }
+        if let Some((sff, gw, uw, dw, gi)) = shared {
+            let sp = f32_matvec_program("moe_shared");
+            let g = sp.run_cpu_f32(x, None, gw, sff, hidden)?;
+            let u = sp.run_cpu_f32(x, None, uw, sff, hidden)?;
+            let act: Vec<f32> =
+                g.iter().zip(u.iter()).map(|(gv, uv)| keel_silu(*gv) * uv).collect();
+            let d = sp.run_cpu_f32(&act, None, dw, hidden, sff)?;
+            let sg = shared_gate_epilogue(gi, x)?;
+            for i in 0..hidden {
+                out[i] += sg * d[i];
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DeltaNet (gated delta-rule recurrent) block ops.
+//
+// The recurrent mixer family — causal conv over the merged
+// qkv+gate stream, per-head L2 norms, the delta-rule state
+// step, and a gated RMS norm over the step output — is lowered
+// on device by the MSL family already compiled in core.rs
+// (delta_conv_g / delta_norm_qk_g / delta_step_g /
+// delta_gnorm_g, written for Qwen3.5). Those kernels carry
+// that arch's conventions as constants: GROUPED K-head pairing
+// (kh = hv / ratio) in the step, a SiLU output gate in the
+// norm, eps = 1e-6 in both norms, conv width 4 in the conv.
+// This program is the Keel registration of that family: the
+// same four stages as parameterized substrate, so an arch
+// whose conventions differ (qwen4exp: TILED pairing
+// kh = hv % k_heads, a sigmoid output gate, the config eps)
+// selects them as program parameters instead of forking
+// kernels. The CPU runner mirrors the f32 oracle's
+// accumulation order exactly and is the differential gate;
+// the device wiring consumes the same parameter set when it
+// lowers to the MSL family, adding the parameterized
+// variants the constants above rule out (a pairing select in
+// the step, a gate select in the norm, eps as a parameter).
+// ---------------------------------------------------------------------------
+
+/// Output-gate nonlinearity of the gated RMS norm that closes
+/// a DeltaNet block: SiLU (the Qwen3.5 convention baked into
+/// `delta_gnorm_g`) or sigmoid (qwen4exp). The gate is applied
+/// per element after the norm, scaled by the norm weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaGate {
+    Silu,
+    Sigmoid,
+}
+
+/// How a v-head selects its K head in the delta-rule step.
+/// Tiled: `kh = hv % k_heads` — ggml's gated_delta_net
+/// indexing (iq1 = iv1 % neq1), the layout qwen4exp's weights
+/// are stored for. Grouped: `kh = hv / (v_heads / k_heads)`
+/// — repeat-interleave, the Qwen3.5 MSL step's convention.
+/// The two agree only when k_heads == 1 or k_heads ==
+/// v_heads; any config with 1 < k_heads < v_heads
+/// discriminates them, and picking the wrong one is a silent
+/// coherence bug (the 2026-12-05 qwen4exp fix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaPairing {
+    Tiled,
+    Grouped,
+}
+
+/// Softplus in the oracle's numerically stable form
+/// (ln(1 + exp(-|x|)) + max(x, 0), linear above 20) — the
+/// decay's inner nonlinearity.
+fn keel_softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        (1.0 + (-x.abs()).exp()).ln() + x.max(0.0)
+    }
+}
+
+/// Weights for [`DeltaNetProgram`], row-major f32, in the
+/// merged-stream layout the GGUF archs store: one projection
+/// emits [q | k | v | z] (the gate stream rides the same
+/// matrix), the conv is channel-major with tap-contiguous
+/// rows (tap 0 = oldest), and beta/alpha are one projection
+/// with rows [beta | alpha]. `ssm_a` is stored as
+/// -exp(A_log), the file convention.
+pub struct DeltaNetWeights<'a> {
+    pub qkv_gate: &'a [f32],
+    pub conv1d: &'a [f32],
+    pub beta_alpha: &'a [f32],
+    pub ssm_a: &'a [f32],
+    pub dt_bias: &'a [f32],
+    pub norm: &'a [f32],
+    pub out: &'a [f32],
+}
+
+/// The intermediates of one [`DeltaNetProgram`] step,
+/// exposed because the block's differential gate compares at
+/// the coherence bisection points (conv out, normed q/k,
+/// post-step state, gated-norm out), not just at the output.
+pub struct DeltaIntermediates {
+    /// Post-SiLU conv stream [conv_dim].
+    pub conv: Vec<f32>,
+    /// L2-normalized q stream [key_dim] (per K head).
+    pub qn: Vec<f32>,
+    /// L2-normalized k stream [key_dim] (per K head).
+    pub kn: Vec<f32>,
+    /// Per-v-head decay g = exp(softplus(alpha + dt_bias) * ssm_a).
+    pub g: Vec<f32>,
+    /// Per-v-head delta weight beta = sigmoid(beta logit).
+    pub beta: Vec<f32>,
+    /// Step output before the gated norm [value_dim].
+    pub y: Vec<f32>,
+    /// Gated-norm output [value_dim].
+    pub yg: Vec<f32>,
+    /// Block output [hidden].
+    pub out: Vec<f32>,
+}
+
+/// One recurrent layer's state in the Keel arena: the conv
+/// history (conv_kernel - 1 past qkv vectors, oldest first)
+/// and the delta-rule state [v_heads][head_dim][head_dim],
+/// both f32 — the CPU driver's exact shapes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeltaState {
+    pub conv_hist: Vec<Vec<f32>>,
+    pub s: Vec<f32>,
+}
+
+impl DeltaState {
+    pub fn new(conv_kernel: usize, conv_dim: usize, state_len: usize) -> Self {
+        Self {
+            conv_hist: vec![vec![0f32; conv_dim]; conv_kernel.saturating_sub(1)],
+            s: vec![0f32; state_len],
+        }
+    }
+
+    /// Back to the zero state a fresh sequence starts from.
+    pub fn reset(&mut self) {
+        for h in &mut self.conv_hist {
+            h.iter_mut().for_each(|v| *v = 0.0);
+        }
+        self.s.iter_mut().for_each(|v| *v = 0.0);
+    }
+
+    /// f32 byte footprint (history + state).
+    pub fn bytes(&self) -> u64 {
+        let hist: usize = self.conv_hist.iter().map(|r| r.len()).sum();
+        (hist + self.s.len()) as u64 * std::mem::size_of::<f32>() as u64
+    }
+}
+
+/// The Keel-managed recurrent-state arena: one [`DeltaState`]
+/// slot per recurrent layer of an arch, allocated from the
+/// block program's shape parameters. Reset returns every
+/// slot to the zero state. Snapshot/restore is the prefix
+/// contract: recurrent state cannot be rewound by position,
+/// so prefix reuse restores the snapshot taken at the
+/// prefix's end — the state the engine's reset+replay path
+/// materializes, without the replay.
+#[derive(Debug, Clone)]
+pub struct DeltaStateArena {
+    pub layers: Vec<DeltaState>,
+    conv_dim: usize,
+    state_len: usize,
+}
+
+impl DeltaStateArena {
+    pub fn new(program: &DeltaNetProgram, layers: usize) -> Self {
+        Self {
+            layers: (0..layers)
+                .map(|_| {
+                    DeltaState::new(
+                        program.conv_kernel,
+                        program.conv_dim(),
+                        program.state_len(),
+                    )
+                })
+                .collect(),
+            conv_dim: program.conv_dim(),
+            state_len: program.state_len(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for l in &mut self.layers {
+            l.reset();
+        }
+    }
+
+    /// Deep copy of every slot, for prefix reuse.
+    pub fn snapshot(&self) -> Vec<DeltaState> {
+        self.layers.clone()
+    }
+
+    /// Restore a snapshot taken from an arena of the same
+    /// shape; a shape disagreement is a loud error, never a
+    /// silent partial restore.
+    pub fn restore(&mut self, snap: &[DeltaState]) -> Result<(), KeelError> {
+        if snap.len() != self.layers.len() {
+            return Err(KeelError::ShapeMismatch(format!(
+                "delta arena restore: {} slots vs {} layers",
+                snap.len(),
+                self.layers.len()
+            )));
+        }
+        for (dst, src) in self.layers.iter_mut().zip(snap.iter()) {
+            if src.s.len() != self.state_len
+                || src.conv_hist.len() != dst.conv_hist.len()
+                || src.conv_hist.iter().any(|r| r.len() != self.conv_dim)
+            {
+                return Err(KeelError::ShapeMismatch(
+                    "delta arena restore: slot shape mismatch".into(),
+                ));
+            }
+            dst.conv_hist.clone_from(&src.conv_hist);
+            dst.s.clone_from(&src.s);
+        }
+        Ok(())
+    }
+
+    /// Total f32 byte footprint of every slot.
+    pub fn total_bytes(&self) -> u64 {
+        self.layers.iter().map(|l| l.bytes()).sum()
+    }
+}
+
+/// A gated DeltaNet block: merged qkv+gate projection ->
+/// causal conv + SiLU -> per-head L2 norms -> the delta-rule
+/// step (state decay, rank-1 delta update, state read) ->
+/// gated RMS norm -> output projection. Parameterized by
+/// head geometry (head_dim, K heads, v heads), conv width,
+/// eps, the output-gate nonlinearity, and the K-head
+/// pairing — the arch supplies them from its config and its
+/// family's conventions.
+#[derive(Debug, Clone, Copy)]
+pub struct DeltaNetProgram {
+    pub head_dim: usize,
+    pub k_heads: usize,
+    pub v_heads: usize,
+    pub conv_kernel: usize,
+    pub eps: f32,
+    pub gate: DeltaGate,
+    pub pairing: DeltaPairing,
+}
+
+impl DeltaNetProgram {
+    pub fn new(
+        head_dim: usize,
+        k_heads: usize,
+        v_heads: usize,
+        conv_kernel: usize,
+        eps: f32,
+        gate: DeltaGate,
+        pairing: DeltaPairing,
+    ) -> Result<Self, KeelError> {
+        if head_dim == 0 {
+            return Err(KeelError::ShapeMismatch(
+                "delta net: head_dim must be >= 1".into(),
+            ));
+        }
+        if k_heads == 0 {
+            return Err(KeelError::BadGroup(k_heads));
+        }
+        if v_heads == 0 {
+            return Err(KeelError::BadGroup(v_heads));
+        }
+        if conv_kernel == 0 {
+            return Err(KeelError::ShapeMismatch(
+                "delta net: conv_kernel must be >= 1".into(),
+            ));
+        }
+        if eps <= 0.0 {
+            return Err(KeelError::BadEps(eps));
+        }
+        if pairing == DeltaPairing::Grouped && v_heads % k_heads != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "delta net: grouped pairing needs v_heads {v_heads} divisible by k_heads {k_heads}"
+            )));
+        }
+        Ok(Self { head_dim, k_heads, v_heads, conv_kernel, eps, gate, pairing })
+    }
+
+    pub fn key_dim(&self) -> usize {
+        self.head_dim * self.k_heads
+    }
+
+    pub fn value_dim(&self) -> usize {
+        self.head_dim * self.v_heads
+    }
+
+    pub fn conv_dim(&self) -> usize {
+        2 * self.key_dim() + self.value_dim()
+    }
+
+    /// Delta-rule state length per layer (v_heads x head_dim^2).
+    pub fn state_len(&self) -> usize {
+        self.v_heads * self.head_dim * self.head_dim
+    }
+
+    /// The K head a v-head reads, under the program's pairing.
+    pub fn k_head(&self, hv: usize) -> usize {
+        match self.pairing {
+            DeltaPairing::Tiled => hv % self.k_heads,
+            DeltaPairing::Grouped => hv / (self.v_heads / self.k_heads),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        let (pairing, gate) = match (self.pairing, self.gate) {
+            (DeltaPairing::Tiled, DeltaGate::Sigmoid) => ("tiled", "sigmoid"),
+            (DeltaPairing::Tiled, DeltaGate::Silu) => ("tiled", "silu"),
+            (DeltaPairing::Grouped, DeltaGate::Sigmoid) => ("grouped", "sigmoid"),
+            (DeltaPairing::Grouped, DeltaGate::Silu) => ("grouped", "silu"),
+        };
+        format!(
+            "keel[delta_net]: f32_matvec(qkv_gate) -> delta_conv_g(k={}) -> delta_norm_qk_g(eps={}) -> delta_step_g(pairing={pairing}) -> delta_gnorm_g(gate={gate}) -> f32_matvec(out)",
+            self.conv_kernel, self.eps
+        )
+    }
+
+    /// CPU reference: run one token through the block. `state`
+    /// is the layer's arena slot, read and updated in place
+    /// (conv history shifted, delta state stepped). Mirrors
+    /// the f32 oracle's loop order exactly, so the
+    /// differential gate can demand bitwise agreement.
+    pub fn run_cpu(
+        &self,
+        x: &[f32],
+        w: &DeltaNetWeights,
+        state: &mut DeltaState,
+    ) -> Result<DeltaIntermediates, KeelError> {
+        let (d, nk, nv, kern) = (self.head_dim, self.k_heads, self.v_heads, self.conv_kernel);
+        let (kd, vd) = (self.key_dim(), self.value_dim());
+        let conv_dim = self.conv_dim();
+        let hidden = x.len();
+        if hidden == 0 {
+            return Err(KeelError::ShapeMismatch("delta net: empty input".into()));
+        }
+        if w.qkv_gate.len() != (conv_dim + vd) * hidden
+            || w.conv1d.len() != conv_dim * kern
+            || w.beta_alpha.len() != 2 * nv * hidden
+            || w.ssm_a.len() != nv
+            || w.dt_bias.len() != nv
+            || w.norm.len() != d
+            || w.out.len() != hidden * vd
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "delta net: weights qkv_gate {} conv1d {} beta_alpha {} ssm_a {} dt_bias {} norm {} out {} vs conv_dim {conv_dim} value_dim {vd} hidden {hidden}",
+                w.qkv_gate.len(),
+                w.conv1d.len(),
+                w.beta_alpha.len(),
+                w.ssm_a.len(),
+                w.dt_bias.len(),
+                w.norm.len(),
+                w.out.len()
+            )));
+        }
+        if state.s.len() != self.state_len()
+            || state.conv_hist.len() != kern - 1
+            || state.conv_hist.iter().any(|r| r.len() != conv_dim)
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "delta net: state s {} hist {} rows vs state_len {} hist {} rows of {conv_dim}",
+                state.s.len(),
+                state.conv_hist.len(),
+                self.state_len(),
+                kern - 1
+            )));
+        }
+
+        let qkvz = f32_matvec_program("delta_qkv_gate")
+            .run_cpu_f32(x, None, w.qkv_gate, conv_dim + vd, hidden)?;
+        let (qkv, z) = qkvz.split_at(conv_dim);
+        let ba = f32_matvec_program("delta_beta_alpha")
+            .run_cpu_f32(x, None, w.beta_alpha, 2 * nv, hidden)?;
+
+        // Causal conv over the [q|k|v] stream (history taps
+        // oldest-first, current tap last), then SiLU; the raw
+        // stream shifts into the history.
+        let mut conv = vec![0f32; conv_dim];
+        for c in 0..conv_dim {
+            let mut acc = w.conv1d[c * kern + (kern - 1)] * qkv[c];
+            for (j, hist) in state.conv_hist.iter().enumerate() {
+                acc += w.conv1d[c * kern + j] * hist[c];
+            }
+            conv[c] = keel_silu(acc);
+        }
+        if kern > 1 {
+            state.conv_hist.push(qkv.to_vec());
+            state.conv_hist.remove(0);
+        }
+
+        let mut qn = vec![0f32; kd];
+        let mut kn = vec![0f32; kd];
+        let mut g = vec![0f32; nv];
+        let mut beta = vec![0f32; nv];
+        let mut y = vec![0f32; vd];
+        let st = &mut state.s;
+        for hv in 0..nv {
+            let kh = self.k_head(hv);
+            let q = &conv[kh * d..(kh + 1) * d];
+            let k = &conv[kd + kh * d..kd + (kh + 1) * d];
+            let v = &conv[2 * kd + hv * d..2 * kd + (hv + 1) * d];
+            // L2 norms, eps inside the sqrt of the sum of squares.
+            let qinv = 1.0 / (q.iter().map(|x| x * x).sum::<f32>() + self.eps).sqrt();
+            for i in 0..d {
+                qn[kh * d + i] = q[i] * qinv;
+            }
+            let kinv = 1.0 / (k.iter().map(|x| x * x).sum::<f32>() + self.eps).sqrt();
+            for i in 0..d {
+                kn[kh * d + i] = k[i] * kinv;
+            }
+            let gh = (keel_softplus(ba[nv + hv] + w.dt_bias[hv]) * w.ssm_a[hv]).exp();
+            let bh = keel_sigmoid(ba[hv]);
+            g[hv] = gh;
+            beta[hv] = bh;
+            let qh = &qn[kh * d..(kh + 1) * d];
+            let khv = &kn[kh * d..(kh + 1) * d];
+            let base = hv * d * d;
+            // S *= g; delta = (v - S k) * beta; S += delta (x) k; y = S q / sqrt(d)
+            for dv in 0..d {
+                let mut dot = 0f32;
+                for dk in 0..d {
+                    let idx = base + dv * d + dk;
+                    st[idx] *= gh;
+                    dot += st[idx] * khv[dk];
+                }
+                let delta = (v[dv] - dot) * bh;
+                for dk in 0..d {
+                    st[base + dv * d + dk] += khv[dk] * delta;
+                }
+            }
+            let scale = 1.0 / (d as f32).sqrt();
+            for dv in 0..d {
+                let mut acc = 0f32;
+                for dk in 0..d {
+                    acc += st[base + dv * d + dk] * qh[dk];
+                }
+                y[hv * d + dv] = acc * scale;
+            }
+        }
+
+        // Gated RMS norm over each v-head segment; the gate
+        // nonlinearity is the program's parameter.
+        let mut yg = vec![0f32; vd];
+        for hv in 0..nv {
+            let seg = &y[hv * d..(hv + 1) * d];
+            let ms = seg.iter().map(|x| x * x).sum::<f32>() / d as f32;
+            let inv = 1.0 / (ms + self.eps).sqrt();
+            for i in 0..d {
+                let gv = z[hv * d + i];
+                let gate = match self.gate {
+                    DeltaGate::Sigmoid => keel_sigmoid(gv),
+                    DeltaGate::Silu => keel_silu(gv),
+                };
+                yg[hv * d + i] = seg[i] * inv * w.norm[i] * gate;
+            }
+        }
+
+        let out = f32_matvec_program("delta_out")
+            .run_cpu_f32(&yg, None, w.out, hidden, vd)?;
+        Ok(DeltaIntermediates { conv, qn, kn, g, beta, y, yg, out })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attention + lightning-indexer + PLE ops: composites over
+// KernelPrograms.
+//
+// A full-attention block is a stateful sequence op, not a
+// pipeline: projections fork into a KV cache, a sparse arch's
+// indexer pools/scores/selects over that cache, and the core
+// attends over the selected positions before a per-element
+// output gate closes the block. The PLE injection is a fork
+// too: a host-gathered per-layer embedding is projected three
+// ways, gated against the residual, and convolved with a
+// per-channel history before it joins the wide stream. Those
+// blocks land here as parameterized ops with cache/state
+// structs, in the same style as the DeltaNet arena: the op's
+// parameters are the arch's config (head geometry, rope width,
+// block size, top-k, conv width, dilation); nothing about a
+// specific model is baked in.
+// ---------------------------------------------------------------------------
+
+/// RMS norm with a gamma vector, in the oracle's exact form:
+/// mean square over the vector, `x * (1/sqrt(ms + eps)) * gamma`,
+/// sequential accumulation. The per-head norm epilogue of the
+/// attention projections and the indexer.
+fn keel_rms_norm(x: &[f32], gamma: &[f32], eps: f32) -> Vec<f32> {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (ms + eps).sqrt();
+    x.iter().zip(gamma.iter()).map(|(v, g)| v * inv * g).collect()
+}
+
+/// NEOX rotate-half rotary embedding over the first `dim`
+/// components, in place — the partial-rotary form: components
+/// at and beyond `dim` are untouched. `inv_freq` carries the
+/// per-pair inverse frequencies (dim/2 of them).
+fn keel_rope_neox(x: &mut [f32], pos: usize, dim: usize, inv_freq: &[f32]) {
+    let half = dim / 2;
+    for i in 0..half {
+        let ang = pos as f32 * inv_freq[i];
+        let (c, s) = (ang.cos(), ang.sin());
+        let a = x[i];
+        let b = x[i + half];
+        x[i] = a * c - b * s;
+        x[i + half] = a * s + b * c;
+    }
+}
+
+/// Which positions a full-attention step attends over. Dense
+/// is the correctness-first fallback (every cached position);
+/// Sparse is the lightning-indexer selection (top blocks +
+/// the incomplete tail). The mode is a program parameter —
+/// the fallback is selected by config, never hardwired, and
+/// the two modes share everything except the keep set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttnSelection {
+    Dense,
+    Sparse,
+}
+
+/// Weights for [`LightningIndexerProgram`], row-major f32:
+/// the query/key projections and their per-head norm gammas.
+pub struct IndexerWeights<'a> {
+    pub q_proj: &'a [f32],
+    pub k_proj: &'a [f32],
+    pub q_norm: &'a [f32],
+    pub k_norm: &'a [f32],
+}
+
+/// The lightning indexer: the sparse-selection half of a
+/// sparse-attention block. Raw per-position keys are mean-
+/// pooled over fixed blocks of `block` positions; each pooled
+/// key is RMS-normed and roped at its block's first position.
+/// A step's query (projected, normed, roped at the current
+/// position) scores every completed block by the per-head
+/// ReLU dot sum, scaled by 1/sqrt(dim); selection keeps the
+/// top `top_k / block` blocks (ties broken by the lower block
+/// index — a total order) plus the incomplete tail, always.
+/// Stateless: the raw keys and pooled blocks live in the
+/// attention cache; the program is the math. Parameterized by
+/// head count, key dim, rope width, block size, top-k and
+/// eps — the arch supplies them from its config.
+#[derive(Debug, Clone, Copy)]
+pub struct LightningIndexerProgram {
+    pub heads: usize,
+    pub dim: usize,
+    pub rope_dim: usize,
+    pub block: usize,
+    pub top_k: usize,
+    pub eps: f32,
+}
+
+impl LightningIndexerProgram {
+    pub fn new(
+        heads: usize,
+        dim: usize,
+        rope_dim: usize,
+        block: usize,
+        top_k: usize,
+        eps: f32,
+    ) -> Result<Self, KeelError> {
+        if heads == 0 {
+            return Err(KeelError::BadGroup(heads));
+        }
+        if dim == 0 {
+            return Err(KeelError::ShapeMismatch("indexer: dim must be >= 1".into()));
+        }
+        if rope_dim == 0 || rope_dim > dim || rope_dim % 2 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "indexer: rope_dim {rope_dim} must be even, >= 2 and <= dim {dim}"
+            )));
+        }
+        if block == 0 {
+            return Err(KeelError::ShapeMismatch("indexer: block must be >= 1".into()));
+        }
+        if top_k == 0 {
+            return Err(KeelError::ShapeMismatch("indexer: top_k must be >= 1".into()));
+        }
+        if eps <= 0.0 {
+            return Err(KeelError::BadEps(eps));
+        }
+        Ok(Self { heads, dim, rope_dim, block, top_k, eps })
+    }
+
+    /// Blocks a step may select: the position budget divided
+    /// by the block size (the arch's top-k is in positions).
+    pub fn block_budget(&self) -> usize {
+        self.top_k / self.block
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "keel[lightning_indexer]: mean_pool(block={}) -> rms_norm(eps={}) -> rope_neox({}) ; score = sum_h relu(q.k)/sqrt({}) ; select top {} blocks + tail",
+            self.block, self.eps, self.rope_dim, self.dim, self.block_budget()
+        )
+    }
+
+    /// Pool one completed block: `rows` are the block's raw
+    /// keys in position order (exactly `block` of them). The
+    /// mean divides each addend by the block size as it
+    /// accumulates; the pooled key is then RMS-normed and
+    /// roped at `block_start` (the block's first position).
+    pub fn pool(
+        &self,
+        rows: &[Vec<f32>],
+        block_start: usize,
+        gamma: &[f32],
+        inv_freq: &[f32],
+    ) -> Result<Vec<f32>, KeelError> {
+        if rows.len() != self.block {
+            return Err(KeelError::ShapeMismatch(format!(
+                "indexer pool: {} rows vs block {}",
+                rows.len(),
+                self.block
+            )));
+        }
+        if gamma.len() != self.dim || inv_freq.len() < self.rope_dim / 2 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "indexer pool: gamma {} inv_freq {} vs dim {} rope_dim {}",
+                gamma.len(),
+                inv_freq.len(),
+                self.dim,
+                self.rope_dim
+            )));
+        }
+        let mut pooled = vec![0f32; self.dim];
+        for row in rows {
+            if row.len() != self.dim {
+                return Err(KeelError::ShapeMismatch(format!(
+                    "indexer pool: row len {} vs dim {}",
+                    row.len(),
+                    self.dim
+                )));
+            }
+            for i in 0..self.dim {
+                pooled[i] += row[i] / self.block as f32;
+            }
+        }
+        let mut pooled = keel_rms_norm(&pooled, gamma, self.eps);
+        keel_rope_neox(&mut pooled, block_start, self.rope_dim, inv_freq);
+        Ok(pooled)
+    }
+
+    /// This step's indexer query: project, per-head RMS norm,
+    /// rope at the current position.
+    pub fn query(
+        &self,
+        x: &[f32],
+        w: &IndexerWeights,
+        pos: usize,
+        inv_freq: &[f32],
+    ) -> Result<Vec<f32>, KeelError> {
+        let hidden = x.len();
+        if hidden == 0
+            || w.q_proj.len() != self.heads * self.dim * hidden
+            || w.q_norm.len() != self.dim
+            || inv_freq.len() < self.rope_dim / 2
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "indexer query: q_proj {} q_norm {} inv_freq {} vs heads {} dim {} hidden {hidden}",
+                w.q_proj.len(),
+                w.q_norm.len(),
+                inv_freq.len(),
+                self.heads,
+                self.dim
+            )));
+        }
+        let mut qi = f32_matvec_program("indexer_q")
+            .run_cpu_f32(x, None, w.q_proj, self.heads * self.dim, hidden)?;
+        for h in 0..self.heads {
+            let seg = keel_rms_norm(&qi[h * self.dim..(h + 1) * self.dim], w.q_norm, self.eps);
+            qi[h * self.dim..(h + 1) * self.dim].copy_from_slice(&seg);
+            keel_rope_neox(&mut qi[h * self.dim..(h + 1) * self.dim], pos, self.rope_dim, inv_freq);
+        }
+        Ok(qi)
+    }
+
+    /// Block scores, in block order: per block, the sum over
+    /// heads of the ReLU'd query·pool dot, scaled by
+    /// 1/sqrt(dim).
+    pub fn scores(&self, qi: &[f32], pools: &[Vec<f32>]) -> Result<Vec<f32>, KeelError> {
+        if qi.len() != self.heads * self.dim {
+            return Err(KeelError::ShapeMismatch(format!(
+                "indexer scores: query len {} vs heads*dim {}",
+                qi.len(),
+                self.heads * self.dim
+            )));
+        }
+        let mut out = Vec::with_capacity(pools.len());
+        for pool in pools {
+            if pool.len() != self.dim {
+                return Err(KeelError::ShapeMismatch(format!(
+                    "indexer scores: pool len {} vs dim {}",
+                    pool.len(),
+                    self.dim
+                )));
+            }
+            let mut sc = 0f32;
+            for h in 0..self.heads {
+                let mut dot = 0f32;
+                for i in 0..self.dim {
+                    dot += qi[h * self.dim + i] * pool[i];
+                }
+                sc += dot.max(0.0);
+            }
+            // A division, not a reciprocal multiply — the
+            // oracle divides, and the two differ by an ulp.
+            out.push(sc / (self.dim as f32).sqrt());
+        }
+        Ok(out)
+    }
+
+    /// The keep set for a step at `pos`: the top-scoring
+    /// completed blocks' positions (descending score, ties by
+    /// lower block index), plus every position of the
+    /// incomplete tail, sorted ascending. `scores` are the
+    /// completed blocks' scores in block order.
+    pub fn select(&self, scores: &[f32], pos: usize) -> Vec<usize> {
+        let nb = scores.len();
+        let mut ranked: Vec<(f32, usize)> =
+            scores.iter().enumerate().map(|(b, &s)| (s, b)).collect();
+        ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        let n_top = nb.min(self.block_budget());
+        let mut keep: Vec<usize> = Vec::new();
+        for &(_, b) in ranked.iter().take(n_top) {
+            keep.extend(b * self.block..(b + 1) * self.block);
+        }
+        keep.extend(nb * self.block..=pos);
+        keep.sort_unstable();
+        keep
+    }
+}
+
+/// One attention layer's cache in the Keel arena: the roped
+/// keys and the values per position, plus — for sparse archs —
+/// the indexer's raw keys per position and pooled keys per
+/// completed block. The CPU driver's exact shapes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AttnCache {
+    pub k: Vec<Vec<f32>>,
+    pub v: Vec<Vec<f32>>,
+    pub idx_raw: Vec<Vec<f32>>,
+    pub idx_pool: Vec<Vec<f32>>,
+}
+
+impl AttnCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Back to the empty cache a fresh sequence starts from.
+    pub fn reset(&mut self) {
+        self.k.clear();
+        self.v.clear();
+        self.idx_raw.clear();
+        self.idx_pool.clear();
+    }
+
+    /// Positions cached so far.
+    pub fn positions(&self) -> usize {
+        self.k.len()
+    }
+}
+
+/// The Keel-managed attention-cache arena: one [`AttnCache`]
+/// slot per attention layer of an arch. Snapshot/restore is
+/// the prefix contract, as with the recurrent arena: KV
+/// state is append-only, so a prefix restore truncates the
+/// slots back to the snapshot's lengths — the state the
+/// engine's reset+replay path materializes, without the
+/// replay.
+#[derive(Debug, Clone)]
+pub struct AttnCacheArena {
+    pub layers: Vec<AttnCache>,
+}
+
+impl AttnCacheArena {
+    pub fn new(layers: usize) -> Self {
+        Self { layers: (0..layers).map(|_| AttnCache::new()).collect() }
+    }
+
+    pub fn reset(&mut self) {
+        for l in &mut self.layers {
+            l.reset();
+        }
+    }
+
+    /// Deep copy of every slot, for prefix reuse.
+    pub fn snapshot(&self) -> Vec<AttnCache> {
+        self.layers.clone()
+    }
+
+    /// Restore a snapshot taken from an arena with the same
+    /// slot count; a count disagreement is a loud error.
+    pub fn restore(&mut self, snap: &[AttnCache]) -> Result<(), KeelError> {
+        if snap.len() != self.layers.len() {
+            return Err(KeelError::ShapeMismatch(format!(
+                "attn arena restore: {} slots vs {} layers",
+                snap.len(),
+                self.layers.len()
+            )));
+        }
+        for (dst, src) in self.layers.iter_mut().zip(snap.iter()) {
+            dst.clone_from(src);
+        }
+        Ok(())
+    }
+}
+
+/// Weights for [`FullAttnProgram`], row-major f32: the fused
+/// q+gate projection ([q | gate] interleaved per head), the
+/// k/v projections, the per-head norm gammas, the output
+/// projection, and — for sparse archs — the indexer's
+/// weights.
+pub struct AttnWeights<'a> {
+    pub q: &'a [f32],
+    pub k: &'a [f32],
+    pub v: &'a [f32],
+    pub q_norm: &'a [f32],
+    pub k_norm: &'a [f32],
+    pub out: &'a [f32],
+    pub indexer: Option<IndexerWeights<'a>>,
+}
+
+/// The intermediates of one [`FullAttnProgram`] step,
+/// exposed because the block's differential gate compares at
+/// the surfaces where selection and gating happen (normed +
+/// roped q/k, the indexer scores, the keep set, the gated
+/// pre-projection vector), not just at the output.
+pub struct AttnIntermediates {
+    /// Normed + roped queries [heads * head_dim].
+    pub q: Vec<f32>,
+    /// Normed + roped keys of the current position [kv_heads * head_dim].
+    pub k: Vec<f32>,
+    /// Values of the current position [kv_heads * head_dim].
+    pub v: Vec<f32>,
+    /// The per-element output gate [heads * head_dim].
+    pub gate: Vec<f32>,
+    /// Indexer block scores in block order (sparse mode only).
+    pub scores: Option<Vec<f32>>,
+    /// Positions attended over, ascending.
+    pub keep: Vec<usize>,
+    /// Attention output after the sigmoid gate, before the
+    /// output projection [heads * head_dim].
+    pub mixed: Vec<f32>,
+    /// Block output [hidden].
+    pub out: Vec<f32>,
+}
+
+/// A full-attention block (one decode step): fused q+gate
+/// projection -> per-head RMS norm + partial NEOX rope on
+/// q/k -> KV cache append -> position selection (dense, or
+/// the lightning indexer's sparse keep set) -> grouped-query
+/// attention with a max-subtracted softmax -> per-element
+/// sigmoid output gate -> output projection. Parameterized
+/// by head geometry (heads, kv_heads, head_dim), rope width,
+/// eps, and the selection mode — the arch supplies them from
+/// its config; the KV/indexer state lives in the caller's
+/// [`AttnCache`] slot.
+#[derive(Debug, Clone, Copy)]
+pub struct FullAttnProgram {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub eps: f32,
+    pub selection: AttnSelection,
+}
+
+impl FullAttnProgram {
+    pub fn new(
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        eps: f32,
+        selection: AttnSelection,
+    ) -> Result<Self, KeelError> {
+        if heads == 0 {
+            return Err(KeelError::BadGroup(heads));
+        }
+        if kv_heads == 0 {
+            return Err(KeelError::BadGroup(kv_heads));
+        }
+        if heads % kv_heads != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "full attn: heads {heads} not divisible by kv_heads {kv_heads}"
+            )));
+        }
+        if head_dim == 0 {
+            return Err(KeelError::ShapeMismatch("full attn: head_dim must be >= 1".into()));
+        }
+        if rope_dim == 0 || rope_dim > head_dim || rope_dim % 2 != 0 {
+            return Err(KeelError::ShapeMismatch(format!(
+                "full attn: rope_dim {rope_dim} must be even, >= 2 and <= head_dim {head_dim}"
+            )));
+        }
+        if eps <= 0.0 {
+            return Err(KeelError::BadEps(eps));
+        }
+        Ok(Self { heads, kv_heads, head_dim, rope_dim, eps, selection })
+    }
+
+    pub fn describe(&self) -> String {
+        let sel = match self.selection {
+            AttnSelection::Dense => "dense(all positions)",
+            AttnSelection::Sparse => "sparse(lightning indexer)",
+        };
+        format!(
+            "keel[full_attn]: f32_matvec(q|gate) -> rms_norm(eps={}) + rope_neox({}) -> kv append -> select[{sel}] -> gqa softmax -> sigmoid gate -> f32_matvec(out)",
+            self.eps, self.rope_dim
+        )
+    }
+
+    /// CPU reference: run one decode step at position `pos`.
+    /// `cache` is the layer's arena slot and must hold exactly
+    /// `pos` past positions on entry (the lockstep contract
+    /// the differential gate steps under); it is appended to
+    /// in place. Mirrors the f32 oracle's loop order exactly,
+    /// so the gate can demand bitwise agreement.
+    pub fn run_cpu(
+        &self,
+        x: &[f32],
+        w: &AttnWeights,
+        indexer: Option<&LightningIndexerProgram>,
+        inv_freq: &[f32],
+        cache: &mut AttnCache,
+        pos: usize,
+    ) -> Result<AttnIntermediates, KeelError> {
+        let (nh, nkv, hd) = (self.heads, self.kv_heads, self.head_dim);
+        let hidden = x.len();
+        if hidden == 0
+            || w.q.len() != nh * 2 * hd * hidden
+            || w.k.len() != nkv * hd * hidden
+            || w.v.len() != nkv * hd * hidden
+            || w.q_norm.len() != hd
+            || w.k_norm.len() != hd
+            || w.out.len() != hidden * nh * hd
+            || inv_freq.len() < self.rope_dim / 2
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "full attn: weights q {} k {} v {} q_norm {} k_norm {} out {} inv_freq {} vs heads {nh} kv_heads {nkv} head_dim {hd} hidden {hidden}",
+                w.q.len(),
+                w.k.len(),
+                w.v.len(),
+                w.q_norm.len(),
+                w.k_norm.len(),
+                w.out.len(),
+                inv_freq.len()
+            )));
+        }
+        if cache.positions() != pos {
+            return Err(KeelError::ShapeMismatch(format!(
+                "full attn: cache holds {} positions at step pos {pos} (lockstep contract)",
+                cache.positions()
+            )));
+        }
+
+        let qf = f32_matvec_program("attn_q_gate")
+            .run_cpu_f32(x, None, w.q, nh * 2 * hd, hidden)?;
+        let mut q = vec![0f32; nh * hd];
+        let mut gate = vec![0f32; nh * hd];
+        for h in 0..nh {
+            let src = &qf[h * 2 * hd..(h + 1) * 2 * hd];
+            q[h * hd..(h + 1) * hd].copy_from_slice(&src[..hd]);
+            gate[h * hd..(h + 1) * hd].copy_from_slice(&src[hd..]);
+        }
+        for h in 0..nh {
+            let n = keel_rms_norm(&q[h * hd..(h + 1) * hd], w.q_norm, self.eps);
+            q[h * hd..(h + 1) * hd].copy_from_slice(&n);
+            keel_rope_neox(&mut q[h * hd..(h + 1) * hd], pos, self.rope_dim, inv_freq);
+        }
+        let mut k = f32_matvec_program("attn_k").run_cpu_f32(x, None, w.k, nkv * hd, hidden)?;
+        for h in 0..nkv {
+            let n = keel_rms_norm(&k[h * hd..(h + 1) * hd], w.k_norm, self.eps);
+            k[h * hd..(h + 1) * hd].copy_from_slice(&n);
+            keel_rope_neox(&mut k[h * hd..(h + 1) * hd], pos, self.rope_dim, inv_freq);
+        }
+        let v = f32_matvec_program("attn_v").run_cpu_f32(x, None, w.v, nkv * hd, hidden)?;
+        cache.k.push(k.clone());
+        cache.v.push(v.clone());
+
+        let (scores, keep) = match self.selection {
+            AttnSelection::Dense => (None, (0..=pos).collect::<Vec<usize>>()),
+            AttnSelection::Sparse => {
+                let idx = indexer.ok_or(KeelError::MissingInput("indexer program"))?;
+                let iw = w.indexer.as_ref().ok_or(KeelError::MissingInput("indexer weights"))?;
+                if iw.k_proj.len() != idx.dim * hidden {
+                    return Err(KeelError::ShapeMismatch(format!(
+                        "full attn: indexer k_proj {} vs dim {} hidden {hidden}",
+                        iw.k_proj.len(),
+                        idx.dim
+                    )));
+                }
+                let raw = f32_matvec_program("indexer_k")
+                    .run_cpu_f32(x, None, iw.k_proj, idx.dim, hidden)?;
+                cache.idx_raw.push(raw);
+                if (pos + 1) % idx.block == 0 {
+                    let b = pos / idx.block;
+                    let rows: Vec<Vec<f32>> =
+                        cache.idx_raw[b * idx.block..(b + 1) * idx.block].to_vec();
+                    let pooled = idx.pool(&rows, b * idx.block, iw.k_norm, inv_freq)?;
+                    cache.idx_pool.push(pooled);
+                }
+                let qi = idx.query(x, iw, pos, inv_freq)?;
+                let scores = idx.scores(&qi, &cache.idx_pool)?;
+                let keep = idx.select(&scores, pos);
+                (Some(scores), keep)
+            }
+        };
+
+        let grp = nh / nkv;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut mixed = vec![0f32; nh * hd];
+        for h in 0..nh {
+            let kvh = h / grp;
+            let mut sc = Vec::with_capacity(keep.len());
+            let mut mx = f32::NEG_INFINITY;
+            for &t in &keep {
+                let kt = &cache.k[t][kvh * hd..(kvh + 1) * hd];
+                let mut dot = 0f32;
+                for i in 0..hd {
+                    dot += q[h * hd + i] * kt[i];
+                }
+                let s = dot * scale;
+                mx = mx.max(s);
+                sc.push(s);
+            }
+            let mut sum = 0f32;
+            for s in sc.iter_mut() {
+                *s = (*s - mx).exp();
+                sum += *s;
+            }
+            for (j, &t) in keep.iter().enumerate() {
+                let wgt = sc[j] / sum;
+                let vt = &cache.v[t][kvh * hd..(kvh + 1) * hd];
+                for i in 0..hd {
+                    mixed[h * hd + i] += wgt * vt[i];
+                }
+            }
+            for i in 0..hd {
+                mixed[h * hd + i] *= keel_sigmoid(gate[h * hd + i]);
+            }
+        }
+        let out = f32_matvec_program("attn_out")
+            .run_cpu_f32(&mixed, None, w.out, hidden, nh * hd)?;
+        Ok(AttnIntermediates { q, k, v, gate, scores, keep, mixed, out })
+    }
+}
+
+/// Weights for [`PleInjectProgram`], row-major f32: the key /
+/// value projections over the gathered per-layer embedding,
+/// the three grouped-norm gammas (key, query, conv), and the
+/// channel-major depthwise conv ([wide][kernel], tap-
+/// contiguous).
+pub struct PleWeights<'a> {
+    pub key: &'a [f32],
+    pub value: &'a [f32],
+    pub norm_key: &'a [f32],
+    pub norm_query: &'a [f32],
+    pub norm_conv: &'a [f32],
+    pub conv1d: &'a [f32],
+}
+
+/// The intermediates of one [`PleInjectProgram`] step: the
+/// gated vector and its conv correction are what the block
+/// adds to the wide residual, and both are gate surfaces.
+pub struct PleIntermediates {
+    /// Grouped-normed key projection [wide].
+    pub key: Vec<f32>,
+    /// Grouped-normed residual (the query) [wide].
+    pub query: Vec<f32>,
+    /// Value projection [hidden].
+    pub value: Vec<f32>,
+    /// The per-stream gated value, broadcast over streams [wide].
+    pub gated: Vec<f32>,
+    /// Grouped-normed gated vector (the conv's input) [wide].
+    pub normed: Vec<f32>,
+    /// The conv correction [wide].
+    pub conv: Vec<f32>,
+    /// The wide residual after the injection [wide].
+    pub res_out: Vec<f32>,
+}
+
+/// One PLE layer's conv history in the Keel arena: the past
+/// normed rows (oldest first) the dilated depthwise conv
+/// reads. The row count is managed by the program exactly as
+/// the oracle manages it (zero-padded to the history length
+/// on first use, then a rolling window).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PleConvState {
+    pub hist: Vec<Vec<f32>>,
+}
+
+impl PleConvState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Back to the empty history a fresh sequence starts from.
+    pub fn reset(&mut self) {
+        self.hist.clear();
+    }
+}
+
+/// A per-layer-embedding (PLE) injection block: the gathered
+/// embedding (host-side trigram-hash rows, dequantized — the
+/// gather is the host's, shared with the oracle) is projected
+/// to a key and a value; the key scores against the grouped-
+/// normed wide residual per stream through a signed-sqrt
+/// sigmoid gate; the gated value is grouped-normed and run
+/// through a depthwise causal conv (kernel `conv_kernel`,
+/// dilation `dilation`) over its own history; the residual
+/// gains gated + conv. Parameterized by hidden size, stream
+/// count, gathered-embedding width, conv kernel, dilation
+/// and eps — the arch supplies them from its config.
+#[derive(Debug, Clone, Copy)]
+pub struct PleInjectProgram {
+    pub hidden: usize,
+    pub streams: usize,
+    pub emb_width: usize,
+    pub conv_kernel: usize,
+    pub dilation: usize,
+    pub eps: f32,
+}
+
+impl PleInjectProgram {
+    pub fn new(
+        hidden: usize,
+        streams: usize,
+        emb_width: usize,
+        conv_kernel: usize,
+        dilation: usize,
+        eps: f32,
+    ) -> Result<Self, KeelError> {
+        if hidden == 0 {
+            return Err(KeelError::ShapeMismatch("ple inject: hidden must be >= 1".into()));
+        }
+        if streams == 0 {
+            return Err(KeelError::BadGroup(streams));
+        }
+        if emb_width == 0 {
+            return Err(KeelError::ShapeMismatch("ple inject: emb_width must be >= 1".into()));
+        }
+        if conv_kernel == 0 {
+            return Err(KeelError::ShapeMismatch("ple inject: conv_kernel must be >= 1".into()));
+        }
+        if dilation == 0 {
+            return Err(KeelError::ShapeMismatch("ple inject: dilation must be >= 1".into()));
+        }
+        if eps <= 0.0 {
+            return Err(KeelError::BadEps(eps));
+        }
+        Ok(Self { hidden, streams, emb_width, conv_kernel, dilation, eps })
+    }
+
+    /// Wide (all-streams) vector width.
+    pub fn wide(&self) -> usize {
+        self.hidden * self.streams
+    }
+
+    /// Conv history length in rows: (kernel - 1) * dilation.
+    pub fn hist_len(&self) -> usize {
+        (self.conv_kernel - 1) * self.dilation
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "keel[ple_inject]: grouped_norm(f32_matvec(key)) . grouped_norm(res) -> signed-sqrt sigmoid gate -> grouped_norm -> depthwise_conv(k={}, dil={}) + silu -> residual add",
+            self.conv_kernel, self.dilation
+        )
+    }
+
+    /// CPU reference: inject one position's gathered
+    /// embedding into the wide residual. `state` is the
+    /// layer's conv-history slot, updated in place. Mirrors
+    /// the f32 oracle's loop order exactly, so the gate can
+    /// demand bitwise agreement.
+    pub fn run_cpu(
+        &self,
+        emb: &[f32],
+        res: &[f32],
+        w: &PleWeights,
+        state: &mut PleConvState,
+    ) -> Result<PleIntermediates, KeelError> {
+        let (h, hc) = (self.hidden, self.streams);
+        let wide = self.wide();
+        if emb.len() != self.emb_width
+            || res.len() != wide
+            || w.key.len() != wide * self.emb_width
+            || w.value.len() != h * self.emb_width
+            || w.norm_key.len() != wide
+            || w.norm_query.len() != wide
+            || w.norm_conv.len() != wide
+            || w.conv1d.len() != wide * self.conv_kernel
+        {
+            return Err(KeelError::ShapeMismatch(format!(
+                "ple inject: emb {} res {} key {} value {} norms {}/{}/{} conv {} vs hidden {h} streams {hc} emb_width {} kernel {}",
+                emb.len(),
+                res.len(),
+                w.key.len(),
+                w.value.len(),
+                w.norm_key.len(),
+                w.norm_query.len(),
+                w.norm_conv.len(),
+                w.conv1d.len(),
+                self.emb_width,
+                self.conv_kernel
+            )));
+        }
+        let norm_prog = grouped_norm_f32_program("ple_grouped_norm", self.eps, hc);
+        let key = norm_prog.run_cpu_norm(
+            &f32_matvec_program("ple_key")
+                .run_cpu_f32(emb, None, w.key, wide, self.emb_width)?,
+            Some(w.norm_key),
+        )?;
+        let query = norm_prog.run_cpu_norm(res, Some(w.norm_query))?;
+        let value =
+            f32_matvec_program("ple_value").run_cpu_f32(emb, None, w.value, h, self.emb_width)?;
+        // Per-stream gate from the key.query score: signed
+        // sqrt of the scaled dot, through a sigmoid.
+        let mut gated = vec![0f32; wide];
+        for s in 0..hc {
+            let mut dot = 0f32;
+            for i in 0..h {
+                dot += key[s * h + i] * query[s * h + i];
+            }
+            let sc = dot / (h as f32).sqrt();
+            let gate = keel_sigmoid(sc.signum() * sc.abs().max(1e-6).sqrt());
+            for i in 0..h {
+                gated[s * h + i] = value[i] * gate;
+            }
+        }
+        let normed = norm_prog.run_cpu_norm(&gated, Some(w.norm_conv))?;
+        // Depthwise causal conv over the normed history,
+        // kernel taps dilated by `dilation`.
+        let kern = self.conv_kernel;
+        let hist_len = self.hist_len();
+        if state.hist.len() < hist_len {
+            state.hist = vec![vec![0f32; wide]; hist_len];
+        }
+        let mut conv = vec![0f32; wide];
+        for c in 0..wide {
+            let mut acc = 0f32;
+            for k in 0..kern {
+                let lag = (kern - 1 - k) * self.dilation;
+                let src = if lag == 0 { normed[c] } else { state.hist[hist_len - lag][c] };
+                acc += w.conv1d[c * kern + k] * src;
+            }
+            conv[c] = keel_silu(acc);
+        }
+        state.hist.push(normed.clone());
+        state.hist.remove(0);
+        let mut res_out = res.to_vec();
+        for i in 0..wide {
+            res_out[i] += gated[i] + conv[i];
+        }
+        Ok(PleIntermediates { key, query, value, gated, normed, conv, res_out })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7028,6 +9750,131 @@ mod tests {
                     "case {name} elem {i}: got {got} (bits {:#010x}), want bits {want:#010x}",
                     got.to_bits()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn q2k_program_cpu_matches_independent_dequant_dot() {
+        // Build a deterministic packed Q2_K tensor (3 rows x 512
+        // cols) from an LCG byte stream, then check the program's
+        // CPU runner against an independent dequant+dot computed
+        // straight from dequant_q2k_row.
+        let (rows, cols) = (3usize, 512usize);
+        let row_bytes = (cols / 256) * 84;
+        let mut packed = vec![0u8; rows * row_bytes];
+        let mut state = 0x1234_5678u32;
+        for b in packed.iter_mut() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (state >> 24) as u8;
+        }
+        // d / dmin slots (bytes 80..84 of each 84-byte block) get
+        // sane f16 values: 0.5 (0x3800) and 0.25 (0x3400).
+        for blk in packed.chunks_mut(84) {
+            blk[80..82].copy_from_slice(&0x3800u16.to_le_bytes());
+            blk[82..84].copy_from_slice(&0x3400u16.to_le_bytes());
+        }
+        let x: Vec<f32> = (0..cols).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.05).collect();
+        let prog = q2k_matvec_program();
+        let got = prog.run_cpu_q2k(&x, None, &packed, rows, cols).unwrap();
+        let mut rowbuf = vec![0f32; cols];
+        for r in 0..rows {
+            dequant_q2k_row(&packed[r * row_bytes..(r + 1) * row_bytes], &mut rowbuf);
+            let mut acc = 0f32;
+            for j in 0..cols {
+                acc += rowbuf[j] * x[j];
+            }
+            assert_eq!(got[r], acc, "row {r}: program runner vs independent dequant+dot");
+        }
+        // Shape discipline: bad cols / bad packed length refuse.
+        assert!(prog.run_cpu_q2k(&x, None, &packed, rows, 384).is_err());
+        assert!(prog.run_cpu_q2k(&x, None, &packed[..packed.len() - 84], rows, cols).is_err());
+    }
+
+    #[test]
+    fn q2k_and_f32_msl_generate() {
+        let q = q2k_matvec_program().msl_q2k(256, 2048);
+        assert!(q.contains("kernel void keel_q2k_matvec_q2k"), "q2k kernel name");
+        assert!(q.contains("84ul"), "q2k block stride baked");
+        let f = f32_matvec_program("f32_matvec").msl_f32(256, 2048);
+        assert!(f.contains("kernel void keel_f32_matvec_f32"), "f32 kernel name");
+        // Dispatch geometries line up with the generators.
+        assert_eq!(q2k_grid(256), (64, 128));
+        assert_eq!(f32_grid(256, 512), (16, 128));
+        assert_eq!(f32_grid(256, 24), (1, 256));
+        assert_eq!(q2k_grid(5), (2, 128));
+    }
+
+    #[test]
+    fn q2k_and_f32_cpu_and_metal_match() {
+        // Q2_K: rows=5 (non-multiple of the 4-row TG), cols=512.
+        // F32: rows=20 (non-multiple of 16), cols=256.
+        let mut s: u64 = 0x9e3779b97f4a7c15;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (rows2, cols2) = (5usize, 512usize);
+        let rb2 = (cols2 / 256) * 84;
+        let mut w2 = vec![0u8; rows2 * rb2];
+        for b in w2.iter_mut() {
+            *b = (next() & 0xFF) as u8;
+        }
+        for blk in w2.chunks_mut(84) {
+            blk[80..82].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+            blk[82..84].copy_from_slice(&0x3400u16.to_le_bytes()); // dmin = 0.25
+        }
+        let x2: Vec<f32> = (0..cols2).map(|i| ((i * 11 % 29) as f32 - 14.0) * 0.04).collect();
+        let p2 = q2k_matvec_program();
+        let want2 = p2.run_cpu_q2k(&x2, None, &w2, rows2, cols2).unwrap();
+
+        let (rowsf, colsf) = (20usize, 256usize);
+        let wf: Vec<f32> = (0..rowsf * colsf).map(|i| ((i * 13 % 31) as f32 - 15.0) * 0.03).collect();
+        let xf: Vec<f32> = (0..colsf).map(|i| ((i * 17 % 23) as f32 - 11.0) * 0.05).collect();
+        let wantf: Vec<f32> = (0..rowsf)
+            .map(|r| wf[r * colsf..(r + 1) * colsf].iter().zip(&xf).map(|(a, b)| a * b).sum())
+            .collect();
+        let wfb: Vec<u8> = wf.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        #[cfg(target_os = "macos")]
+        {
+            use metal::*;
+            if let Some(dev) = Device::system_default() {
+                let q = dev.new_command_queue();
+                let run_msl = |src: &str, fn_name: &str, wb: &[u8], xb: &[f32], out_len: usize, grid: (usize, usize)| -> Vec<f32> {
+                    let lib = dev.new_library_with_source(src, &CompileOptions::new()).expect(fn_name);
+                    let f = lib.get_function(fn_name, None).expect(fn_name);
+                    let pipe = dev.new_compute_pipeline_state_with_function(&f).expect(fn_name);
+                    let bw = dev.new_buffer_with_data(wb.as_ptr() as *const _, wb.len() as u64, MTLResourceOptions::StorageModeShared);
+                    let bx = dev.new_buffer_with_data(xb.as_ptr() as *const _, (xb.len() * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let by = dev.new_buffer((out_len * 4) as u64, MTLResourceOptions::StorageModeShared);
+                    let cmd = q.new_command_buffer();
+                    let enc = cmd.new_compute_command_encoder();
+                    enc.set_compute_pipeline_state(&pipe);
+                    enc.set_buffer(0, Some(&bw), 0);
+                    enc.set_buffer(1, Some(&bx), 0);
+                    enc.set_buffer(2, Some(&by), 0);
+                    enc.dispatch_thread_groups(MTLSize::new(grid.0 as u64, 1, 1), MTLSize::new(grid.1 as u64, 1, 1));
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    let mut out = vec![0f32; out_len];
+                    unsafe { std::ptr::copy_nonoverlapping(by.contents() as *const f32, out.as_mut_ptr(), out_len); }
+                    out
+                };
+                let got2 = run_msl(&p2.msl_q2k(rows2, cols2), "keel_q2k_matvec_q2k", &w2, &x2, rows2, q2k_grid(rows2));
+                for r in 0..rows2 {
+                    let tol = 1e-2 + 1e-3 * want2[r].abs();
+                    assert!((got2[r] - want2[r]).abs() < tol, "q2k row {r}: metal {} vs cpu {}", got2[r], want2[r]);
+                }
+                let pf = f32_matvec_program("f32_matvec");
+                let gotf = run_msl(&pf.msl_f32(rowsf, colsf), "keel_f32_matvec_f32", &wfb, &xf, rowsf, f32_grid(rowsf, colsf));
+                for r in 0..rowsf {
+                    let tol = 1e-2 + 1e-3 * wantf[r].abs();
+                    assert!((gotf[r] - wantf[r]).abs() < tol, "f32 row {r}: metal {} vs cpu {}", gotf[r], wantf[r]);
+                }
             }
         }
     }
@@ -8050,5 +10897,926 @@ mod tests {
         for (a, b) in got.iter().zip(want.iter()) {
             assert!((a - b).abs() < 1e-5);
         }
+    }
+
+    // ---- Q4-D stage 2: dense f32 stage, grouped norm, HC ops ----
+
+    fn naive_matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+        (0..rows)
+            .map(|r| (0..cols).map(|c| w[r * cols + c] * x[c]).sum())
+            .collect()
+    }
+
+    fn det_vec(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s % 2001) as f32 - 1000.0) * 0.001
+            })
+            .collect()
+    }
+
+    #[test]
+    fn f32_matvec_runner_matches_naive() {
+        let (rows, cols) = (7, 24);
+        let w = det_vec(rows * cols, 0xA5A5);
+        let x = det_vec(cols, 0x1234);
+        let got = f32_matvec_program("t_f32")
+            .run_cpu_f32(&x, None, &w, rows, cols)
+            .unwrap();
+        let want = naive_matvec(&w, &x, rows, cols);
+        for (a, b) in got.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-5, "f32 matvec {a} vs {b}");
+        }
+        // A quantized runner must refuse an f32-only program.
+        assert!(f32_matvec_program("t_f32").run_cpu_q4(&x, None, &[], rows, cols).is_err());
+    }
+
+    #[test]
+    fn grouped_norm_program_matches_per_segment_rmsnorm() {
+        let (streams, seg, rows) = (3usize, 16usize, 5usize);
+        let wide = streams * seg;
+        let x = det_vec(wide, 0x777);
+        let gamma = det_vec(wide, 0x999);
+        let w = det_vec(rows * wide, 0x555);
+        let prog = grouped_norm_f32_program("t_gn", 1e-6, streams);
+        let got = prog.run_cpu_f32(&x, Some(&gamma), &w, rows, wide).unwrap();
+        // Unfused composition: per-segment kernels::rmsnorm, then matvec.
+        let mut xn = vec![0f32; wide];
+        for s in 0..streams {
+            let n = kernels::rmsnorm(&x[s * seg..(s + 1) * seg], &gamma[s * seg..(s + 1) * seg], 1e-6);
+            xn[s * seg..(s + 1) * seg].copy_from_slice(&n);
+        }
+        let want = naive_matvec(&w, &xn, rows, wide);
+        for (a, b) in got.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-5, "grouped norm chain {a} vs {b}");
+        }
+        // run_cpu_norm materializes the same normed vector.
+        let normed = prog.run_cpu_norm(&x, Some(&gamma)).unwrap();
+        for (a, b) in normed.iter().zip(xn.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn grouped_norm_builder_invariants() {
+        // Not first -> rejected.
+        assert!(KernelBuilder::new("bad")
+            .stage(Stage::F32MatVec)
+            .stage(Stage::GroupedRmsNorm { eps: 1e-6, streams: 2 })
+            .build()
+            .is_err());
+        // Zero streams -> rejected.
+        assert!(KernelBuilder::new("bad")
+            .stage(Stage::GroupedRmsNorm { eps: 1e-6, streams: 0 })
+            .stage(Stage::F32MatVec)
+            .build()
+            .is_err());
+        // Paired with a quantized matvec -> rejected (f32 runner only).
+        assert!(KernelBuilder::new("bad")
+            .stage(Stage::GroupedRmsNorm { eps: 1e-6, streams: 2 })
+            .stage(Stage::Q4MatVec)
+            .build()
+            .is_err());
+    }
+
+    #[test]
+    fn hc_mix_matches_unfused_composition_both_forms() {
+        let (streams, seg, lr) = (3usize, 8usize, 4usize);
+        let wide = streams * seg;
+        let eps = 1e-6f32;
+        let x = det_vec(wide, 0x1111);
+        let gamma = det_vec(wide, 0x2222);
+        let up = det_vec(wide * lr, 0x3333);
+        let prog = HcMixProgram::new(streams, lr, eps).unwrap();
+
+        // Independent unfused composition of the same math.
+        let mut xn = vec![0f32; wide];
+        for s in 0..streams {
+            let n = kernels::rmsnorm(&x[s * seg..(s + 1) * seg], &gamma[s * seg..(s + 1) * seg], eps);
+            xn[s * seg..(s + 1) * seg].copy_from_slice(&n);
+        }
+        let scale = 1.0 / streams as f32;
+        let finish = |lo_raw: &[f32], inj_raw: Option<&[f32]>| {
+            let lo: Vec<f32> = lo_raw.iter().map(|v| keel_silu(v * scale)).collect();
+            let gate = naive_matvec(&up, &lo, wide, lr);
+            let mut mixed = vec![0f32; seg];
+            for s in 0..streams {
+                for i in 0..seg {
+                    mixed[i] += xn[s * seg + i] * keel_sigmoid(gate[s * seg + i]);
+                }
+            }
+            for v in mixed.iter_mut() {
+                *v *= scale;
+            }
+            let inj = inj_raw.map(|r| r.iter().map(|v| v * scale).collect::<Vec<f32>>());
+            (mixed, inj)
+        };
+        let check = |got: (Vec<f32>, Option<Vec<f32>>), want: (Vec<f32>, Option<Vec<f32>>)| {
+            for (a, b) in got.0.iter().zip(want.0.iter()) {
+                assert!((a - b).abs() < 1e-5, "hc mix {a} vs {b}");
+            }
+            match (got.1, want.1) {
+                (Some(g), Some(w)) => {
+                    for (a, b) in g.iter().zip(w.iter()) {
+                        assert!((a - b).abs() < 1e-5, "hc inject {a} vs {b}");
+                    }
+                }
+                (None, None) => {}
+                _ => panic!("inject presence mismatch"),
+            }
+        };
+
+        // Merged down_inject form.
+        let di = det_vec((lr + streams) * wide, 0x4444);
+        let li = naive_matvec(&di, &xn, lr + streams, wide);
+        let want = finish(&li[..lr], Some(&li[lr..]));
+        let got = prog
+            .run_cpu(&x, &HcMixWeights { norm_w: &gamma, down_inject: Some(&di), down: None, inject: None, up: &up })
+            .unwrap();
+        check(got, want);
+
+        // Separate down + inject form.
+        let down = det_vec(lr * wide, 0x5555);
+        let inj_m = det_vec(streams * wide, 0x6666);
+        let lo_raw = naive_matvec(&down, &xn, lr, wide);
+        let inj_raw = naive_matvec(&inj_m, &xn, streams, wide);
+        let want = finish(&lo_raw, Some(&inj_raw));
+        let got = prog
+            .run_cpu(&x, &HcMixWeights { norm_w: &gamma, down_inject: None, down: Some(&down), inject: Some(&inj_m), up: &up })
+            .unwrap();
+        check(got, want);
+
+        // Separate down-only form: no inject.
+        let want = finish(&lo_raw, None);
+        let got = prog
+            .run_cpu(&x, &HcMixWeights { norm_w: &gamma, down_inject: None, down: Some(&down), inject: None, up: &up })
+            .unwrap();
+        check(got, want);
+    }
+
+    #[test]
+    fn hc_combine_and_stream_embed_match_formulas() {
+        let (streams, seg) = (4usize, 6usize);
+        let wide = streams * seg;
+        let res = det_vec(wide, 0x7777);
+        let out = det_vec(seg, 0x8888);
+        let inject = det_vec(streams, 0x9999);
+        let got = HcCombineProgram::new(streams).unwrap().run_cpu(&res, &out, &inject).unwrap();
+        for s in 0..streams {
+            let wgt = 2.0 * keel_sigmoid(inject[s]);
+            for i in 0..seg {
+                let want = res[s * seg + i] + out[i] * wgt;
+                assert!((got[s * seg + i] - want).abs() < 1e-6);
+            }
+        }
+        // Zero inject -> weight exactly 1 per stream (plain add).
+        let got = HcCombineProgram::new(streams)
+            .unwrap()
+            .run_cpu(&res, &out, &vec![0f32; streams])
+            .unwrap();
+        for s in 0..streams {
+            for i in 0..seg {
+                assert!((got[s * seg + i] - (res[s * seg + i] + out[i])).abs() < 1e-6);
+            }
+        }
+        let table = det_vec(5 * seg, 0xAAAA);
+        let emb = StreamEmbedProgram::new(streams).unwrap().run_cpu(&table, seg, 3).unwrap();
+        assert_eq!(emb.len(), wide);
+        for s in 0..streams {
+            assert_eq!(&emb[s * seg..(s + 1) * seg], &table[3 * seg..4 * seg]);
+        }
+        assert!(StreamEmbedProgram::new(streams).unwrap().run_cpu(&table, seg, 5).is_err());
+    }
+
+    #[test]
+    fn moe_block_matches_unfused_composition() {
+        let (hidden, ne, k, eff, sff) = (6usize, 5usize, 2usize, 4usize, 3usize);
+        let floor = 6.103515625e-5f32;
+        let x = det_vec(hidden, 0x1111);
+        let router = det_vec(ne * hidden, 0x2222);
+        let gate_exps = det_vec(ne * eff * hidden, 0x3333);
+        let up_exps = det_vec(ne * eff * hidden, 0x4444);
+        let down_exps = det_vec(ne * hidden * eff, 0x5555);
+        let gate_sh = det_vec(sff * hidden, 0x6666);
+        let up_sh = det_vec(sff * hidden, 0x7777);
+        let down_sh = det_vec(hidden * sff, 0x8888);
+        let gate_inp = det_vec(hidden, 0x9999);
+        let prog = MoeBlockProgram::new(ne, k, eff, Some(sff), floor).unwrap();
+        assert!(prog.describe().contains("moe_block"));
+        let got = prog
+            .run_cpu(
+                &x,
+                &MoeWeights {
+                    router: &router,
+                    gate_exps: &gate_exps,
+                    up_exps: &up_exps,
+                    down_exps: &down_exps,
+                    gate_shexp: Some(&gate_sh),
+                    up_shexp: Some(&up_sh),
+                    down_shexp: Some(&down_sh),
+                    gate_inp_shexp: Some(&gate_inp),
+                },
+            )
+            .unwrap();
+        // Independent unfused composition of the same math.
+        let mv = |w: &[f32], v: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+            (0..rows)
+                .map(|r| (0..cols).map(|c| w[r * cols + c] * v[c]).sum::<f32>())
+                .collect()
+        };
+        let logits = mv(&router, &x, ne, hidden);
+        let probs = softmax_all(&logits).unwrap();
+        let (sel, wts) = topk_renorm(&probs, k, floor).unwrap();
+        let mut want = vec![0f32; hidden];
+        for (idx, &e) in sel.iter().enumerate() {
+            let g = mv(&gate_exps[e * eff * hidden..(e + 1) * eff * hidden], &x, eff, hidden);
+            let u = mv(&up_exps[e * eff * hidden..(e + 1) * eff * hidden], &x, eff, hidden);
+            let act: Vec<f32> = g.iter().zip(u.iter()).map(|(a, b)| keel_silu(*a) * b).collect();
+            let d = mv(&down_exps[e * hidden * eff..(e + 1) * hidden * eff], &act, hidden, eff);
+            for i in 0..hidden {
+                want[i] += wts[idx] * d[i];
+            }
+        }
+        let g = mv(&gate_sh, &x, sff, hidden);
+        let u = mv(&up_sh, &x, sff, hidden);
+        let act: Vec<f32> = g.iter().zip(u.iter()).map(|(a, b)| keel_silu(*a) * b).collect();
+        let d = mv(&down_sh, &act, hidden, sff);
+        let sg = shared_gate_epilogue(&gate_inp, &x).unwrap();
+        for i in 0..hidden {
+            want[i] += sg * d[i];
+        }
+        let maxd = got.iter().zip(want.iter()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(maxd < 1e-6, "moe block vs unfused: {maxd}");
+        // route() agrees with the composition's routing.
+        let (rsel, rwts, rprobs) = prog.route(&x, &router).unwrap();
+        assert_eq!(rsel, sel);
+        assert_eq!(rwts, wts);
+        assert_eq!(rprobs, probs);
+    }
+
+    #[test]
+    fn moe_route_ties_break_by_index() {
+        // Experts 0 and 1 share a router row, so their
+        // probabilities are bitwise equal; the total order must
+        // select the lower indices first, and the renorm splits
+        // the selected mass evenly.
+        let (ne, k) = (4usize, 2usize);
+        let x = vec![0.5f32, -0.25, 1.0];
+        let row = [0.3f32, 0.9, -0.6];
+        let mut router = Vec::new();
+        router.extend_from_slice(&row);
+        router.extend_from_slice(&row);
+        router.extend_from_slice(&[-3.0, 0.0, 0.0]);
+        router.extend_from_slice(&[-4.0, 0.0, 0.0]);
+        let prog = MoeBlockProgram::new(ne, k, 2, None, 6.103515625e-5).unwrap();
+        let (sel, wts, probs) = prog.route(&x, &router).unwrap();
+        assert_eq!(probs[0], probs[1]);
+        assert_eq!(sel, vec![0, 1]);
+        assert!((wts[0] - 0.5).abs() < 1e-6 && (wts[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn moe_renorm_floor_clamps_tiny_selected_mass() {
+        // Near-uniform routing over 100k experts: the top-4 mass
+        // (4e-5) sits below the 2^-14 floor, so the renorm must
+        // divide by the floor, not the true sum.
+        let (hidden, ne, k) = (2usize, 100_000usize, 4usize);
+        let floor = 6.103515625e-5f32;
+        let router = vec![0f32; ne * hidden];
+        let x = vec![0.25f32, -0.5];
+        let prog = MoeBlockProgram::new(ne, k, 1, None, floor).unwrap();
+        let (sel, wts, probs) = prog.route(&x, &router).unwrap();
+        assert_eq!(sel, vec![0, 1, 2, 3]);
+        assert!((probs[0] - 1e-5).abs() < 1e-9);
+        let want = 1e-5f32 / floor;
+        for w in &wts {
+            assert!((w - want).abs() < 1e-6, "weight {w} vs floor-clamped {want}");
+        }
+        // Without the clamp the weights would each be 0.25.
+        assert!((wts[0] - 0.25).abs() > 0.05);
+    }
+
+    #[test]
+    fn moe_block_rejects_bad_configs_and_weight_mismatches() {
+        let floor = 6.103515625e-5f32;
+        assert!(MoeBlockProgram::new(0, 1, 2, None, floor).is_err());
+        assert!(MoeBlockProgram::new(4, 0, 2, None, floor).is_err());
+        assert!(MoeBlockProgram::new(4, 5, 2, None, floor).is_err());
+        assert!(MoeBlockProgram::new(4, 2, 0, None, floor).is_err());
+        assert!(MoeBlockProgram::new(4, 2, 2, Some(0), floor).is_err());
+        assert!(MoeBlockProgram::new(4, 2, 2, None, 0.0).is_err());
+        assert!(MoeBlockProgram::new(4, 2, 2, None, 1.5).is_err());
+        let (hidden, ne, eff) = (2usize, 2usize, 2usize);
+        let x = vec![0.5f32, 0.25];
+        let router = det_vec(ne * hidden, 0x1111);
+        let gate = det_vec(ne * eff * hidden, 0x2222);
+        let up = det_vec(ne * eff * hidden, 0x3333);
+        let down = det_vec(ne * hidden * eff, 0x4444);
+        let base = MoeWeights {
+            router: &router,
+            gate_exps: &gate,
+            up_exps: &up,
+            down_exps: &down,
+            gate_shexp: None,
+            up_shexp: None,
+            down_shexp: None,
+            gate_inp_shexp: None,
+        };
+        // No shared expert configured or supplied: runs.
+        let plain = MoeBlockProgram::new(ne, 1, eff, None, floor).unwrap();
+        assert_eq!(plain.run_cpu(&x, &base).unwrap().len(), hidden);
+        // Configured but not supplied: named missing input.
+        let with_shared = MoeBlockProgram::new(ne, 1, eff, Some(2), floor).unwrap();
+        assert!(matches!(with_shared.run_cpu(&x, &base), Err(KeelError::MissingInput(_))));
+        // Supplied but not configured: shape disagreement, loud.
+        let sh = det_vec(2 * hidden, 0x5555);
+        let shd = det_vec(hidden * 2, 0x6666);
+        let gi = det_vec(hidden, 0x7777);
+        let supplied = MoeWeights {
+            router: &router,
+            gate_exps: &gate,
+            up_exps: &up,
+            down_exps: &down,
+            gate_shexp: Some(&sh),
+            up_shexp: Some(&sh),
+            down_shexp: Some(&shd),
+            gate_inp_shexp: Some(&gi),
+        };
+        assert!(plain.run_cpu(&x, &supplied).is_err());
+        // And the fully supplied shared configuration runs.
+        assert_eq!(with_shared.run_cpu(&x, &supplied).unwrap().len(), hidden);
+        // Truncated expert slab: shape error.
+        let short = MoeWeights { gate_exps: &gate[..4], ..supplied };
+        assert!(with_shared.run_cpu(&x, &short).is_err());
+        // Epilogue guards.
+        assert!(topk_renorm(&[0.5, 0.5], 3, floor).is_err());
+        assert!(topk_renorm(&[0.5, 0.5], 1, 0.0).is_err());
+        assert!(shared_gate_epilogue(&[1.0], &[1.0, 2.0]).is_err());
+        assert!(softmax_all(&[]).is_err());
+    }
+
+    // -----------------------------------------------------------------
+    // Q4-D stage 4: DeltaNet program gates.
+    //
+    // The pairing gate is the one that matters most, so it is
+    // built to be incapable of passing vacuously: an
+    // independent hand computation (per-head 2D state, naive
+    // loops, written from the block's math) is run under BOTH
+    // K-head pairings on a configuration where they provably
+    // differ (k_heads 2 < v_heads 4, axis-aligned q/k heads
+    // whose normalized dot products are 0 for head pair 0 and
+    // 1 for head pair 1), and the test asserts (a) the two
+    // hand results differ materially in both the step output
+    // and the post-step state, (b) the program under Tiled
+    // matches the tiled hand result, (c) the program under
+    // Grouped matches the grouped hand result — the parameter
+    // is real, and the arch's selection is the tiled one.
+    // -----------------------------------------------------------------
+
+    /// Independent DeltaNet step, written from the math with
+    /// per-head 2D state. Returns (y, yg, out, state_out).
+    /// Shares no code with DeltaNetProgram::run_cpu.
+    fn delta_hand(
+        pairing: DeltaPairing,
+        gate: DeltaGate,
+        d: usize,
+        nk: usize,
+        nv: usize,
+        kern: usize,
+        eps: f32,
+        x: &[f32],
+        w: &DeltaNetWeights,
+        hist_in: &[Vec<f32>],
+        s_in: &[f32],
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let hidden = x.len();
+        let (kd, vd) = (d * nk, d * nv);
+        let conv_dim = 2 * kd + vd;
+        let mv = |mat: &[f32], v: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+            (0..rows)
+                .map(|r| (0..cols).map(|c| mat[r * cols + c] * v[c]).sum())
+                .collect()
+        };
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        let sigm = |v: f32| 1.0 / (1.0 + (-v).exp());
+        let splus = |v: f32| {
+            if v > 20.0 { v } else { (1.0 + (-v.abs()).exp()).ln() + v.max(0.0) }
+        };
+        let qkvz = mv(w.qkv_gate, x, conv_dim + vd, hidden);
+        let ba = mv(w.beta_alpha, x, 2 * nv, hidden);
+        let (qkv, z) = qkvz.split_at(conv_dim);
+        let mut conv = vec![0f32; conv_dim];
+        for c in 0..conv_dim {
+            let mut acc = w.conv1d[c * kern + (kern - 1)] * qkv[c];
+            for (j, h) in hist_in.iter().enumerate() {
+                acc += w.conv1d[c * kern + j] * h[c];
+            }
+            conv[c] = silu(acc);
+        }
+        // Per-head state as 2D matrices [dv][dk].
+        let mut s: Vec<Vec<Vec<f32>>> = (0..nv)
+            .map(|hv| {
+                (0..d)
+                    .map(|dv| s_in[hv * d * d + dv * d..hv * d * d + (dv + 1) * d].to_vec())
+                    .collect()
+            })
+            .collect();
+        let mut y = vec![0f32; vd];
+        for hv in 0..nv {
+            let kh = match pairing {
+                DeltaPairing::Tiled => hv % nk,
+                DeltaPairing::Grouped => hv / (nv / nk),
+            };
+            let norm = |seg: &[f32]| -> Vec<f32> {
+                let inv = 1.0 / (seg.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+                seg.iter().map(|v| v * inv).collect()
+            };
+            let qn = norm(&conv[kh * d..(kh + 1) * d]);
+            let kn = norm(&conv[kd + kh * d..kd + (kh + 1) * d]);
+            let v = &conv[2 * kd + hv * d..2 * kd + (hv + 1) * d];
+            let g = (splus(ba[nv + hv] + w.dt_bias[hv]) * w.ssm_a[hv]).exp();
+            let beta = sigm(ba[hv]);
+            for dv in 0..d {
+                for dk in 0..d {
+                    s[hv][dv][dk] *= g;
+                }
+                let dot: f32 = (0..d).map(|dk| s[hv][dv][dk] * kn[dk]).sum();
+                let delta = (v[dv] - dot) * beta;
+                for dk in 0..d {
+                    s[hv][dv][dk] += kn[dk] * delta;
+                }
+            }
+            let scale = 1.0 / (d as f32).sqrt();
+            for dv in 0..d {
+                let acc: f32 = (0..d).map(|dk| s[hv][dv][dk] * qn[dk]).sum();
+                y[hv * d + dv] = acc * scale;
+            }
+        }
+        let mut yg = vec![0f32; vd];
+        for hv in 0..nv {
+            let seg = &y[hv * d..(hv + 1) * d];
+            let ms = seg.iter().map(|v| v * v).sum::<f32>() / d as f32;
+            let inv = 1.0 / (ms + eps).sqrt();
+            for i in 0..d {
+                let gv = match gate {
+                    DeltaGate::Sigmoid => sigm(z[hv * d + i]),
+                    DeltaGate::Silu => silu(z[hv * d + i]),
+                };
+                yg[hv * d + i] = seg[i] * inv * w.norm[i] * gv;
+            }
+        }
+        let out = mv(w.out, &yg, hidden, vd);
+        let s_out: Vec<f32> = s.iter().flat_map(|h| h.iter().flat_map(|r| r.iter().cloned())).collect();
+        (y, yg, out, s_out)
+    }
+
+    fn delta_maxd(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+    }
+
+    /// The discriminating configuration: d=2, nk=2, nv=4,
+    /// K=2, hidden=1. q/k heads are axis-aligned so their
+    /// normalized dot products are exactly 0 (pair 0) and 1
+    /// (pair 1) — v-heads 1 and 2 swap K heads between the
+    /// pairings, so tiled and grouped MUST disagree.
+    fn delta_synth() -> (Vec<f32>, DeltaNetWeights<'static>, usize, usize, usize, usize, usize) {
+        // Leaked slices keep the test free of lifetime fuss;
+        // the values are the fixture of the gate.
+        fn leak(v: Vec<f32>) -> &'static [f32] {
+            Box::leak(v.into_boxed_slice())
+        }
+        let (d, nk, nv, kern) = (2usize, 2usize, 4usize, 2usize);
+        let q: [f32; 4] = [2.0, 0.0, 1.0, 0.0];
+        let k: [f32; 4] = [0.0, 3.0, 1.5, 0.0];
+        let v: [f32; 8] = [0.7, -0.4, 1.2, 0.9, -0.6, 2.0, 0.3, 0.3];
+        let z: [f32; 8] = [0.5, -1.0, 2.0, 0.0, -0.5, 1.0, 0.25, -2.0];
+        let mut qkvz = Vec::new();
+        qkvz.extend_from_slice(&q);
+        qkvz.extend_from_slice(&k);
+        qkvz.extend_from_slice(&v);
+        qkvz.extend_from_slice(&z);
+        let conv1d: Vec<f32> = (0..16).flat_map(|_| [0.0, 1.0]).collect();
+        let w = DeltaNetWeights {
+            qkv_gate: leak(qkvz),
+            conv1d: leak(conv1d),
+            beta_alpha: leak(vec![0.0; 8]),
+            ssm_a: leak(vec![-1.0; 4]),
+            dt_bias: leak(vec![0.0; 4]),
+            norm: leak(vec![1.0; 2]),
+            out: leak(vec![1.0; 8]),
+        };
+        (vec![1.0], w, d, nk, nv, kern, 1)
+    }
+
+    #[test]
+    fn delta_pairing_gate_discriminates_and_follows_tiled() {
+        let (x, w, d, nk, nv, kern, _h) = delta_synth();
+        let eps = 1e-6f32;
+        let (kd, vd) = (d * nk, d * nv);
+        let conv_dim = 2 * kd + vd;
+        let hist0 = vec![vec![0f32; conv_dim]; kern - 1];
+        let s0 = vec![0f32; nv * d * d];
+
+        let (yt, ygt, outt, st) =
+            delta_hand(DeltaPairing::Tiled, DeltaGate::Sigmoid, d, nk, nv, kern, eps, &x, &w, &hist0, &s0);
+        let (yg, ygg, _outg, sg) =
+            delta_hand(DeltaPairing::Grouped, DeltaGate::Sigmoid, d, nk, nv, kern, eps, &x, &w, &hist0, &s0);
+        // The gate is not vacuous: the pairings provably
+        // differ, in the step output AND in the post-step
+        // per-head state.
+        assert!(
+            delta_maxd(&yt, &yg) > 1e-3,
+            "pairings must differ in y: tiled {yt:?} grouped {yg:?}"
+        );
+        assert!(
+            delta_maxd(&st, &sg) > 1e-3,
+            "pairings must differ in state: tiled {st:?} grouped {sg:?}"
+        );
+        assert!(yt[2 * d] == 0.0 && yg[2 * d] != 0.0, "hv=2 is the tiled-zero head");
+
+        // The program under Tiled follows the tiled hand
+        // computation on every compared surface.
+        let prog_t = DeltaNetProgram::new(d, nk, nv, kern, eps, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .unwrap();
+        let mut state = DeltaState::new(kern, conv_dim, nv * d * d);
+        let r = prog_t.run_cpu(&x, &w, &mut state).unwrap();
+        assert!(delta_maxd(&r.y, &yt) < 1e-6, "program y vs tiled hand");
+        assert!(delta_maxd(&r.yg, &ygt) < 1e-6, "program yg vs tiled hand");
+        assert!(delta_maxd(&r.out, &outt) < 1e-6, "program out vs tiled hand");
+        assert!(delta_maxd(&state.s, &st) < 1e-6, "program state vs tiled hand");
+        // And it does NOT follow the grouped result.
+        assert!(delta_maxd(&r.y, &yg) > 1e-3, "program y must not match grouped");
+        assert!(delta_maxd(&state.s, &sg) > 1e-3, "program state must not match grouped");
+
+        // The Grouped parameter is real: selected, the same
+        // program matches the grouped hand computation.
+        let prog_g = DeltaNetProgram::new(d, nk, nv, kern, eps, DeltaGate::Sigmoid, DeltaPairing::Grouped)
+            .unwrap();
+        let mut state_g = DeltaState::new(kern, conv_dim, nv * d * d);
+        let rg = prog_g.run_cpu(&x, &w, &mut state_g).unwrap();
+        assert!(delta_maxd(&rg.y, &yg) < 1e-6);
+        assert!(delta_maxd(&state_g.s, &sg) < 1e-6);
+
+        // The gate parameter is real and post-step: switching
+        // to SiLU leaves y and the state untouched and moves
+        // only the gated-norm output, to the silu hand result.
+        let (yt2, ygt2, _o2, st2) =
+            delta_hand(DeltaPairing::Tiled, DeltaGate::Silu, d, nk, nv, kern, eps, &x, &w, &hist0, &s0);
+        assert_eq!(yt2, yt);
+        assert_eq!(st2, st);
+        assert!(delta_maxd(&ygt2, &ygt) > 1e-3, "gate modes must differ in yg");
+        let prog_s = DeltaNetProgram::new(d, nk, nv, kern, eps, DeltaGate::Silu, DeltaPairing::Tiled)
+            .unwrap();
+        let mut state_s = DeltaState::new(kern, conv_dim, nv * d * d);
+        let rs = prog_s.run_cpu(&x, &w, &mut state_s).unwrap();
+        assert!(delta_maxd(&rs.y, &yt) < 1e-6);
+        assert!(delta_maxd(&rs.yg, &ygt2) < 1e-6);
+        assert!(delta_maxd(&state_s.s, &st) < 1e-6);
+    }
+
+    #[test]
+    fn delta_arena_reset_snapshot_restore() {
+        let prog = DeltaNetProgram::new(16, 2, 4, 4, 1e-6, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .unwrap();
+        let mut arena = DeltaStateArena::new(&prog, 3);
+        // Byte accounting: per layer (K-1)*conv_dim + nv*d*d
+        // f32 = (3*128 + 4*256) * 4 = 5632; x3 layers.
+        assert_eq!(prog.conv_dim(), 128);
+        assert_eq!(arena.total_bytes(), 3 * 5632);
+        arena.layers[1].s[7] = 3.25;
+        arena.layers[1].conv_hist[0][5] = -1.5;
+        let snap = arena.snapshot();
+        arena.layers[1].s[7] = 9.0;
+        arena.layers[2].s[0] = 1.0;
+        arena.restore(&snap).unwrap();
+        assert_eq!(arena.layers[1].s[7], 3.25);
+        assert_eq!(arena.layers[1].conv_hist[0][5], -1.5);
+        assert_eq!(arena.layers[2].s[0], 0.0);
+        // Wrong slot count is a loud error.
+        assert!(arena.restore(&snap[..2]).is_err());
+        // A slot of the wrong shape is a loud error.
+        let mut bad = snap.clone();
+        bad[0].s.truncate(4);
+        assert!(arena.restore(&bad).is_err());
+        arena.reset();
+        assert!(arena.layers.iter().all(|l| l.s.iter().all(|&v| v == 0.0)));
+        assert!(arena
+            .layers
+            .iter()
+            .all(|l| l.conv_hist.iter().all(|r| r.iter().all(|&v| v == 0.0))));
+    }
+
+    #[test]
+    fn delta_program_validation() {
+        // Grouped pairing needs an integral head ratio.
+        assert!(DeltaNetProgram::new(2, 3, 4, 2, 1e-6, DeltaGate::Sigmoid, DeltaPairing::Grouped)
+            .is_err());
+        assert!(DeltaNetProgram::new(2, 3, 4, 2, 1e-6, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .is_ok());
+        assert!(DeltaNetProgram::new(2, 2, 4, 2, 0.0, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .is_err());
+        assert!(DeltaNetProgram::new(0, 2, 4, 2, 1e-6, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .is_err());
+        // Truncated weights and a wrong-shaped state are loud.
+        let (x, w, d, nk, nv, kern, _h) = delta_synth();
+        let prog = DeltaNetProgram::new(d, nk, nv, kern, 1e-6, DeltaGate::Sigmoid, DeltaPairing::Tiled)
+            .unwrap();
+        let conv_dim = prog.conv_dim();
+        let short = DeltaNetWeights { norm: &w.norm[..1], ..w };
+        let mut state = DeltaState::new(kern, conv_dim, prog.state_len());
+        assert!(prog.run_cpu(&x, &short, &mut state).is_err());
+        let mut bad_state = DeltaState::new(kern, conv_dim, prog.state_len() - 1);
+        assert!(prog.run_cpu(&x, &w, &mut bad_state).is_err());
+        // describe() names the MSL family and the parameters.
+        let desc = prog.describe();
+        assert!(desc.contains("delta_step_g") && desc.contains("pairing=tiled"));
+        assert!(desc.contains("delta_gnorm_g") && desc.contains("gate=sigmoid"));
+    }
+
+    // ---- Stage 5: attention / indexer / PLE unit gates ----
+
+    fn attn_maxd(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+    }
+
+    /// Deterministic pseudo-random f32 vector in [-1, 1).
+    fn attn_synth(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((s >> 9) as f32 / (1u32 << 23) as f32) - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn indexer_select_ties_cap_and_tail() {
+        // block 2, top_k 4 positions -> budget 2 blocks.
+        let idx = LightningIndexerProgram::new(1, 4, 2, 2, 4, 1e-6).unwrap();
+        assert_eq!(idx.block_budget(), 2);
+        // Scores tie between blocks 0 and 1: the lower index
+        // ranks first; both fit the budget here.
+        let keep = idx.select(&[0.5, 0.5, 0.25], 6);
+        assert_eq!(keep, vec![0, 1, 2, 3, 6]);
+        // Budget binds: only the best block survives, plus tail.
+        let idx1 = LightningIndexerProgram::new(1, 4, 2, 2, 2, 1e-6).unwrap();
+        assert_eq!(idx1.select(&[0.1, 0.9, 0.5], 7), vec![2, 3, 6, 7]);
+        // No completed blocks: the tail is everything.
+        assert_eq!(idx.select(&[], 3), vec![0, 1, 2, 3]);
+        // Negative scores still rank (ReLU happens in scores(),
+        // not in select): the least-negative block wins.
+        assert_eq!(idx1.select(&[-3.0, -1.0], 4), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn indexer_pool_and_score_match_hand_math() {
+        // heads 1, dim 4, rope_dim 2, block 2.
+        let idx = LightningIndexerProgram::new(1, 4, 2, 2, 8, 1e-6).unwrap();
+        let gamma = vec![1.0f32; 4];
+        let inv_freq = vec![0.5f32, 0.25];
+        let rows = vec![vec![1.0, 2.0, 3.0, 4.0], vec![3.0, 2.0, 1.0, 0.0]];
+        let pooled = idx.pool(&rows, 0, &gamma, &inv_freq).unwrap();
+        // Mean row is [2,2,2,2]; rms norm of a constant vector
+        // with gamma 1 is [1,1,1,1] (up to eps); rope at pos 0
+        // is the identity.
+        assert!(attn_maxd(&pooled, &[1.0, 1.0, 1.0, 1.0]) < 1e-5, "pooled {pooled:?}");
+        // Score of the pooled key against itself: relu(4)/2 = 2.
+        let sc = idx.scores(&pooled, &[pooled.clone()]).unwrap();
+        assert!((sc[0] - 2.0).abs() < 1e-4, "score {}", sc[0]);
+        // A query orthogonal in the ReLU sense contributes 0.
+        let neg = vec![-1.0f32; 4];
+        let sc2 = idx.scores(&neg, &[pooled]).unwrap();
+        assert_eq!(sc2[0], 0.0);
+        // Pool rejects a short block loudly.
+        assert!(idx.pool(&rows[..1], 0, &gamma, &inv_freq).is_err());
+    }
+
+    #[test]
+    fn full_attn_dense_matches_naive_and_modes_differ() {
+        // hidden 8, heads 2, kv_heads 1, head_dim 4, rope_dim 4.
+        let (hidden, nh, nkv, hd) = (8usize, 2usize, 1usize, 4usize);
+        let eps = 1e-6f32;
+        let inv_freq: Vec<f32> =
+            (0..2).map(|i| 10000f32.powf(-2.0 * i as f32 / 4.0)).collect();
+        let (qw, kw, vw, qn, kn, ow) = (
+            attn_synth(nh * 2 * hd * hidden, 11),
+            attn_synth(nkv * hd * hidden, 22),
+            attn_synth(nkv * hd * hidden, 33),
+            attn_synth(hd, 44),
+            attn_synth(hd, 55),
+            attn_synth(hidden * nh * hd, 66),
+        );
+        let w = AttnWeights {
+            q: &qw,
+            k: &kw,
+            v: &vw,
+            q_norm: &qn,
+            k_norm: &kn,
+            out: &ow,
+            indexer: None,
+        };
+        let dense =
+            FullAttnProgram::new(nh, nkv, hd, 4, eps, AttnSelection::Dense).unwrap();
+        let mut cache = AttnCache::new();
+        let mut naive_k: Vec<Vec<f32>> = Vec::new();
+        let mut naive_v: Vec<Vec<f32>> = Vec::new();
+        for pos in 0..5usize {
+            let x = attn_synth(hidden, 100 + pos as u32);
+            let r = dense.run_cpu(&x, &w, None, &inv_freq, &mut cache, pos).unwrap();
+            assert_eq!(r.keep, (0..=pos).collect::<Vec<usize>>());
+            assert!(r.scores.is_none());
+            // Naive dense recomputation from the raw weights.
+            let mv = |wm: &[f32], rows: usize| -> Vec<f32> {
+                (0..rows)
+                    .map(|o| {
+                        let mut acc = 0f32;
+                        for i in 0..hidden {
+                            acc += wm[o * hidden + i] * x[i];
+                        }
+                        acc
+                    })
+                    .collect()
+            };
+            let qf = mv(&qw, nh * 2 * hd);
+            let mut q = vec![0f32; nh * hd];
+            let mut gate = vec![0f32; nh * hd];
+            for h in 0..nh {
+                q[h * hd..(h + 1) * hd].copy_from_slice(&qf[h * 2 * hd..h * 2 * hd + hd]);
+                gate[h * hd..(h + 1) * hd]
+                    .copy_from_slice(&qf[h * 2 * hd + hd..(h + 1) * 2 * hd]);
+            }
+            let nrm = |v: &[f32], g: &[f32]| -> Vec<f32> {
+                let ms = v.iter().map(|t| t * t).sum::<f32>() / v.len() as f32;
+                let inv = 1.0 / (ms + eps).sqrt();
+                v.iter().zip(g.iter()).map(|(t, gg)| t * inv * gg).collect()
+            };
+            for h in 0..nh {
+                let n = nrm(&q[h * hd..(h + 1) * hd], &qn);
+                q[h * hd..(h + 1) * hd].copy_from_slice(&n);
+                keel_rope_neox(&mut q[h * hd..(h + 1) * hd], pos, 4, &inv_freq);
+            }
+            let mut k = mv(&kw, nkv * hd);
+            for h in 0..nkv {
+                let n = nrm(&k[h * hd..(h + 1) * hd], &kn);
+                k[h * hd..(h + 1) * hd].copy_from_slice(&n);
+                keel_rope_neox(&mut k[h * hd..(h + 1) * hd], pos, 4, &inv_freq);
+            }
+            naive_k.push(k);
+            naive_v.push(mv(&vw, nkv * hd));
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut mixed = vec![0f32; nh * hd];
+            for h in 0..nh {
+                let mut sc: Vec<f32> = (0..=pos)
+                    .map(|t| {
+                        let mut dot = 0f32;
+                        for i in 0..hd {
+                            dot += q[h * hd + i] * naive_k[t][i];
+                        }
+                        dot * scale
+                    })
+                    .collect();
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0f32;
+                for s in sc.iter_mut() {
+                    *s = (*s - mx).exp();
+                    sum += *s;
+                }
+                for (j, t) in (0..=pos).enumerate() {
+                    let wgt = sc[j] / sum;
+                    for i in 0..hd {
+                        mixed[h * hd + i] += wgt * naive_v[t][i];
+                    }
+                }
+                for i in 0..hd {
+                    mixed[h * hd + i] *= keel_sigmoid(gate[h * hd + i]);
+                }
+            }
+            assert!(attn_maxd(&r.mixed, &mixed) < 1e-6, "mixed diff at pos {pos}");
+            // The program's out is the projection of its mixed.
+            let proj = f32_matvec_program("attn_out_check")
+                .run_cpu_f32(&r.mixed, None, &ow, hidden, nh * hd)
+                .unwrap();
+            assert!(attn_maxd(&r.out, &proj) < 1e-6);
+            assert_eq!(cache.positions(), pos + 1);
+        }
+        // Validation: bad geometry is loud.
+        assert!(FullAttnProgram::new(3, 2, 4, 4, eps, AttnSelection::Dense).is_err());
+        assert!(FullAttnProgram::new(2, 1, 4, 6, eps, AttnSelection::Dense).is_err());
+        assert!(FullAttnProgram::new(2, 1, 4, 4, 0.0, AttnSelection::Dense).is_err());
+        // The lockstep contract is loud too.
+        let x = attn_synth(hidden, 7);
+        let mut fresh = AttnCache::new();
+        assert!(dense.run_cpu(&x, &w, None, &inv_freq, &mut fresh, 3).is_err());
+    }
+
+    #[test]
+    fn ple_inject_matches_unfused_composition() {
+        // hidden 4, streams 2, emb 6, kernel 3, dilation 2.
+        let (h, hc, emb_w, kern, dil) = (4usize, 2usize, 6usize, 3usize, 2usize);
+        let wide = h * hc;
+        let eps = 1e-6f32;
+        let prog = PleInjectProgram::new(h, hc, emb_w, kern, dil, eps).unwrap();
+        assert_eq!(prog.hist_len(), 4);
+        let (kw, vw, nk, nq, nc, cw) = (
+            attn_synth(wide * emb_w, 201),
+            attn_synth(h * emb_w, 202),
+            attn_synth(wide, 203),
+            attn_synth(wide, 204),
+            attn_synth(wide, 205),
+            attn_synth(wide * kern, 206),
+        );
+        let w = PleWeights {
+            key: &kw,
+            value: &vw,
+            norm_key: &nk,
+            norm_query: &nq,
+            norm_conv: &nc,
+            conv1d: &cw,
+        };
+        let mut state = PleConvState::new();
+        let mut hist: Vec<Vec<f32>> = Vec::new();
+        for step in 0..4usize {
+            let emb = attn_synth(emb_w, 300 + step as u32);
+            let res = attn_synth(wide, 400 + step as u32);
+            let r = prog.run_cpu(&emb, &res, &w, &mut state).unwrap();
+            // Unfused composition from the same formulas.
+            let mv = |wm: &[f32], inp: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+                (0..rows)
+                    .map(|o| {
+                        let mut acc = 0f32;
+                        for i in 0..cols {
+                            acc += wm[o * cols + i] * inp[i];
+                        }
+                        acc
+                    })
+                    .collect()
+            };
+            let gn = |v: &[f32], g: &[f32]| -> Vec<f32> {
+                let mut out = vec![0f32; wide];
+                for s in 0..hc {
+                    let seg = &v[s * h..(s + 1) * h];
+                    let ms = seg.iter().map(|t| t * t).sum::<f32>() / h as f32;
+                    let inv = 1.0 / (ms + eps).sqrt();
+                    for i in 0..h {
+                        out[s * h + i] = seg[i] * inv * g[s * h + i];
+                    }
+                }
+                out
+            };
+            let key = gn(&mv(&kw, &emb, wide, emb_w), &nk);
+            let query = gn(&res, &nq);
+            let value = mv(&vw, &emb, h, emb_w);
+            let mut gated = vec![0f32; wide];
+            for s in 0..hc {
+                let mut dot = 0f32;
+                for i in 0..h {
+                    dot += key[s * h + i] * query[s * h + i];
+                }
+                let sc = dot / (h as f32).sqrt();
+                let gate = keel_sigmoid(sc.signum() * sc.abs().max(1e-6).sqrt());
+                for i in 0..h {
+                    gated[s * h + i] = value[i] * gate;
+                }
+            }
+            let normed = gn(&gated, &nc);
+            let hist_len = (kern - 1) * dil;
+            if hist.len() < hist_len {
+                hist = vec![vec![0f32; wide]; hist_len];
+            }
+            let mut conv = vec![0f32; wide];
+            for c in 0..wide {
+                let mut acc = 0f32;
+                for k in 0..kern {
+                    let lag = (kern - 1 - k) * dil;
+                    let src = if lag == 0 { normed[c] } else { hist[hist_len - lag][c] };
+                    acc += cw[c * kern + k] * src;
+                }
+                conv[c] = keel_silu(acc);
+            }
+            hist.push(normed.clone());
+            hist.remove(0);
+            let mut res_out = res.clone();
+            for i in 0..wide {
+                res_out[i] += gated[i] + conv[i];
+            }
+            assert!(attn_maxd(&r.key, &key) < 1e-6, "key step {step}");
+            assert!(attn_maxd(&r.gated, &gated) < 1e-6, "gated step {step}");
+            assert!(attn_maxd(&r.conv, &conv) < 1e-6, "conv step {step}");
+            assert!(attn_maxd(&r.res_out, &res_out) < 1e-6, "res step {step}");
+            assert_eq!(state.hist.len(), hist_len);
+        }
+        // Validation + shape loudness.
+        assert!(PleInjectProgram::new(0, 2, 6, 3, 2, eps).is_err());
+        assert!(PleInjectProgram::new(4, 2, 6, 3, 0, eps).is_err());
+        let bad = PleWeights { key: &kw[..4], ..w };
+        let mut st = PleConvState::new();
+        assert!(prog.run_cpu(&attn_synth(emb_w, 1), &attn_synth(wide, 2), &bad, &mut st).is_err());
     }
 }

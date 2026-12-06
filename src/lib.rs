@@ -24,6 +24,7 @@ pub mod gguf;
 pub mod gguf_llm;
 pub mod qwen4;
 pub mod qwen4_fwd;
+pub mod qwen4_metal;
 pub mod keel;
 pub mod kernels;
 pub mod registry;

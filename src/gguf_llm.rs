@@ -342,7 +342,7 @@ fn lookup_ngram(history: &[u32], want: usize, min_ng: usize) -> Vec<u32> {
     Vec::new()
 }
 
-fn gguf_fmt(dtype: u32) -> Option<Fmt> {
+pub(crate) fn gguf_fmt(dtype: u32) -> Option<Fmt> {
     match dtype {
         0 => Some(Fmt::F32),
         1 => Some(Fmt::F16),
@@ -351,6 +351,7 @@ fn gguf_fmt(dtype: u32) -> Option<Fmt> {
         12 => Some(Fmt::Q4_K),
         13 => Some(Fmt::Q5_K),
         14 => Some(Fmt::Q6_K),
+        10 => Some(Fmt::Q2K),
         30 => Some(Fmt::BF16),
         39 => Some(Fmt::Mxfp4),
         _ => None,
@@ -573,7 +574,7 @@ fn moe_batch_chunk(rem: usize) -> (usize, usize) {
 /// Rows are packed per expert in (token, slot) order: only an expert's
 /// final sub-chunk can carry a pad row and it trails the block, so
 /// assignment j of an expert always lands at block_start + j.
-fn moe_group_rows(
+pub(crate) fn moe_group_rows(
     ids_f: &[f32],
     t_n: usize,
     k: usize,
@@ -670,6 +671,10 @@ fn expert_slice(base: TensorRef, index: usize, rows: u64, cols: u64) -> TensorRe
         Fmt::Q5_K => {
             assert!(cols % 256 == 0, "expert cols {cols} must be a multiple of 256");
             (cols / 256) * 176
+        }
+        Fmt::Q2K => {
+            assert!(cols % 256 == 0, "expert cols {cols} must be a multiple of 256");
+            (cols / 256) * 84
         }
         Fmt::Q6_K => {
             assert!(cols % 256 == 0, "expert cols {cols} must be a multiple of 256");
@@ -2225,7 +2230,7 @@ impl GgufLlm {
                         enc, layer.down.off, plan.bids, plan.bm, plan.bo, hidden, ff, k, ff as u64,
                         crate::keel::q6k_repack_enabled(),
                     ),
-                    Fmt::Q4_0 | Fmt::Q5_K | Fmt::Q8_0 | Fmt::Mxfp4 | Fmt::F16 | Fmt::BF16 | Fmt::F32
+                    Fmt::Q4_0 | Fmt::Q5_K | Fmt::Q8_0 | Fmt::Q2K | Fmt::Mxfp4 | Fmt::F16 | Fmt::BF16 | Fmt::F32
                     | Fmt::MlxQ4 | Fmt::MlxQ2 => {
                         unreachable!("fused MoE only indexes Q4_K and Q6_K down projections")
                     }
