@@ -6353,6 +6353,56 @@ kernel void keel_f32_to_f16_t(
 }
 "#;
 
+
+/// Q4-D stage 8: error-compensated variant of
+/// [`MSL_F32_TO_F16_T`]: the same [k][cols] -> [cols][k_pad]
+/// transpose, but each activation is written as an fp16 pair —
+/// the hi plane at [c][p] holds `half(x)` and the lo plane at
+/// [cols + c][p] holds `half(x - float(half(x)))`, so the two
+/// fp16 MMA passes over the planes reconstruct `x` to ~2^-22
+/// relative instead of the stock tier's ~2^-11. The subtraction
+/// is exact in f32 (Sterbenz), so the only residual is the lo
+/// plane's own fp16 rounding.
+pub const MSL_F32_TO_F16_T2: &str = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void keel_f32_to_f16_t2(
+    device const float* x [[buffer(0)]],
+    device half* x_ht [[buffer(1)]],
+    constant uint3& dims [[buffer(2)]], // k_len, cols, k_pad
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]])
+{
+    const uint p_base = tg.y * 32u;
+    const uint c_base = tg.x * 32u;
+    const uint k_len = dims.x;
+    const uint cols = dims.y;
+    const uint k_pad = dims.z;
+    threadgroup half tile_hi[32][33];
+    threadgroup half tile_lo[32][33];
+    #pragma unroll
+    for (uint dy = 0u; dy < 32u; dy += 8u) {
+        uint py = tid.y + dy;
+        uint p = p_base + py;
+        uint c = c_base + tid.x;
+        float xv = (p < k_len && c < cols) ? x[ulong(p) * cols + c] : 0.0f;
+        half hv = half(xv);
+        tile_hi[py][tid.x] = hv;
+        tile_lo[py][tid.x] = half(xv - float(hv));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint dy = 0u; dy < 32u; dy += 8u) {
+        uint cy = tid.y + dy;
+        uint co = c_base + cy;
+        uint po = p_base + tid.x;
+        if (co < cols && po < k_pad) {
+            x_ht[ulong(co) * k_pad + po] = tile_hi[tid.x][cy];
+            x_ht[ulong(cols + co) * k_pad + po] = tile_lo[tid.x][cy];
+        }
+    }
+}
+"#;
+
 /// 2D dispatch geometry `(tg_x, tg_y, threads)` for DIRECT_B FP16-MMA `k >= 9` prefill kernels:
 /// Swapped grid `tg.x = ceil(rows/64)` (M-tiles), `tg.y = ceil(k/64)` (N-tiles) so all GPU cores
 /// concurrently share the same 64-token slice of `x_ht` hot in L2/SLC!
