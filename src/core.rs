@@ -542,6 +542,157 @@ pub enum Op {
         sigmoid_gate: bool,
         tiled: bool,
     },
+    /// Q4-D stage 7: batched (chunked-prefill) form of DeltaStepX —
+    /// `k` sequential positions encoded into one command buffer as
+    /// the single-step op over row-strided slots (the DeltaStepB
+    /// house pattern). Row strides: qkv/z (conv_dim + vdim), a/b
+    /// (2 * v_heads), out (vdim). The state chains in place across
+    /// the k encodes, exactly as k decode steps would leave it.
+    DeltaStepXB {
+        qkv: Act,
+        z: Act,
+        a: Act,
+        b: Act,
+        out: Act,
+        state_off: u64,
+        conv_w: TensorRef,
+        ssm_a: TensorRef,
+        dt_bias: TensorRef,
+        norm_w: TensorRef,
+        k_heads: u32,
+        v_heads: u32,
+        lin_dim: u32,
+        conv_kernel: u32,
+        eps: f32,
+        sigmoid_gate: bool,
+        tiled: bool,
+        k: u32,
+    },
+    /// Q4-D stage 7: batched form of HeadPrepX — `k` positions
+    /// encoded as the single-step op over row-strided slots; the
+    /// rope/KV position of row j is the encode position + j.
+    HeadPrepXB {
+        qp: Act,
+        q: Act,
+        gate: Act,
+        kk: Act,
+        vv: Act,
+        layer: usize,
+        q_norm: TensorRef,
+        k_norm: TensorRef,
+        fr: TensorRef,
+        heads: u32,
+        kvh: u32,
+        hd: u32,
+        rope_dim: u32,
+        eps: f32,
+        k: u32,
+    },
+    /// Q4-D stage 7: batched HC mix low-rank epilogue over `rows`
+    /// positions (layouts in q4x_hc_lo_b).
+    HcMixLoB {
+        li: Act,
+        lo: Act,
+        inject: Option<Act>,
+        low_rank: u32,
+        streams: u32,
+        rows: u32,
+    },
+    /// Q4-D stage 7: batched HC mix gated mean over `rows`
+    /// positions (layouts in q4x_hc_mean_b).
+    HcMixMeanB {
+        xn: Act,
+        gate: Act,
+        out: Act,
+        hidden: u32,
+        streams: u32,
+        rows: u32,
+    },
+    /// Q4-D stage 7: batched HC combine over `rows` positions
+    /// (layouts in q4x_hc_combine_b).
+    HcCombineB {
+        res: Act,
+        out: Act,
+        inject: Act,
+        hidden: u32,
+        streams: u32,
+        rows: u32,
+    },
+    /// Q4-D stage 7: batched stream embed over `rows` positions
+    /// (layouts in q4x_stream_embed_b).
+    StreamEmbedXB {
+        emb: Act,
+        res: Act,
+        hidden: u32,
+        streams: u32,
+        rows: u32,
+    },
+    /// Q4-D stage 7: block transpose over the stream dimension
+    /// (layouts in q4x_stream_transpose).
+    StreamTranspose {
+        x: Act,
+        y: Act,
+        hidden: u32,
+        streams: u32,
+        rows: u32,
+    },
+    /// StreamTransposePm: the inverse direction — stream-major
+    /// [streams][rows][hidden] to position-major
+    /// [rows][streams][hidden] (the wide-projection layout).
+    StreamTransposePm {
+        x: Act,
+        y: Act,
+        hidden: u32,
+        streams: u32,
+        rows: u32,
+    },
+    /// Q4-D stage 7: batched PLE per-stream gate over `rows`
+    /// positions (layouts in q4x_ple_gate_b).
+    PleGateB {
+        key: Act,
+        query: Act,
+        value: Act,
+        gated: Act,
+        hidden: u32,
+        streams: u32,
+        rows: u32,
+    },
+    /// Q4-D stage 7: batched PLE depthwise causal conv over `rows`
+    /// positions; positions chain inside the kernel and the conv
+    /// history rolls in place (layouts in q4x_ple_conv_b).
+    PleConvB {
+        normed: Act,
+        gated: Act,
+        res: Act,
+        state_off: u64,
+        conv_w: TensorRef,
+        channels: u32,
+        kernel: u32,
+        dilation: u32,
+        hidden: u32,
+        rows: u32,
+    },
+    /// Q4-D stage 7: batched per-head RMS norm + partial NEOX rope
+    /// over `rows` positions; row j's rope position is the encode
+    /// position + j.
+    NormRopeB {
+        x: Act,
+        w: TensorRef,
+        fr: TensorRef,
+        heads: u32,
+        n: u32,
+        rope_dim: u32,
+        eps: f32,
+        rows: u32,
+    },
+    /// Q4-D stage 7: per-row scalar multiply, x[t * n + i] *= f[t]
+    /// over `rows` rows.
+    ScaleRows {
+        x: Act,
+        f: Act,
+        n: usize,
+        rows: usize,
+    },
     /// HC mix low-rank epilogue: lo[i] = silu(li[i] / streams) for
     /// i < low_rank; inject[s] = li[low_rank + s] / streams when the
     /// module scatters (inject present).
@@ -2600,6 +2751,241 @@ kernel void q4x_attn_gather(device const float* q [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid < p.hd) out[tg * p.hd + tid] = acc / bc[1];
+}
+
+// ---- Q4-D stage 7: batched (chunked-prefill) forms of the Q4X
+// epilogues. Layouts are parameters of each kernel, stated per
+// kernel; nothing here knows a model, only row counts and widths.
+
+struct Q4xHcLoBP { uint lr; uint streams; float inv; uint has_inj; uint rows; };
+// li rows are [rows][lr + streams]; lo rows are [rows][lr];
+// inj rows are [rows][streams].
+kernel void q4x_hc_lo_b(device const float* li [[buffer(0)]],
+                        device float* lo [[buffer(1)]],
+                        device float* inj [[buffer(2)]],
+                        constant Q4xHcLoBP& p [[buffer(3)]],
+                        uint i [[thread_position_in_grid]])
+{
+    uint width = p.lr + p.streams;
+    if (i >= width * p.rows) return;
+    uint t = i / width;
+    uint j = i - t * width;
+    if (j < p.lr) {
+        lo[t * p.lr + j] = q4x_silu(li[i] * p.inv);
+    } else if (p.has_inj != 0u) {
+        inj[t * p.streams + (j - p.lr)] = li[i] * p.inv;
+    }
+}
+
+struct Q4xHcMeanBP { uint hidden; uint streams; float inv; uint rows; };
+// xn is stream-major [streams][rows][hidden]; gate rows are
+// [rows][streams * hidden]; out rows are [rows][hidden].
+kernel void q4x_hc_mean_b(device const float* xn [[buffer(0)]],
+                          device const float* gate [[buffer(1)]],
+                          device float* out [[buffer(2)]],
+                          constant Q4xHcMeanBP& p [[buffer(3)]],
+                          uint i [[thread_position_in_grid]])
+{
+    if (i >= p.hidden * p.rows) return;
+    uint t = i / p.hidden;
+    uint col = i - t * p.hidden;
+    float acc = 0.0f;
+    for (uint s = 0; s < p.streams; s++) {
+        acc += xn[(s * p.rows + t) * p.hidden + col] * q4x_sigmoid(gate[(t * p.streams + s) * p.hidden + col]);
+    }
+    out[i] = acc * p.inv;
+}
+
+struct Q4xHcCombBP { uint hidden; uint streams; uint rows; };
+// res is stream-major [streams][rows][hidden]; out rows are
+// [rows][hidden]; inj rows are [rows][streams].
+kernel void q4x_hc_combine_b(device float* res [[buffer(0)]],
+                             device const float* out [[buffer(1)]],
+                             device const float* inj [[buffer(2)]],
+                             constant Q4xHcCombBP& p [[buffer(3)]],
+                             uint i [[thread_position_in_grid]])
+{
+    if (i >= p.hidden * p.streams * p.rows) return;
+    uint per = p.hidden * p.rows;
+    uint s = i / per;
+    uint rem = i - s * per;
+    uint t = rem / p.hidden;
+    uint col = rem - t * p.hidden;
+    res[i] += out[t * p.hidden + col] * 2.0f * q4x_sigmoid(inj[t * p.streams + s]);
+}
+
+// emb rows are [rows][hidden]; res is stream-major
+// [streams][rows][hidden].
+kernel void q4x_stream_embed_b(device const float* emb [[buffer(0)]],
+                               device float* res [[buffer(1)]],
+                               constant Q4xHcCombBP& p [[buffer(2)]],
+                               uint i [[thread_position_in_grid]])
+{
+    if (i >= p.hidden * p.streams * p.rows) return;
+    uint per = p.hidden * p.rows;
+    uint rem = i - (i / per) * per;
+    uint t = rem / p.hidden;
+    uint col = rem - t * p.hidden;
+    res[i] = emb[t * p.hidden + col];
+}
+
+// Block transpose over the stream dimension: x rows are
+// [rows][streams * hidden], y is stream-major
+// [streams][rows][hidden].
+kernel void q4x_stream_transpose_pm(
+    device const float* x [[buffer(0)]],
+    device float* y [[buffer(1)]],
+    constant Q4xHcCombBP& p [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    uint total = p.rows * p.streams * p.hidden;
+    if (i >= total) return;
+    uint per = p.streams * p.hidden;
+    uint t = i / per;
+    uint s = (i - t * per) / p.hidden;
+    uint c = i - (t * p.streams + s) * p.hidden;
+    y[i] = x[(s * p.rows + t) * p.hidden + c];
+}
+kernel void q4x_stream_transpose(device const float* x [[buffer(0)]],
+                                 device float* y [[buffer(1)]],
+                                 constant Q4xHcCombBP& p [[buffer(2)]],
+                                 uint i [[thread_position_in_grid]])
+{
+    if (i >= p.hidden * p.streams * p.rows) return;
+    uint per = p.hidden * p.rows;
+    uint s = i / per;
+    uint rem = i - s * per;
+    uint t = rem / p.hidden;
+    uint col = rem - t * p.hidden;
+    y[i] = x[(t * p.streams + s) * p.hidden + col];
+}
+
+struct Q4xPleGateBP { uint hidden; uint rows; };
+// One threadgroup per (stream, row): tg = s * rows + t. key and
+// query are stream-major [streams][rows][hidden]; value rows are
+// [rows][hidden]; gated is stream-major.
+kernel void q4x_ple_gate_b(device const float* key [[buffer(0)]],
+                           device const float* query [[buffer(1)]],
+                           device const float* value [[buffer(2)]],
+                           device float* gated [[buffer(3)]],
+                           constant Q4xPleGateBP& p [[buffer(4)]],
+                           uint tg [[threadgroup_position_in_grid]],
+                           uint tid [[thread_position_in_threadgroup]])
+{
+    uint t = tg % p.rows;
+    device const float* k = key + tg * p.hidden;
+    device const float* q = query + tg * p.hidden;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.hidden; i += 256u) ss += k[i] * q[i];
+    ss = simd_sum(ss);
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    if (tid % 32u == 0u) red[tid / 32u] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint i = 0; i < 8u; i++) tot += red[i];
+        float sc = tot / sqrt(float(p.hidden));
+        bc[0] = q4x_sigmoid(sign(sc) * sqrt(max(fabs(sc), 1e-6f)));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float g = bc[0];
+    for (uint i = tid; i < p.hidden; i += 256u) gated[tg * p.hidden + i] = value[t * p.hidden + i] * g;
+}
+
+struct Q4xPleConvBP { uint ch; uint kern; uint dil; uint hist; uint rows; uint hidden; };
+// normed/gated/res are stream-major [streams][rows][hidden] with
+// ch = streams * hidden; the channel index c = s * hidden + col
+// decomposes the same way in every buffer. Positions chain inside
+// the kernel: taps behind the chunk read the state history, and
+// the history is rolled to the chunk's last `hist` values before
+// the kernel exits, exactly as `rows` single steps would leave it.
+kernel void q4x_ple_conv_b(device const float* normed [[buffer(0)]],
+                           device const float* gated [[buffer(1)]],
+                           device float* res [[buffer(2)]],
+                           device float* st [[buffer(3)]],
+                           device const float* cw [[buffer(4)]],
+                           constant Q4xPleConvBP& p [[buffer(5)]],
+                           uint c [[thread_position_in_grid]])
+{
+    if (c >= p.ch) return;
+    uint s = c / p.hidden;
+    device float* s0 = st + c;
+    for (uint t = 0; t < p.rows; t++) {
+        ulong ni = (ulong)(s * p.rows + t) * p.hidden + (c - s * p.hidden);
+        float acc = 0.0f;
+        for (uint k = 0; k < p.kern; k++) {
+            uint lag = (p.kern - 1u - k) * p.dil;
+            float srcv;
+            if (lag == 0u) {
+                srcv = normed[ni];
+            } else if (t >= lag) {
+                srcv = normed[(ulong)(s * p.rows + (t - lag)) * p.hidden + (c - s * p.hidden)];
+            } else {
+                srcv = s0[(p.hist + t - lag) * p.ch];
+            }
+            acc += cw[c * p.kern + k] * srcv;
+        }
+        res[ni] += gated[ni] + q4x_silu(acc);
+    }
+    for (uint pl = 0; pl < p.hist; pl++) {
+        uint back = p.hist - pl;
+        float v;
+        if (back <= p.rows) {
+            v = normed[(ulong)(s * p.rows + (p.rows - back)) * p.hidden + (c - s * p.hidden)];
+        } else {
+            v = s0[(pl + p.rows) * p.ch];
+        }
+        s0[pl * p.ch] = v;
+    }
+}
+
+struct Q4xNormRopeBP { uint n; uint rope_dim; float eps; uint pos0; uint rows; uint heads; };
+// One threadgroup per (row, head): tg = t * heads + h; the rope
+// position of row t is pos0 + t.
+kernel void q4x_norm_rope_b(device float* x [[buffer(0)]],
+                            device const float* w [[buffer(1)]],
+                            device const float* fr [[buffer(2)]],
+                            constant Q4xNormRopeBP& p [[buffer(3)]],
+                            uint tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_position_in_threadgroup]])
+{
+    uint t = tg / p.heads;
+    device float* row = x + tg * p.n;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.n; i += 256u) ss += row[i] * row[i];
+    ss = simd_sum(ss);
+    threadgroup float red[8];
+    threadgroup float bc[1];
+    if (tid % 32u == 0u) red[tid / 32u] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint i = 0; i < 8u; i++) tot += red[i];
+        bc[0] = 1.0f / sqrt(tot / float(p.n) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = bc[0];
+    for (uint i = tid; i < p.n; i += 256u) row[i] *= inv * w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint half_rd = p.rope_dim / 2u;
+    if (tid < half_rd) {
+        float ang = float(p.pos0 + t) * fr[tid];
+        float sn = sin(ang), cs = cos(ang);
+        float a = row[tid], bb = row[tid + half_rd];
+        row[tid] = a * cs - bb * sn;
+        row[tid + half_rd] = a * sn + bb * cs;
+    }
+}
+
+struct Q4xScaleRowsP { uint n; };
+// Per-row scalar multiply: x[t * n + i] *= f[t].
+kernel void q4x_scale_rows(device float* x [[buffer(0)]],
+                           device const float* f [[buffer(1)]],
+                           constant Q4xScaleRowsP& p [[buffer(2)]],
+                           uint i [[thread_position_in_grid]])
+{
+    x[i] *= f[i / p.n];
 }
 "#;
 
@@ -7468,6 +7854,81 @@ fn op_access(op: &Op, pos: usize, v: &mut Vec<Acc>) -> bool {
             acc_act(v, *res, (*streams * *hidden * 4) as u64, true);
             false
         }
+        Op::DeltaStepXB { qkv, z, a, b, out, k_heads, v_heads, lin_dim, k, .. } => {
+            let conv_dim = (2 * k_heads + v_heads) * lin_dim;
+            let vdim = v_heads * lin_dim;
+            acc_act(v, *qkv, (*k * (conv_dim + vdim) * 4) as u64, true);
+            acc_act(v, *z, (*k * vdim * 4) as u64, false);
+            acc_act(v, *a, (*k * *v_heads * 4) as u64, false);
+            acc_act(v, *b, (*k * *v_heads * 4) as u64, false);
+            acc_act(v, *out, (*k * vdim * 4) as u64, true);
+            false
+        }
+        Op::HeadPrepXB { qp, q, gate, kk, vv, heads, kvh, hd, k, .. } => {
+            acc_act(v, *qp, (*k * *heads * 2 * *hd * 4) as u64, false);
+            acc_act(v, *q, (*k * *heads * *hd * 4) as u64, true);
+            acc_act(v, *gate, (*k * *heads * *hd * 4) as u64, true);
+            acc_act(v, *kk, (*k * *kvh * *hd * 4) as u64, false);
+            acc_act(v, *vv, (*k * *kvh * *hd * 4) as u64, false);
+            false
+        }
+        Op::HcMixLoB { li, lo, inject, low_rank, streams, rows } => {
+            acc_act(v, *li, (*rows * (low_rank + streams) * 4) as u64, false);
+            acc_act(v, *lo, (*rows * *low_rank * 4) as u64, true);
+            if let Some(inj) = inject {
+                acc_act(v, *inj, (*rows * *streams * 4) as u64, true);
+            }
+            false
+        }
+        Op::HcMixMeanB { xn, gate, out, hidden, streams, rows } => {
+            acc_act(v, *xn, (*streams * *rows * *hidden * 4) as u64, false);
+            acc_act(v, *gate, (*rows * *streams * *hidden * 4) as u64, false);
+            acc_act(v, *out, (*rows * *hidden * 4) as u64, true);
+            false
+        }
+        Op::HcCombineB { res, out, inject, hidden, streams, rows } => {
+            acc_act(v, *res, (*streams * *rows * *hidden * 4) as u64, true);
+            acc_act(v, *out, (*rows * *hidden * 4) as u64, false);
+            acc_act(v, *inject, (*rows * *streams * 4) as u64, false);
+            false
+        }
+        Op::StreamEmbedXB { emb, res, hidden, streams, rows } => {
+            acc_act(v, *emb, (*rows * *hidden * 4) as u64, false);
+            acc_act(v, *res, (*streams * *rows * *hidden * 4) as u64, true);
+            false
+        }
+        Op::StreamTranspose { x, y, hidden, streams, rows } => {
+            acc_act(v, *x, (*rows * *streams * *hidden * 4) as u64, false);
+            acc_act(v, *y, (*streams * *rows * *hidden * 4) as u64, true);
+            false
+        }
+        Op::StreamTransposePm { x, y, hidden, streams, rows } => {
+            acc_act(v, *x, (*rows * *streams * *hidden * 4) as u64, false);
+            acc_act(v, *y, (*streams * *rows * *hidden * 4) as u64, true);
+            false
+        }
+        Op::PleGateB { key, query, value, gated, hidden, streams, rows } => {
+            acc_act(v, *key, (*streams * *rows * *hidden * 4) as u64, false);
+            acc_act(v, *query, (*streams * *rows * *hidden * 4) as u64, false);
+            acc_act(v, *value, (*rows * *hidden * 4) as u64, false);
+            acc_act(v, *gated, (*streams * *rows * *hidden * 4) as u64, true);
+            false
+        }
+        Op::PleConvB { normed, gated, res, channels, rows, .. } => {
+            acc_act(v, *normed, (*channels * *rows * 4) as u64, false);
+            acc_act(v, *gated, (*channels * *rows * 4) as u64, false);
+            acc_act(v, *res, (*channels * *rows * 4) as u64, true);
+            false
+        }
+        Op::NormRopeB { x, heads, n, rows, .. } => {
+            acc_act(v, *x, (*rows * *heads * *n * 4) as u64, true);
+            false
+        }
+        Op::ScaleRows { x, f, n, rows } => {
+            acc_act(v, *x, (*rows * *n * 4) as u64, true);
+            acc_act(v, *f, (*rows * 4) as u64, false);
+            false
+        }
         Op::Act { g, u, o, n } | Op::SiluMul { g, u, o, n } | Op::SiluMulOai { g, u, o, n } => {
             let bytes = (*n * 4) as u64;
             acc_act(v, *g, bytes, false);
@@ -9309,6 +9770,18 @@ impl Runtime {
             Op::NormRope { .. } => "NormRope".to_string(),
             Op::HeadPrepX { .. } => "HeadPrepX".to_string(),
             Op::AttnGather { .. } => "AttnGather".to_string(),
+            Op::DeltaStepXB { .. } => "DeltaStepXB".to_string(),
+            Op::HeadPrepXB { .. } => "HeadPrepXB".to_string(),
+            Op::HcMixLoB { .. } => "HcMixLoB".to_string(),
+            Op::HcMixMeanB { .. } => "HcMixMeanB".to_string(),
+            Op::HcCombineB { .. } => "HcCombineB".to_string(),
+            Op::StreamEmbedXB { .. } => "StreamEmbedXB".to_string(),
+            Op::StreamTranspose { .. } => "StreamTranspose".to_string(),
+            Op::StreamTransposePm { .. } => "StreamTransposePm".to_string(),
+            Op::PleGateB { .. } => "PleGateB".to_string(),
+            Op::PleConvB { .. } => "PleConvB".to_string(),
+            Op::NormRopeB { .. } => "NormRopeB".to_string(),
+            Op::ScaleRows { .. } => "ScaleRows".to_string(),
             Op::StreamEmbedX { .. } => "StreamEmbedX".to_string(),
         }
     }
@@ -14510,6 +14983,90 @@ kernel void moe_route1(
             Op::DeltaStepX { qkv, z, a, b, out, state_off, conv_w, ssm_a, dt_bias, norm_w, k_heads, v_heads, lin_dim, conv_kernel, eps, sigmoid_gate, tiled } => {
                 self.enc_delta_x(enc, *qkv, *z, *a, *b, *out, *state_off, conv_w, ssm_a, dt_bias, norm_w, *k_heads, *v_heads, *lin_dim, *conv_kernel, *eps, *sigmoid_gate, *tiled);
             }
+            Op::DeltaStepXB { qkv, z, a, b, out, state_off, conv_w, ssm_a, dt_bias, norm_w, k_heads, v_heads, lin_dim, conv_kernel, eps, sigmoid_gate, tiled, k } => {
+                let conv_dim = (2 * k_heads + v_heads) * lin_dim;
+                let vdim = v_heads * lin_dim;
+                let row_qkv = (conv_dim + vdim) as u64 * 4;
+                for j in 0..*k {
+                    let jj = j as u64;
+                    self.enc_delta_x(
+                        enc,
+                        qkv + jj * row_qkv,
+                        z + jj * row_qkv,
+                        a + jj * (2 * v_heads) as u64 * 4,
+                        b + jj * (2 * v_heads) as u64 * 4,
+                        out + jj * vdim as u64 * 4,
+                        *state_off,
+                        conv_w,
+                        ssm_a,
+                        dt_bias,
+                        norm_w,
+                        *k_heads,
+                        *v_heads,
+                        *lin_dim,
+                        *conv_kernel,
+                        *eps,
+                        *sigmoid_gate,
+                        *tiled,
+                    );
+                }
+            }
+            Op::HeadPrepXB { qp, q, gate, kk, vv, layer, q_norm, k_norm, fr, heads, kvh, hd, rope_dim, eps, k } => {
+                let qdim = heads * hd;
+                let kvdim = kvh * hd;
+                for j in 0..*k {
+                    let jj = j as u64;
+                    self.enc_head_prep_x(
+                        enc,
+                        qp + jj * (2 * qdim) as u64 * 4,
+                        q + jj * qdim as u64 * 4,
+                        gate + jj * qdim as u64 * 4,
+                        kk + jj * kvdim as u64 * 4,
+                        vv + jj * kvdim as u64 * 4,
+                        kv,
+                        *layer,
+                        q_norm,
+                        k_norm,
+                        fr,
+                        *heads,
+                        *kvh,
+                        *hd,
+                        *rope_dim,
+                        *eps,
+                        pos + j as usize,
+                    );
+                }
+            }
+            Op::HcMixLoB { li, lo, inject, low_rank, streams, rows } => {
+                self.enc_hc_lo_b(enc, *li, *lo, *inject, *low_rank, *streams, *rows);
+            }
+            Op::HcMixMeanB { xn, gate, out, hidden, streams, rows } => {
+                self.enc_hc_mean_b(enc, *xn, *gate, *out, *hidden, *streams, *rows);
+            }
+            Op::HcCombineB { res, out, inject, hidden, streams, rows } => {
+                self.enc_hc_combine_b(enc, *res, *out, *inject, *hidden, *streams, *rows);
+            }
+            Op::StreamEmbedXB { emb, res, hidden, streams, rows } => {
+                self.enc_stream_embed_b(enc, *emb, *res, *hidden, *streams, *rows);
+            }
+            Op::StreamTranspose { x, y, hidden, streams, rows } => {
+                self.enc_stream_transpose(enc, *x, *y, *hidden, *streams, *rows);
+            }
+            Op::StreamTransposePm { x, y, hidden, streams, rows } => {
+                self.enc_stream_transpose_pm(enc, *x, *y, *hidden, *streams, *rows);
+            }
+            Op::PleGateB { key, query, value, gated, hidden, streams, rows } => {
+                self.enc_ple_gate_b(enc, *key, *query, *value, *gated, *hidden, *streams, *rows);
+            }
+            Op::PleConvB { normed, gated, res, state_off, conv_w, channels, kernel, dilation, hidden, rows } => {
+                self.enc_ple_conv_b(enc, *normed, *gated, *res, *state_off, conv_w, *channels, *kernel, *dilation, *hidden, *rows);
+            }
+            Op::NormRopeB { x, w, fr, heads, n, rope_dim, eps, rows } => {
+                self.enc_norm_rope_b(enc, *x, w, fr, *heads, *n, *rope_dim, *eps, *rows, pos);
+            }
+            Op::ScaleRows { x, f, n, rows } => {
+                self.enc_scale_rows(enc, *x, *f, *n, *rows);
+            }
             Op::HcMixLo { li, lo, inject, low_rank, streams } => {
                 self.enc_hc_lo(enc, *li, *lo, *inject, *low_rank, *streams);
             }
@@ -14850,6 +15407,171 @@ kernel void moe_route1(
         enc.set_bytes(10, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
         enc.dispatch_thread_groups(
             MTLSize { width: (heads + kvh) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    // ---- Q4-D stage 7 encoders (batched Q4X forms) ----
+
+    fn enc_hc_lo_b(&self, enc: &ComputeCommandEncoderRef, li: Act, lo: Act, inject: Option<Act>, low_rank: u32, streams: u32, rows: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { lr: u32, streams: u32, inv: f32, has_inj: u32, rows: u32 }
+        let prm = P { lr: low_rank, streams, inv: 1.0 / streams as f32, has_inj: inject.is_some() as u32, rows };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_hc_lo_b"));
+        enc.set_buffer(0, Some(act), li);
+        enc.set_buffer(1, Some(act), lo);
+        enc.set_buffer(2, Some(act), inject.unwrap_or(lo));
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: ((low_rank + streams) * rows) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_hc_mean_b(&self, enc: &ComputeCommandEncoderRef, xn: Act, gate: Act, out: Act, hidden: u32, streams: u32, rows: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { hidden: u32, streams: u32, inv: f32, rows: u32 }
+        let prm = P { hidden, streams, inv: 1.0 / streams as f32, rows };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_hc_mean_b"));
+        enc.set_buffer(0, Some(act), xn);
+        enc.set_buffer(1, Some(act), gate);
+        enc.set_buffer(2, Some(act), out);
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (hidden * rows) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_hc_combine_b(&self, enc: &ComputeCommandEncoderRef, res: Act, out: Act, inject: Act, hidden: u32, streams: u32, rows: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { hidden: u32, streams: u32, rows: u32 }
+        let prm = P { hidden, streams, rows };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_hc_combine_b"));
+        enc.set_buffer(0, Some(act), res);
+        enc.set_buffer(1, Some(act), out);
+        enc.set_buffer(2, Some(act), inject);
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (hidden * streams * rows) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_stream_embed_b(&self, enc: &ComputeCommandEncoderRef, emb: Act, res: Act, hidden: u32, streams: u32, rows: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { hidden: u32, streams: u32, rows: u32 }
+        let prm = P { hidden, streams, rows };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_stream_embed_b"));
+        enc.set_buffer(0, Some(act), emb);
+        enc.set_buffer(1, Some(act), res);
+        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (hidden * streams * rows) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_stream_transpose_pm(&self, enc: &ComputeCommandEncoderRef, x: Act, y: Act, hidden: u32, streams: u32, rows: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { hidden: u32, streams: u32, rows: u32 }
+        let prm = P { hidden, streams, rows };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_stream_transpose_pm"));
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(act), y);
+        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (hidden * streams * rows) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_stream_transpose(&self, enc: &ComputeCommandEncoderRef, x: Act, y: Act, hidden: u32, streams: u32, rows: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { hidden: u32, streams: u32, rows: u32 }
+        let prm = P { hidden, streams, rows };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_stream_transpose"));
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(act), y);
+        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (hidden * streams * rows) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_ple_gate_b(&self, enc: &ComputeCommandEncoderRef, key: Act, query: Act, value: Act, gated: Act, hidden: u32, streams: u32, rows: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { hidden: u32, rows: u32 }
+        let prm = P { hidden, rows };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_ple_gate_b"));
+        enc.set_buffer(0, Some(act), key);
+        enc.set_buffer(1, Some(act), query);
+        enc.set_buffer(2, Some(act), value);
+        enc.set_buffer(3, Some(act), gated);
+        enc.set_bytes(4, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (streams * rows) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_ple_conv_b(&self, enc: &ComputeCommandEncoderRef, normed: Act, gated: Act, res: Act, state_off: u64, conv_w: &TensorRef, channels: u32, kernel: u32, dilation: u32, hidden: u32, rows: u32) {
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        let state = self.state_buf.as_ref().expect("state buffer");
+        #[repr(C)]
+        struct P { ch: u32, kern: u32, dil: u32, hist: u32, rows: u32, hidden: u32 }
+        let prm = P { ch: channels, kern: kernel, dil: dilation, hist: (kernel - 1) * dilation, rows, hidden };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_ple_conv_b"));
+        enc.set_buffer(0, Some(act), normed);
+        enc.set_buffer(1, Some(act), gated);
+        enc.set_buffer(2, Some(act), res);
+        enc.set_buffer(3, Some(state), state_off);
+        enc.set_buffer(4, Some(arena), conv_w.off);
+        enc.set_bytes(5, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: channels as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_norm_rope_b(&self, enc: &ComputeCommandEncoderRef, x: Act, w: &TensorRef, fr: &TensorRef, heads: u32, n: u32, rope_dim: u32, eps: f32, rows: u32, pos: usize) {
+        let act = self.act.as_ref().expect("act arena");
+        let arena = self.arena.as_ref().expect("weight arena");
+        #[repr(C)]
+        struct P { n: u32, rope_dim: u32, eps: f32, pos0: u32, rows: u32, heads: u32 }
+        let prm = P { n, rope_dim, eps, pos0: pos as u32, rows, heads };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_norm_rope_b"));
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(arena), w.off);
+        enc.set_buffer(2, Some(arena), fr.off);
+        enc.set_bytes(3, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (heads * rows) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    fn enc_scale_rows(&self, enc: &ComputeCommandEncoderRef, x: Act, f: Act, n: usize, rows: usize) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { n: u32 }
+        let prm = P { n: n as u32 };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_scale_rows"));
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(act), f);
+        enc.set_bytes(2, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (n * rows) as u64, height: 1, depth: 1 },
             MTLSize { width: 256, height: 1, depth: 1 },
         );
     }

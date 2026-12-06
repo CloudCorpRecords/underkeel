@@ -968,6 +968,194 @@ use crate::gguf_llm::GgufModel;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Stage 7: one batched projection over `rows` row-major
+/// activations, through the engine's own prefill ladder: the
+/// FP16-MMA GEMM first (rows >= 9, format/shape permitting), then
+/// the batched indexed matvec in <= 32-row sub-batches, then the
+/// single-step matvec per row. Every tier is an existing engine
+/// path; the ladder only picks the widest one that admits the
+/// (format, shape) pair, so any staged weight format projects
+/// correctly.
+#[allow(clippy::too_many_arguments)]
+fn proj_b(
+    rt: &Runtime,
+    enc: &metal::ComputeCommandEncoderRef,
+    kv: &KvState,
+    pos: usize,
+    w: TensorRef,
+    x: Act,
+    y: Act,
+    inn: usize,
+    out: usize,
+    rows: usize,
+) {
+    // Exactness policy (stage-7 G2 finding): the GEMM tier is
+    // not used here — it converts activations to fp16
+    // (f32_to_f16_t), and over this arch's 40 layers that loss
+    // breaks the teacher-forced gate (max logit diff 2.27 with
+    // the tier on, 5.1e-5 on the exact tiers). The batched f32
+    // matvec tier and the per-row matvec are the exact ladder.
+    let mut s = 0usize;
+    while s < rows {
+        let r = (rows - s).min(32);
+        let xs = x + (s * inn * 4) as u64;
+        let ys = y + (s * out * 4) as u64;
+        if r >= 2 && rt.encode_matvec_b(enc, w, xs, ys, inn, out, 0.0, r) {
+            s += r;
+            continue;
+        }
+        for j in 0..r {
+            rt.encode_op(
+                enc,
+                &mv(w, xs + (j * inn * 4) as u64, ys + (j * out * 4) as u64, inn, out),
+                kv,
+                pos,
+            );
+        }
+        s += r;
+    }
+}
+
+/// Stage 7: the batched form of `push_mix` — same op sequence over
+/// `t` rows: per-stream norms (stream-major residual), the
+/// down/inject projection, the low-rank epilogue, the up
+/// projection, the gated mean into `b.cur`.
+#[allow(clippy::too_many_arguments)]
+fn mix_b(
+    rt: &Runtime,
+    enc: &metal::ComputeCommandEncoderRef,
+    kv: &KvState,
+    pos: usize,
+    b: &BatchScratch,
+    w: &HcDevice,
+    h: usize,
+    hc: usize,
+    lr: usize,
+    eps: f32,
+    t: usize,
+) {
+    for s in 0..hc {
+        rt.encode_op(
+            enc,
+            &Op::RmsNorm {
+                x: b.res + (s * t * h * 4) as u64,
+                y: b.xn + (s * t * h * 4) as u64,
+                w: Some(gamma_slice(&w.norm, s * h)),
+                rows: t,
+                n: h,
+                eps,
+            },
+            kv,
+            pos,
+        );
+    }
+    rt.encode_op(
+        enc,
+        &Op::StreamTransposePm { x: b.xn, y: b.xnpm, hidden: h as u32, streams: hc as u32, rows: t as u32 },
+        kv,
+        pos,
+    );
+    match w.down_inject {
+        Some(di) => {
+            proj_b(rt, enc, kv, pos, di, b.xnpm, b.li, h * hc, lr + hc, t);
+            rt.encode_op(
+                enc,
+                &Op::HcMixLoB { li: b.li, lo: b.lo, inject: Some(b.inj), low_rank: lr as u32, streams: hc as u32, rows: t as u32 },
+                kv,
+                pos,
+            );
+        }
+        None => {
+            let down = w.down.expect("hc module has a down form");
+            proj_b(rt, enc, kv, pos, down, b.xnpm, b.li, h * hc, lr, t);
+            rt.encode_op(
+                enc,
+                &Op::HcMixLoB { li: b.li, lo: b.lo, inject: None, low_rank: lr as u32, streams: hc as u32, rows: t as u32 },
+                kv,
+                pos,
+            );
+            if let Some(iw) = w.inject_w {
+                proj_b(rt, enc, kv, pos, iw, b.xnpm, b.injraw, h * hc, hc, t);
+                rt.encode_op(enc, &Op::Zero { x: b.inj, n: t * hc }, kv, pos);
+                rt.encode_op(enc, &Op::Fma { x: b.inj, f: b.injraw, n: t * hc, s: 1.0 / hc as f32 }, kv, pos);
+            }
+        }
+    }
+    proj_b(rt, enc, kv, pos, w.up, b.lo, b.gate, lr, h * hc, t);
+    rt.encode_op(
+        enc,
+        &Op::HcMixMeanB { xn: b.xn, gate: b.gate, out: b.cur, hidden: h as u32, streams: hc as u32, rows: t as u32 },
+        kv,
+        pos,
+    );
+}
+
+/// Stage 7: the batched form of `push_combine`.
+#[allow(clippy::too_many_arguments)]
+fn combine_b(
+    rt: &Runtime,
+    enc: &metal::ComputeCommandEncoderRef,
+    kv: &KvState,
+    pos: usize,
+    b: &BatchScratch,
+    w: &HcDevice,
+    block_out: Act,
+    h: usize,
+    hc: usize,
+    t: usize,
+) {
+    let inject = if w.scatters() { b.inj } else { b.inj0 };
+    rt.encode_op(
+        enc,
+        &Op::HcCombineB { res: b.res, out: block_out, inject, hidden: h as u32, streams: hc as u32, rows: t as u32 },
+        kv,
+        pos,
+    );
+}
+
+/// Stage 7: one expert-stack projection over grouped rows (the
+/// tier below the grouped GEMM / indexed stages): per expert, the
+/// batched indexed matvec in <= 32-row sub-batches over that
+/// expert's rows, falling back to per-row matvecs for formats the
+/// batched kernel does not admit. Row placement is the grouping's
+/// own (assignment j of an expert at block start + j), so any
+/// sub-batching lands values in the same rows.
+#[allow(clippy::too_many_arguments)]
+fn expert_rows_b(
+    rt: &Runtime,
+    enc: &metal::ComputeCommandEncoderRef,
+    kv: &KvState,
+    pos: usize,
+    w: TensorRef,
+    x: Act,
+    y: Act,
+    inn: usize,
+    out: usize,
+    groups: &[(usize, usize, usize)],
+) {
+    for &(e, r0, c) in groups {
+        let we = expert_slice(&w, e, out, inn);
+        let mut done = 0usize;
+        while done < c {
+            let sub = (c - done).min(32);
+            let r = r0 + done;
+            let xs = x + (r * inn * 4) as u64;
+            let ys = y + (r * out * 4) as u64;
+            if sub < 2 || !rt.encode_matvec_b(enc, we, xs, ys, inn, out, 0.0, sub) {
+                for j in 0..sub {
+                    rt.encode_op(
+                        enc,
+                        &mv(we, xs + (j * inn * 4) as u64, ys + (j * out * 4) as u64, inn, out),
+                        kv,
+                        pos,
+                    );
+                }
+            }
+            done += sub;
+        }
+    }
+}
+
 fn mv(w: TensorRef, x: Act, y: Act, inn: usize, out: usize) -> Op {
     Op::Matvec { w, x, y, inn, out, pro: Prologue::None, cap: 0.0 }
 }
@@ -1111,6 +1299,96 @@ struct SparseMirror {
     pools: Vec<Vec<f32>>,
 }
 
+/// Stage 7: chunk cap for the batched prefill path (positions per
+/// chunk), from UNDERKEEL_Q4_PREFILL_T, clamped to the scratch
+/// bound. The batched path is general machinery — the cap is a
+/// tuning knob, not a model property.
+fn prefill_chunk_cap() -> usize {
+    std::env::var("UNDERKEEL_Q4_PREFILL_T")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(2, 64))
+        .unwrap_or(64)
+}
+
+/// Stage 7: batched-prefill scratch, allocated once at the chunk
+/// cap (64 rows) plus the grouped-expert row bound (a chunk's
+/// assignments plus one pad row per expert bucket). All slots are
+/// row-major [rows][width] except the residual family (res/xn) and
+/// the PLE norm family, which are stream-major
+/// [streams][rows][hidden] to match the single-step layouts.
+#[derive(Clone)]
+struct BatchScratch {
+    emb: Act,
+    res: Act,
+    xn: Act,
+    xnpm: Act,
+    li: Act,
+    lo: Act,
+    inj: Act,
+    inj0: Act,
+    injraw: Act,
+    gate: Act,
+    cur: Act,
+    qkvz: Act,
+    ba: Act,
+    yg: Act,
+    bout: Act,
+    qp: Act,
+    q: Act,
+    agate: Act,
+    kk: Act,
+    vv: Act,
+    aout: Act,
+    raw: Act,
+    qi: Act,
+    router: Act,
+    gx: Act,
+    gg: Act,
+    gu: Act,
+    gm: Act,
+    go: Act,
+    pidx: Act,
+    pslotrow: Act,
+    peid: Act,
+    pgroups: Act,
+    pbscales: Act,
+    moe: Act,
+    sgsc: Act,
+    sg: Act,
+    su: Act,
+    sm: Act,
+    sout: Act,
+    pemb: Act,
+    pkey_pm: Act,
+    pkey: Act,
+    pkeyn: Act,
+    pquery: Act,
+    pval: Act,
+    pgated: Act,
+    pnormed: Act,
+}
+
+/// Owned copy of one attention layer's device refs for the
+/// batched path (the submit closures cannot borrow the model).
+#[derive(Clone, Copy)]
+struct AttnBits {
+    q: TensorRef,
+    k: TensorRef,
+    v: TensorRef,
+    q_norm: TensorRef,
+    k_norm: TensorRef,
+    out: TensorRef,
+    kv_index: usize,
+    indexer: Option<(TensorRef, TensorRef, TensorRef)>, // k_proj, q_proj, q_norm
+}
+
+#[derive(Clone, Copy)]
+enum MixerBits {
+    Delta(DeltaDevice),
+    Attn(AttnBits),
+}
+
 /// The Metal fast-path model: the stage-6 device graph for
 /// qwen4exp, behind UNDERKEEL_QWEN4_METAL=1.
 pub struct Qwen4MetalModel {
@@ -1173,6 +1451,10 @@ pub struct Qwen4MetalModel {
     s_pnormed: Act,
     s_idx: Act,
     s_logits: Act,
+    // stage-7 batched prefill state
+    batch: Option<BatchScratch>,
+    chunk_cap: usize,
+    prefill_chunks: usize,
 }
 
 // The engine drives the model from its scheduler threads under
@@ -1269,7 +1551,7 @@ impl Qwen4MetalModel {
         ]
         .iter()
         .sum();
-        let act_bytes = (slot_floats * 4) as u64 + 1_000_000;
+        let act_bytes = ((slot_floats + batch_slot_floats(&cfg, moe_desc.top_k)) * 4) as u64 + 1_000_000;
 
         let mut rt = Runtime::new().ok_or("qwen4exp metal: no Metal device available")?;
         rt.begin_model(res.device_bytes + 8_000_000, act_bytes)
@@ -1587,6 +1869,9 @@ impl Qwen4MetalModel {
             s_pnormed,
             s_idx,
             s_logits,
+            batch: None,
+            chunk_cap: prefill_chunk_cap(),
+            prefill_chunks: 0,
         })
     }
 
@@ -1985,6 +2270,536 @@ impl Qwen4MetalModel {
         Ok(&self.logits_buf)
     }
 
+    /// Stage 7: advance `toks` without producing logits (the
+    /// caller's next `forward_token` reads the state this leaves).
+    /// Positions run through the batched chunk path while they are
+    /// inside the dense-attention regime the batched kernels are
+    /// exact in (below every sparse layer's block budget and the
+    /// batched attention kernel's position bound); the tail, and
+    /// any short remainder, goes through the per-token graph, so
+    /// the composition is correct at every length by construction.
+    pub fn prefill(&mut self, toks: &[u32]) -> Result<(), String> {
+        let mut done = 0usize;
+        while done < toks.len() {
+            let remaining = toks.len() - done;
+            let bp = self.budget_pos();
+            if remaining < 2 || self.pos >= bp {
+                break;
+            }
+            let t = remaining.min(self.chunk_cap).min(bp - self.pos);
+            if t < 2 {
+                break;
+            }
+            self.prefill_chunk(&toks[done..done + t])?;
+            done += t;
+        }
+        for &tk in &toks[done..] {
+            self.forward_token(tk)?;
+        }
+        Ok(())
+    }
+
+    /// The last position (exclusive) the batched path may feed:
+    /// the KV capacity, every sparse layer's dense-regime bound
+    /// (budget * ratio positions), and the batched attention
+    /// kernel's 2048-position score bound when the model has
+    /// attention layers at all.
+    fn budget_pos(&self) -> usize {
+        let mut bp = self.kv_cap;
+        let mut has_attn = false;
+        for layer in &self.layers {
+            if let MixerDevice::Attn(att) = &layer.mixer {
+                has_attn = true;
+                if att.indexer.is_some() {
+                    bp = bp.min(att.budget * att.ratio);
+                }
+            }
+        }
+        if has_attn {
+            bp = bp.min(2048);
+        }
+        bp
+    }
+
+    /// Submit a batched segment built by direct encoder calls
+    /// (the GEMM / grouped stages are Runtime encoder methods, not
+    /// Ops), mirroring `submit`'s KV handle handling.
+    fn submit_b<F: FnOnce(&Runtime, &metal::ComputeCommandEncoderRef, &KvState, usize)>(
+        &mut self,
+        f: F,
+    ) -> Result<(), String> {
+        let pos = self.pos;
+        let kv = KvState {
+            buf: self.kv.buf.clone(),
+            k_off: self.kv.k_off.clone(),
+            v_off: self.kv.v_off.clone(),
+            cap: self.kv.cap,
+            layers: self.kv.layers,
+            dead: self.kv.dead,
+            kv_fmt: self.kv.kv_fmt,
+        };
+        let ok = self.rt.submit_encoder(|rt, enc| f(rt, enc, &kv, pos));
+        if ok {
+            Ok(())
+        } else {
+            Err("qwen4exp metal: GPU command buffer failed".into())
+        }
+    }
+
+    fn ensure_batch(&mut self) {
+        if self.batch.is_some() {
+            return;
+        }
+        let (h, hc, lr) = (self.cfg.hidden, self.cfg.hc_count, self.cfg.hc_low_rank);
+        let t = 64usize;
+        let wide = h * hc;
+        let (dd, nk, nv) = (self.cfg.ssm_state_size, self.cfg.ssm_group_count, self.cfg.ssm_time_step_rank);
+        let conv_dim = (2 * nk + nv) * dd;
+        let vdim = nv * dd;
+        let qdim = self.cfg.heads * self.cfg.head_dim;
+        let kvdim = self.cfg.kv_heads * self.cfg.head_dim;
+        let eff = self.cfg.expert_ff.max(1);
+        let sff = self.cfg.shared_expert_ff.max(1);
+        let rows_cap = 1024usize;
+        let emb_w = hc_desc_wide_emb(&self.cfg).max(1);
+        let idx_dim = self.cfg.indexer_head_dim.max(1);
+        let idx_q = (self.cfg.indexer_heads * self.cfg.indexer_head_dim).max(1);
+        let n_expert = self.cfg.expert_count.max(1);
+        let topk = self.moe_desc.top_k.max(1);
+        let rt = &mut self.rt;
+        let mut a = |n: usize| rt.act_alloc((n * 4) as u64);
+        let batch = BatchScratch {
+            emb: a(t * h),
+            res: a(hc * t * h),
+            xn: a(hc * t * h),
+            xnpm: a(hc * t * h),
+            li: a(t * (lr + hc)),
+            lo: a(t * lr),
+            inj: a(t * hc),
+            inj0: a(t * hc),
+            injraw: a(t * hc),
+            gate: a(t * wide),
+            cur: a(t * h),
+            qkvz: a(t * (conv_dim + vdim)),
+            ba: a(t * 2 * nv),
+            yg: a(t * vdim),
+            bout: a(t * h),
+            qp: a(t * 2 * qdim),
+            q: a(t * qdim),
+            agate: a(t * qdim),
+            kk: a(t * kvdim),
+            vv: a(t * kvdim),
+            aout: a(t * qdim),
+            raw: a(t * idx_dim),
+            qi: a(t * idx_q),
+            router: a(t * n_expert),
+            gx: a(rows_cap * h),
+            gg: a(rows_cap * eff),
+            gu: a(rows_cap * eff),
+            gm: a(rows_cap * eff),
+            go: a(rows_cap * h),
+            pidx: a(rows_cap),
+            pslotrow: a(t * topk),
+            peid: a(rows_cap),
+            pgroups: a(n_expert * 3),
+            pbscales: a(t * topk),
+            moe: a(t * h),
+            sgsc: a(t),
+            sg: a(t * sff),
+            su: a(t * sff),
+            sm: a(t * sff),
+            sout: a(t * h),
+            pemb: a(t * emb_w),
+            pkey_pm: a(t * wide),
+            pkey: a(hc * t * h),
+            pkeyn: a(hc * t * h),
+            pquery: a(hc * t * h),
+            pval: a(t * h),
+            pgated: a(hc * t * h),
+            pnormed: a(hc * t * h),
+        };
+        self.batch = Some(batch);
+        // Transpose scratch for the GEMM ladder: the grouped
+        // expert stage's bound (the GgufLlm plan's own sizing)
+        // covers every segment projection at the chunk cap too.
+        self.rt.ensure_x_ht((h * 3072 * 2) as u64);
+    }
+
+    /// Fold a chunk's raw indexer rows into a sparse layer's host
+    /// mirror, position by position — `update_mirror` over rows.
+    fn fold_mirror_rows(&mut self, il: usize, start: usize, t: usize) -> Result<(), String> {
+        let (ratio, has_ix) = match &self.layers[il].mixer {
+            MixerDevice::Attn(a) => (a.ratio, a.indexer.is_some()),
+            MixerDevice::Delta(_) => return Ok(()),
+        };
+        if !has_ix || !self.mirrors.contains_key(&il) {
+            return Ok(());
+        }
+        let idx_dim = self.cfg.indexer_head_dim;
+        let b = self.batch.as_ref().expect("batch scratch");
+        let raw_all = self.rt.act_slice(b.raw, t * idx_dim).to_vec();
+        let k_norm_host = match &self.layers[il].mixer {
+            MixerDevice::Attn(a) => a.indexer.as_ref().unwrap().k_norm_host.clone(),
+            MixerDevice::Delta(_) => unreachable!(),
+        };
+        let mirror = self.mirrors.get_mut(&il).expect("sparse mirror");
+        for (j, row) in raw_all.chunks(idx_dim).enumerate() {
+            mirror.raw.push(row.to_vec());
+            let pos = start + j;
+            if (pos + 1) % ratio == 0 {
+                let s0 = mirror.raw.len() - ratio;
+                let rows = mirror.raw[s0..].to_vec();
+                let pooled = mirror
+                    .prog
+                    .pool(&rows, s0, &k_norm_host, &self.inv_freq)
+                    .map_err(|e| e.to_string())?;
+                mirror.pools.push(pooled);
+            }
+        }
+        Ok(())
+    }
+
+    /// One batched chunk: `chunk.len()` positions starting at
+    /// `self.pos`, advanced with the same op sequence the
+    /// per-token graph runs — batched projections through the
+    /// engine's GEMM/matvec ladder, the Q4X epilogues in their
+    /// batched forms, exact host routing per row (the gated Keel
+    /// epilogues, as in decode), and the grouped expert stage.
+    /// State (DeltaNet arenas, PLE conv history, KV, mirrors,
+    /// token stream) is left exactly as the same tokens fed
+    /// through `forward_token` would leave it.
+    fn prefill_chunk(&mut self, chunk: &[u32]) -> Result<(), String> {
+        let t = chunk.len();
+        debug_assert!(t >= 2 && t <= 64);
+        let start = self.pos;
+        self.ensure_batch();
+        let b = self.batch.as_ref().expect("batch scratch").clone();
+        let (h, hc, lr, eps) = (self.cfg.hidden, self.cfg.hc_count, self.cfg.hc_low_rank, self.cfg.eps);
+        let (nh, nkv, hd) = (self.cfg.heads, self.cfg.kv_heads, self.cfg.head_dim);
+        let (dd, nk, nv) = (self.cfg.ssm_state_size, self.cfg.ssm_group_count, self.cfg.ssm_time_step_rank);
+        let conv_dim = (2 * nk + nv) * dd;
+        let vdim = nv * dd;
+        let (eff, sff) = (self.cfg.expert_ff, self.cfg.shared_expert_ff);
+        let n_expert = self.cfg.expert_count;
+        let topk = self.moe_desc.top_k;
+        let emb_w = hc_desc_wide_emb(&self.cfg);
+        let (ple_kern, ple_dil) = (self.cfg.ple_conv_kernel, self.cfg.ple_ngram_size);
+        let ssm_kern = self.cfg.ssm_conv_kernel;
+        let rope_dim = self.cfg.rope_dim;
+        let (idx_dim, idx_heads) = (self.cfg.indexer_head_dim, self.cfg.indexer_heads);
+        let fr = self.fr_ref;
+        let sigmoid_gate = matches!(self.delta_desc.gate, keel::DeltaGate::Sigmoid);
+        let tiled = matches!(self.delta_desc.pairing, keel::DeltaPairing::Tiled);
+        let t_u = t as u32;
+
+        // The token stream first: PLE rows for position p are
+        // gathered from tokens[..=p], as in decode.
+        for &tk in chunk {
+            self.tokens.push(tk);
+        }
+        let emb_rows: Vec<usize> = chunk.iter().map(|&x| x as usize).collect();
+        let emb = self.gather_rows(&self.embd_info.clone(), &emb_rows)?;
+        self.rt.write_act(b.emb, &emb);
+        let ple_emb = match (&self.ple_info, self.ple_layer) {
+            (Some(info), Some(_)) => {
+                let info = info.clone();
+                let mut acc = Vec::with_capacity(t * emb_w);
+                for j in 0..t {
+                    let rows: Vec<usize> = crate::qwen4_fwd::Qwen4Model::ple_rows_for(
+                        &self.cfg,
+                        self.ple_eos,
+                        &self.tokens[..=start + j],
+                    )
+                    .iter()
+                    .map(|&r| r as usize)
+                    .collect();
+                    acc.extend(self.gather_rows(&info, &rows)?);
+                }
+                Some(acc)
+            }
+            _ => None,
+        };
+
+        self.submit_b(|rt, enc, kv, pos| {
+            rt.encode_op(
+                enc,
+                &Op::StreamEmbedXB { emb: b.emb, res: b.res, hidden: h as u32, streams: hc as u32, rows: t_u },
+                kv,
+                pos,
+            );
+        })?;
+
+        let n_layers = self.layers.len();
+        for il in 0..n_layers {
+            let (hc_attn, hc_ffn, ple, mixer, moe) = {
+                let l = &self.layers[il];
+                let mixer = match &l.mixer {
+                    MixerDevice::Delta(d) => MixerBits::Delta(*d),
+                    MixerDevice::Attn(a) => MixerBits::Attn(AttnBits {
+                        q: a.q,
+                        k: a.k,
+                        v: a.v,
+                        q_norm: a.q_norm,
+                        k_norm: a.k_norm,
+                        out: a.out,
+                        kv_index: a.kv_index,
+                        indexer: a.indexer.as_ref().map(|ix| (ix.k_proj, ix.q_proj, ix.q_norm)),
+                    }),
+                };
+                (l.hc_attn, l.hc_ffn, l.ple, mixer, l.moe.clone())
+            };
+            if self.ple_layer == Some(il) {
+                if let Some(pe) = &ple_emb {
+                    self.rt.write_act(b.pemb, pe);
+                }
+            }
+            // ---- segment A: [PLE], mix, mixer, combine, FFN mix,
+            // router (decode's push_a + push_attn_tail sequence).
+            self.submit_b(|rt, enc, kv, pos| {
+                if let Some(ple) = &ple {
+                    proj_b(rt, enc, kv, pos, ple.key, b.pemb, b.pkey_pm, emb_w, h * hc, t);
+                    rt.encode_op(
+                        enc,
+                        &Op::StreamTranspose { x: b.pkey_pm, y: b.pkey, hidden: h as u32, streams: hc as u32, rows: t_u },
+                        kv,
+                        pos,
+                    );
+                    proj_b(rt, enc, kv, pos, ple.value, b.pemb, b.pval, emb_w, h, t);
+                    for s in 0..hc {
+                        rt.encode_op(
+                            enc,
+                            &Op::RmsNorm { x: b.pkey + (s * t * h * 4) as u64, y: b.pkeyn + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_key, s * h)), rows: t, n: h, eps },
+                            kv,
+                            pos,
+                        );
+                        rt.encode_op(
+                            enc,
+                            &Op::RmsNorm { x: b.res + (s * t * h * 4) as u64, y: b.pquery + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_query, s * h)), rows: t, n: h, eps },
+                            kv,
+                            pos,
+                        );
+                    }
+                    rt.encode_op(
+                        enc,
+                        &Op::PleGateB { key: b.pkeyn, query: b.pquery, value: b.pval, gated: b.pgated, hidden: h as u32, streams: hc as u32, rows: t_u },
+                        kv,
+                        pos,
+                    );
+                    for s in 0..hc {
+                        rt.encode_op(
+                            enc,
+                            &Op::RmsNorm { x: b.pgated + (s * t * h * 4) as u64, y: b.pnormed + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_conv, s * h)), rows: t, n: h, eps },
+                            kv,
+                            pos,
+                        );
+                    }
+                    rt.encode_op(
+                        enc,
+                        &Op::PleConvB {
+                            normed: b.pnormed,
+                            gated: b.pgated,
+                            res: b.res,
+                            state_off: ple.state_off,
+                            conv_w: ple.conv1d,
+                            channels: (h * hc) as u32,
+                            kernel: ple_kern as u32,
+                            dilation: ple_dil as u32,
+                            hidden: h as u32,
+                            rows: t_u,
+                        },
+                        kv,
+                        pos,
+                    );
+                }
+                mix_b(rt, enc, kv, pos, &b, &hc_attn, h, hc, lr, eps, t);
+                match &mixer {
+                    MixerBits::Delta(dv) => {
+                        proj_b(rt, enc, kv, pos, dv.qkv_gate, b.cur, b.qkvz, h, conv_dim + vdim, t);
+                        proj_b(rt, enc, kv, pos, dv.beta_alpha, b.cur, b.ba, h, 2 * nv, t);
+                        rt.encode_op(
+                            enc,
+                            &Op::DeltaStepXB {
+                                qkv: b.qkvz,
+                                z: b.qkvz + (conv_dim * 4) as u64,
+                                a: b.ba + (nv * 4) as u64,
+                                b: b.ba,
+                                out: b.yg,
+                                state_off: dv.state_off,
+                                conv_w: dv.conv1d,
+                                ssm_a: dv.ssm_a,
+                                dt_bias: dv.dt_bias,
+                                norm_w: dv.norm,
+                                k_heads: nk as u32,
+                                v_heads: nv as u32,
+                                lin_dim: dd as u32,
+                                conv_kernel: ssm_kern as u32,
+                                eps,
+                                sigmoid_gate,
+                                tiled,
+                                k: t_u,
+                            },
+                            kv,
+                            pos,
+                        );
+                        proj_b(rt, enc, kv, pos, dv.out, b.yg, b.bout, vdim, h, t);
+                    }
+                    MixerBits::Attn(att) => {
+                        proj_b(rt, enc, kv, pos, att.q, b.cur, b.qp, h, nh * 2 * hd, t);
+                        proj_b(rt, enc, kv, pos, att.k, b.cur, b.kk, h, nkv * hd, t);
+                        proj_b(rt, enc, kv, pos, att.v, b.cur, b.vv, h, nkv * hd, t);
+                        rt.encode_op(
+                            enc,
+                            &Op::HeadPrepXB {
+                                qp: b.qp,
+                                q: b.q,
+                                gate: b.agate,
+                                kk: b.kk,
+                                vv: b.vv,
+                                layer: att.kv_index,
+                                q_norm: att.q_norm,
+                                k_norm: att.k_norm,
+                                fr,
+                                heads: nh as u32,
+                                kvh: nkv as u32,
+                                hd: hd as u32,
+                                rope_dim: rope_dim as u32,
+                                eps,
+                                k: t_u,
+                            },
+                            kv,
+                            pos,
+                        );
+                        if let Some((k_proj, q_proj, q_norm)) = &att.indexer {
+                            proj_b(rt, enc, kv, pos, *k_proj, b.cur, b.raw, h, idx_dim, t);
+                            proj_b(rt, enc, kv, pos, *q_proj, b.cur, b.qi, h, idx_heads * idx_dim, t);
+                            rt.encode_op(
+                                enc,
+                                &Op::NormRopeB {
+                                    x: b.qi,
+                                    w: *q_norm,
+                                    fr,
+                                    heads: idx_heads as u32,
+                                    n: idx_dim as u32,
+                                    rope_dim: rope_dim as u32,
+                                    eps,
+                                    rows: t_u,
+                                },
+                                kv,
+                                pos,
+                            );
+                        }
+                        rt.encode_op(
+                            enc,
+                            &Op::AttnB {
+                                q: b.q,
+                                out: b.aout,
+                                layer: att.kv_index,
+                                heads: nh,
+                                hd,
+                                kvh: nkv,
+                                scale: 1.0 / (hd as f32).sqrt(),
+                                k: t,
+                            },
+                            kv,
+                            pos,
+                        );
+                        rt.encode_op(enc, &Op::GateMul { x: b.aout, gate: b.agate, n: t * nh * hd }, kv, pos);
+                        proj_b(rt, enc, kv, pos, att.out, b.aout, b.bout, nh * hd, h, t);
+                    }
+                }
+                combine_b(rt, enc, kv, pos, &b, &hc_attn, b.bout, h, hc, t);
+                mix_b(rt, enc, kv, pos, &b, &hc_ffn, h, hc, lr, eps, t);
+                proj_b(rt, enc, kv, pos, moe.router, b.cur, b.router, h, n_expert, t);
+            })?;
+            // Mirror maintenance for sparse layers (decode folds
+            // the same rows at the same segment boundary).
+            self.fold_mirror_rows(il, start, t)?;
+            // ---- host routing: exact Keel epilogues per row.
+            let router = self.rt.act_slice(b.router, t * n_expert).to_vec();
+            let cur = self.rt.act_slice(b.cur, t * h).to_vec();
+            let mut ids_f = vec![0f32; t * topk];
+            let mut scales_f = vec![0f32; t * topk];
+            let mut sg_f = vec![0f32; t];
+            for j in 0..t {
+                let logits = &router[j * n_expert..(j + 1) * n_expert];
+                let probs = keel::softmax_all(logits).map_err(|e| e.to_string())?;
+                let (sel, weights) = keel::topk_renorm(&probs, topk, self.moe_desc.renorm_floor)
+                    .map_err(|e| e.to_string())?;
+                for (s, (&e, &w)) in sel.iter().zip(weights.iter()).enumerate() {
+                    ids_f[j * topk + s] = f32::from_bits(e as u32);
+                    scales_f[j * topk + s] = w;
+                }
+                sg_f[j] = keel::shared_gate_epilogue(&moe.gate_inp_host, &cur[j * h..(j + 1) * h])
+                    .map_err(|e| e.to_string())?;
+            }
+            self.rt.write_act(b.sgsc, &sg_f);
+            self.rt.write_act(b.pbscales, &scales_f);
+            let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(n_expert);
+            let rows_used = crate::gguf_llm::moe_group_rows(
+                &ids_f, t, topk, n_expert, b.pidx, b.pslotrow, b.peid, &self.rt, &mut groups, 0,
+            );
+            let mut gf = Vec::with_capacity(groups.len() * 3);
+            for &(e, r0, c) in &groups {
+                gf.push(f32::from_bits(e as u32));
+                gf.push(f32::from_bits(r0 as u32));
+                gf.push(f32::from_bits(c as u32));
+            }
+            self.rt.write_act(b.pgroups, &gf);
+            let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
+            let n_groups = groups.len();
+            let (gate_exps, up_exps, down_exps) = (moe.gate_exps, moe.up_exps, moe.down_exps);
+            let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
+            // ---- segment B: grouped expert stage + shared expert
+            // + FFN combine (decode's push_b sequence, batched).
+            self.submit_b(|rt, enc, kv, pos| {
+                rt.encode_gather_rows(enc, b.cur, b.pidx, b.gx, rows_used, h);
+                // Exact tiers only (stage-7 G2 finding): the
+                // grouped expert GEMM pair is fp16-MMA-only
+                // (it declines unless prefill_fp16_mma, converting
+                // activations to fp16), and that loss breaks this
+                // arch's teacher-forced gate — same finding as
+                // proj_b's GEMM tier. The f32 indexed dual /
+                // indexed-down kernels below are the exact form
+                // of the same grouped computation.
+                let _ = (n_groups, max_cnt);
+                if gate_exps.fmt == Fmt::Q4_K && up_exps.fmt == Fmt::Q4_K {
+                    rt.encode_q4k_dual_b(enc, gate_exps.off, up_exps.off, b.peid, b.gx, b.gm, eff, h, rows_used, h as u64);
+                } else {
+                    expert_rows_b(rt, enc, kv, pos, gate_exps, b.gx, b.gg, h, eff, &groups);
+                    expert_rows_b(rt, enc, kv, pos, up_exps, b.gx, b.gu, h, eff, &groups);
+                    rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
+                }
+                match down_exps.fmt {
+                    Fmt::Q4_K => {
+                        rt.encode_q4k_indexed(enc, down_exps.off, b.peid, b.gm, b.go, h, eff, rows_used, eff as u64);
+                    }
+                    Fmt::Q6_K => {
+                        rt.encode_q6k_indexed(
+                            enc, down_exps.off, b.peid, b.gm, b.go, h, eff, rows_used, eff as u64,
+                            crate::keel::q6k_repack_enabled(),
+                        );
+                    }
+                    _ => {
+                        expert_rows_b(rt, enc, kv, pos, down_exps, b.gm, b.go, eff, h, &groups);
+                    }
+                }
+                rt.encode_bcombine(enc, b.go, b.pslotrow, b.pbscales, b.moe, h, topk, t);
+                if sff > 0 {
+                    proj_b(rt, enc, kv, pos, gate_sh, b.cur, b.sg, h, sff, t);
+                    proj_b(rt, enc, kv, pos, up_sh, b.cur, b.su, h, sff, t);
+                    rt.encode_op(enc, &Op::SiluMul { g: b.sg, u: b.su, o: b.sm, n: t * sff }, kv, pos);
+                    proj_b(rt, enc, kv, pos, down_sh, b.sm, b.sout, sff, h, t);
+                    rt.encode_op(enc, &Op::ScaleRows { x: b.sout, f: b.sgsc, n: h, rows: t }, kv, pos);
+                    rt.encode_op(enc, &Op::Fma { x: b.moe, f: b.sout, n: t * h, s: 1.0 }, kv, pos);
+                }
+                combine_b(rt, enc, kv, pos, &b, &hc_ffn, b.moe, h, hc, t);
+            })?;
+        }
+        self.pos = start + t;
+        self.prefill_chunks += 1;
+        Ok(())
+    }
+
     /// Fold this token's raw indexer row into the host mirror and
     /// pool a block when one completes.
     fn update_mirror(&mut self, il: usize) -> Result<(), String> {
@@ -2029,6 +2844,36 @@ impl Qwen4MetalModel {
         let scores = mirror.prog.scores(&qi, &mirror.pools).map_err(|e| e.to_string())?;
         Ok(mirror.prog.select(&scores, self.pos))
     }
+}
+
+/// Stage 7: the batched-prefill scratch budget in floats,
+/// mirroring `ensure_batch`'s allocations slot for slot (chunk
+/// cap 64 rows, grouped-expert row bound 1024).
+fn batch_slot_floats(cfg: &Qwen4Config, topk: usize) -> usize {
+    let t = 64usize;
+    let rows_cap = 1024usize;
+    let (h, hc, lr) = (cfg.hidden, cfg.hc_count, cfg.hc_low_rank);
+    let wide = h * hc;
+    let (dd, nk, nv) = (cfg.ssm_state_size, cfg.ssm_group_count, cfg.ssm_time_step_rank);
+    let conv_dim = (2 * nk + nv) * dd;
+    let vdim = nv * dd;
+    let qdim = cfg.heads * cfg.head_dim;
+    let kvdim = cfg.kv_heads * cfg.head_dim;
+    let eff = cfg.expert_ff.max(1);
+    let sff = cfg.shared_expert_ff.max(1);
+    let emb_w = hc_desc_wide_emb(cfg).max(1);
+    let idx_dim = cfg.indexer_head_dim.max(1);
+    let idx_q = (cfg.indexer_heads * cfg.indexer_head_dim).max(1);
+    let n_expert = cfg.expert_count.max(1);
+    let topk = topk.max(1);
+    t * h + hc * t * h + hc * t * h + hc * t * h + t * (lr + hc) + t * lr + t * hc + t * hc + t * hc
+        + t * wide + t * h + t * (conv_dim + vdim) + t * 2 * nv + t * vdim + t * h
+        + t * 2 * qdim + t * qdim + t * qdim + t * kvdim + t * kvdim + t * qdim
+        + t * idx_dim + t * idx_q + t * n_expert
+        + rows_cap * h + rows_cap * eff + rows_cap * eff + rows_cap * eff + rows_cap * h
+        + rows_cap + t * topk + rows_cap + n_expert * 3 + t * topk
+        + t * h + t + t * sff + t * sff + t * sff + t * h
+        + t * emb_w + t * wide + hc * t * h + hc * t * h + hc * t * h + t * h + hc * t * h + hc * t * h
 }
 
 /// The gathered PLE embedding width, from the config's own
@@ -2233,6 +3078,476 @@ mod tests {
             "G2 Q4_K_M teacher-forced: positions {total} argmax agree {agree}/{total} max logit diff {max_diff:.4e} mean logit diff {mean_diff:.4e}"
         );
         assert_eq!(agree, total, "argmax must agree at every teacher-forced position");
+        assert!(max_diff < 5e-2, "max logit diff {max_diff} over the 5e-2 G2 bar");
+    }
+
+    /// Stage 7 fixture differential: the batched prefill path
+    /// must leave the model in the same state as the per-token
+    /// graph — checked by comparing the next-token logits after
+    /// every prefix of the fixture trace, across chunk caps that
+    /// force multi-chunk and remainder paths. The chunk counter
+    /// proves the batched path actually ran (a silent fallback
+    /// would pass vacuously).
+    /// Stage 7 kernel unit gate: every new batched Q4X op against
+    /// a host f32 reference of the single-step semantics, on
+    /// deterministic pseudo-random data. Layouts are the ones the
+    /// ops document (stream-major residual/PLE families,
+    /// position-major rows elsewhere).
+    #[test]
+    fn stage7_batched_ops_match_host_reference() {
+        use crate::core::KvFmt;
+        std::env::set_var("GEMMA_ARENA_PRIVATE", "0");
+        let mut rt = Runtime::new().expect("metal runtime");
+        rt.begin_model(1_000_000, 8_000_000).expect("begin model");
+        rt.begin_state(1_000_000);
+        let kv = KvState { buf: None, k_off: Vec::new(), v_off: Vec::new(), cap: 0, layers: 0, dead: false, kv_fmt: KvFmt::F32 };
+        let mut seed = 0x2545_0011u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / 16_777_216.0) - 0.5
+        };
+        let run = |rt: &mut Runtime, ops: &[Op], pos: usize| {
+            assert!(rt.submit_encoder(|r, enc| {
+                for op in ops {
+                    r.encode_op(enc, op, &kv, pos);
+                }
+            }));
+        };
+        let check = |name: &str, got: &[f32], want: &[f32]| {
+            assert_eq!(got.len(), want.len(), "{name}: length");
+            let mut md = 0f32;
+            for (a, b) in got.iter().zip(want.iter()) {
+                md = md.max((a - b).abs());
+            }
+            assert!(md < 2e-5, "{name}: max diff {md}");
+        };
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        let sigm = |v: f32| 1.0 / (1.0 + (-v).exp());
+
+        let (h, hc, lr, t) = (8usize, 2usize, 4usize, 3usize);
+        let wide = h * hc;
+
+        // StreamEmbedXB + StreamTranspose
+        let emb: Vec<f32> = (0..t * h).map(|_| rnd()).collect();
+        let a_emb = rt.act_alloc((t * h * 4) as u64);
+        let a_res = rt.act_alloc((hc * t * h * 4) as u64);
+        rt.write_act(a_emb, &emb);
+        run(&mut rt, &[Op::StreamEmbedXB { emb: a_emb, res: a_res, hidden: h as u32, streams: hc as u32, rows: t as u32 }], 0);
+        let mut want = vec![0f32; hc * t * h];
+        for s in 0..hc {
+            for j in 0..t {
+                for c in 0..h {
+                    want[(s * t + j) * h + c] = emb[j * h + c];
+                }
+            }
+        }
+        check("stream_embed_b", rt.act_slice(a_res, hc * t * h), &want);
+        let x: Vec<f32> = (0..t * wide).map(|_| rnd()).collect();
+        let a_x = rt.act_alloc((t * wide * 4) as u64);
+        let a_y = rt.act_alloc((hc * t * h * 4) as u64);
+        rt.write_act(a_x, &x);
+        run(&mut rt, &[Op::StreamTranspose { x: a_x, y: a_y, hidden: h as u32, streams: hc as u32, rows: t as u32 }], 0);
+        let mut want = vec![0f32; hc * t * h];
+        for s in 0..hc {
+            for j in 0..t {
+                for c in 0..h {
+                    want[(s * t + j) * h + c] = x[(j * hc + s) * h + c];
+                }
+            }
+        }
+        check("stream_transpose", rt.act_slice(a_y, hc * t * h), &want);
+        // StreamTransposePm: stream-major -> position-major.
+        let a_pm = rt.act_alloc((t * wide * 4) as u64);
+        run(&mut rt, &[Op::StreamTransposePm { x: a_y, y: a_pm, hidden: h as u32, streams: hc as u32, rows: t as u32 }], 0);
+        check("stream_transpose_pm", rt.act_slice(a_pm, t * wide), &x);
+
+        // HcMixLoB (with inject)
+        let li: Vec<f32> = (0..t * (lr + hc)).map(|_| rnd()).collect();
+        let a_li = rt.act_alloc((t * (lr + hc) * 4) as u64);
+        let a_lo = rt.act_alloc((t * lr * 4) as u64);
+        let a_inj = rt.act_alloc((t * hc * 4) as u64);
+        rt.write_act(a_li, &li);
+        run(&mut rt, &[Op::HcMixLoB { li: a_li, lo: a_lo, inject: Some(a_inj), low_rank: lr as u32, streams: hc as u32, rows: t as u32 }], 0);
+        let mut want_lo = vec![0f32; t * lr];
+        let mut want_inj = vec![0f32; t * hc];
+        for j in 0..t {
+            for i in 0..lr {
+                want_lo[j * lr + i] = silu(li[j * (lr + hc) + i] / hc as f32);
+            }
+            for s in 0..hc {
+                want_inj[j * hc + s] = li[j * (lr + hc) + lr + s] / hc as f32;
+            }
+        }
+        check("hc_lo_b lo", rt.act_slice(a_lo, t * lr), &want_lo);
+        check("hc_lo_b inj", rt.act_slice(a_inj, t * hc), &want_inj);
+
+        // HcMixMeanB
+        let xn: Vec<f32> = (0..hc * t * h).map(|_| rnd()).collect();
+        let gate: Vec<f32> = (0..t * wide).map(|_| rnd()).collect();
+        let a_xn = rt.act_alloc((hc * t * h * 4) as u64);
+        let a_gate = rt.act_alloc((t * wide * 4) as u64);
+        let a_cur = rt.act_alloc((t * h * 4) as u64);
+        rt.write_act(a_xn, &xn);
+        rt.write_act(a_gate, &gate);
+        run(&mut rt, &[Op::HcMixMeanB { xn: a_xn, gate: a_gate, out: a_cur, hidden: h as u32, streams: hc as u32, rows: t as u32 }], 0);
+        let mut want = vec![0f32; t * h];
+        for j in 0..t {
+            for c in 0..h {
+                let mut acc = 0f32;
+                for s in 0..hc {
+                    acc += xn[(s * t + j) * h + c] * sigm(gate[(j * hc + s) * h + c]);
+                }
+                want[j * h + c] = acc / hc as f32;
+            }
+        }
+        check("hc_mean_b", rt.act_slice(a_cur, t * h), &want);
+
+        // HcCombineB
+        let res0: Vec<f32> = (0..hc * t * h).map(|_| rnd()).collect();
+        let out: Vec<f32> = (0..t * h).map(|_| rnd()).collect();
+        let a_res2 = rt.act_alloc((hc * t * h * 4) as u64);
+        let a_out = rt.act_alloc((t * h * 4) as u64);
+        rt.write_act(a_res2, &res0);
+        rt.write_act(a_out, &out);
+        run(&mut rt, &[Op::HcCombineB { res: a_res2, out: a_out, inject: a_inj, hidden: h as u32, streams: hc as u32, rows: t as u32 }], 0);
+        let mut want = res0.clone();
+        for s in 0..hc {
+            for j in 0..t {
+                for c in 0..h {
+                    want[(s * t + j) * h + c] += out[j * h + c] * 2.0 * sigm(want_inj[j * hc + s]);
+                }
+            }
+        }
+        check("hc_combine_b", rt.act_slice(a_res2, hc * t * h), &want);
+
+        // PleGateB
+        let key: Vec<f32> = (0..hc * t * h).map(|_| rnd()).collect();
+        let val: Vec<f32> = (0..t * h).map(|_| rnd()).collect();
+        let a_key = rt.act_alloc((hc * t * h * 4) as u64);
+        let a_qry = rt.act_alloc((hc * t * h * 4) as u64);
+        let a_val = rt.act_alloc((t * h * 4) as u64);
+        let a_gtd = rt.act_alloc((hc * t * h * 4) as u64);
+        rt.write_act(a_key, &key);
+        rt.write_act(a_qry, &xn);
+        rt.write_act(a_val, &val);
+        run(&mut rt, &[Op::PleGateB { key: a_key, query: a_qry, value: a_val, gated: a_gtd, hidden: h as u32, streams: hc as u32, rows: t as u32 }], 0);
+        let mut want = vec![0f32; hc * t * h];
+        for s in 0..hc {
+            for j in 0..t {
+                let base = (s * t + j) * h;
+                let mut dot = 0f32;
+                for i in 0..h {
+                    dot += key[base + i] * xn[base + i];
+                }
+                let sc = dot / (h as f32).sqrt();
+                let g = sigm(sc.signum() * sc.abs().max(1e-6).sqrt());
+                for i in 0..h {
+                    want[base + i] = val[j * h + i] * g;
+                }
+            }
+        }
+        check("ple_gate_b", rt.act_slice(a_gtd, hc * t * h), &want);
+
+        // PleConvB over two chunks (state carries between them)
+        let (kern, dil) = (4usize, 3usize);
+        let hist = (kern - 1) * dil;
+        let ch = wide;
+        let cw: Vec<f32> = (0..ch * kern).map(|_| rnd()).collect();
+        let cw_bytes: Vec<u8> = cw.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cw_ref = rt.stage(&cw_bytes, Fmt::F32, ch as u64, kern as u64);
+        let a_nm = rt.act_alloc((hc * t * h * 4) as u64);
+        let a_gt = rt.act_alloc((hc * t * h * 4) as u64);
+        let mut state = vec![0f32; hist * ch];
+        for chunk_rows in [3usize, 2] {
+            let a_rs = rt.act_alloc((hc * chunk_rows * h * 4) as u64);
+            let nm: Vec<f32> = (0..hc * chunk_rows * h).map(|_| rnd()).collect();
+            let gt: Vec<f32> = (0..hc * chunk_rows * h).map(|_| rnd()).collect();
+            let mut res_host = vec![0f32; hc * chunk_rows * h];
+            rt.write_act(a_nm, &nm);
+            rt.write_act(a_gt, &gt);
+            rt.write_act(a_rs, &res_host);
+            run(&mut rt, &[Op::PleConvB {
+                normed: a_nm, gated: a_gt, res: a_rs, state_off: 0, conv_w: cw_ref,
+                channels: ch as u32, kernel: kern as u32, dilation: dil as u32,
+                hidden: h as u32, rows: chunk_rows as u32,
+            }], 0);
+            // host simulation
+            for j in 0..chunk_rows {
+                for c in 0..ch {
+                    let s = c / h;
+                    let col = c % h;
+                    let ni = (s * chunk_rows + j) * h + col;
+                    let mut acc = 0f32;
+                    for k in 0..kern {
+                        let lag = (kern - 1 - k) * dil;
+                        let srcv = if lag == 0 {
+                            nm[ni]
+                        } else if j >= lag {
+                            nm[(s * chunk_rows + (j - lag)) * h + col]
+                        } else {
+                            state[(hist + j - lag) * ch + c]
+                        };
+                        acc += cw[c * kern + k] * srcv;
+                    }
+                    res_host[ni] += gt[ni] + silu(acc);
+                }
+            }
+            let mut new_state = state.clone();
+            for pl in 0..hist {
+                let back = hist - pl;
+                for c in 0..ch {
+                    let s = c / h;
+                    let col = c % h;
+                    new_state[pl * ch + c] = if back <= chunk_rows {
+                        nm[(s * chunk_rows + (chunk_rows - back)) * h + col]
+                    } else {
+                        state[(pl + chunk_rows) * ch + c]
+                    };
+                }
+            }
+            state = new_state;
+            check("ple_conv_b res", rt.act_slice(a_rs, hc * chunk_rows * h), &res_host);
+            let mut got_state = vec![0f32; hist * ch];
+            rt.read_state(0, &mut got_state);
+            check("ple_conv_b state", &got_state, &state);
+        }
+
+        // NormRopeB (pos0 = 5 via the encode position)
+        let (heads, n, rd) = (2usize, 8usize, 4usize);
+        let xq: Vec<f32> = (0..t * heads * n).map(|_| rnd()).collect();
+        let gw: Vec<f32> = (0..n).map(|_| rnd()).collect();
+        let fr: Vec<f32> = (0..rd / 2).map(|_| rnd()).collect();
+        let gw_bytes: Vec<u8> = gw.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fr_bytes: Vec<u8> = fr.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let gw_ref = rt.stage(&gw_bytes, Fmt::F32, 1, n as u64);
+        let fr_ref = rt.stage(&fr_bytes, Fmt::F32, 1, (rd / 2) as u64);
+        let a_qi = rt.act_alloc((t * heads * n * 4) as u64);
+        rt.write_act(a_qi, &xq);
+        run(&mut rt, &[Op::NormRopeB { x: a_qi, w: gw_ref, fr: fr_ref, heads: heads as u32, n: n as u32, rope_dim: rd as u32, eps: 1e-6, rows: t as u32 }], 5);
+        let mut want = xq.clone();
+        for j in 0..t {
+            for hd_i in 0..heads {
+                let base = (j * heads + hd_i) * n;
+                let mut ss = 0f32;
+                for i in 0..n {
+                    ss += want[base + i] * want[base + i];
+                }
+                let inv = 1.0 / (ss / n as f32 + 1e-6).sqrt();
+                for i in 0..n {
+                    want[base + i] *= inv * gw[i];
+                }
+                for i in 0..rd / 2 {
+                    let ang = (5 + j) as f32 * fr[i];
+                    let (sn, cs) = (ang.sin(), ang.cos());
+                    let (a0, b0) = (want[base + i], want[base + i + rd / 2]);
+                    want[base + i] = a0 * cs - b0 * sn;
+                    want[base + i + rd / 2] = a0 * sn + b0 * cs;
+                }
+            }
+        }
+        check("norm_rope_b", rt.act_slice(a_qi, t * heads * n), &want);
+
+        // ScaleRows
+        let xs: Vec<f32> = (0..t * h).map(|_| rnd()).collect();
+        let fs: Vec<f32> = (0..t).map(|_| rnd()).collect();
+        let a_xs = rt.act_alloc((t * h * 4) as u64);
+        let a_fs = rt.act_alloc((t * 4) as u64);
+        rt.write_act(a_xs, &xs);
+        rt.write_act(a_fs, &fs);
+        run(&mut rt, &[Op::ScaleRows { x: a_xs, f: a_fs, n: h, rows: t }], 0);
+        let mut want = xs.clone();
+        for j in 0..t {
+            for i in 0..h {
+                want[j * h + i] *= fs[j];
+            }
+        }
+        check("scale_rows", rt.act_slice(a_xs, t * h), &want);
+    }
+
+    /// Stage 7 attention gate: Op::AttnB (batched, attn_g_b)
+    /// against decode's per-position Op::Attn (prep: None) over
+    /// one shared KV arena written by HeadPrepX at each position.
+    #[test]
+    fn stage7_attn_b_matches_decode_attn() {
+        use crate::core::KvFmt;
+        // The bare-runtime staging path needs a Shared weight
+        // arena (model loads stage before any submit; this unit
+        // test stages small tensors directly).
+        std::env::set_var("GEMMA_ARENA_PRIVATE", "0");
+        let mut rt = Runtime::new().expect("metal runtime");
+        rt.begin_model(1_000_000, 8_000_000).expect("begin model");
+        let (heads, kvh, hd, rd, t, cap) = (2usize, 1usize, 8usize, 4usize, 3usize, 8usize);
+        let qdim = heads * hd;
+        let kvdim = kvh * hd;
+        let region = crate::core::align256((cap * kvdim * 4) as u64);
+        let kv_buf = rt.alloc_kv(region * 2).expect("kv buffer");
+        let kv = KvState { buf: Some(kv_buf), k_off: vec![0], v_off: vec![region], cap, layers: 1, dead: false, kv_fmt: KvFmt::F32 };
+        let mut seed = 0x7777_1111u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / 16_777_216.0) - 0.5
+        };
+        let qn: Vec<f32> = (0..hd).map(|i| 1.0 + 0.01 * i as f32).collect();
+        let kn: Vec<f32> = (0..hd).map(|i| 1.0 - 0.005 * i as f32).collect();
+        let frv: Vec<f32> = vec![0.9, 0.35];
+        let to_bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let qn_ref = rt.stage(&to_bytes(&qn), Fmt::F32, 1, hd as u64);
+        let kn_ref = rt.stage(&to_bytes(&kn), Fmt::F32, 1, hd as u64);
+        let fr_ref = rt.stage(&to_bytes(&frv), Fmt::F32, 1, (rd / 2) as u64);
+        let a_qp = rt.act_alloc((t * 2 * qdim * 4) as u64);
+        let a_q = rt.act_alloc((t * qdim * 4) as u64);
+        let a_gate = rt.act_alloc((t * qdim * 4) as u64);
+        let a_kk = rt.act_alloc((kvdim * 4) as u64);
+        let a_vv = rt.act_alloc((kvdim * 4) as u64);
+        let a_outb = rt.act_alloc((t * qdim * 4) as u64);
+        let a_out1 = rt.act_alloc((qdim * 4) as u64);
+        let qp_data: Vec<f32> = (0..t * 2 * qdim).map(|_| rnd()).collect();
+        let kk_data: Vec<f32> = (0..t * kvdim).map(|_| rnd()).collect();
+        let vv_data: Vec<f32> = (0..t * kvdim).map(|_| rnd()).collect();
+        rt.write_act(a_qp, &qp_data);
+        // HeadPrepX per position (decode's own op), filling the
+        // arena and the stacked q rows.
+        for p in 0..t {
+            rt.write_act(a_kk, &kk_data[p * kvdim..(p + 1) * kvdim]);
+            rt.write_act(a_vv, &vv_data[p * kvdim..(p + 1) * kvdim]);
+            let ok = rt.submit_encoder(|r, enc| {
+                r.encode_op(enc, &Op::HeadPrepX {
+                    qp: a_qp + (p * 2 * qdim * 4) as u64,
+                    q: a_q + (p * qdim * 4) as u64,
+                    gate: a_gate + (p * qdim * 4) as u64,
+                    kk: a_kk, vv: a_vv, layer: 0,
+                    q_norm: qn_ref, k_norm: kn_ref, fr: fr_ref,
+                    heads: heads as u32, kvh: kvh as u32, hd: hd as u32,
+                    rope_dim: rd as u32, eps: 1e-6,
+                }, &kv, p);
+            });
+            assert!(ok);
+        }
+        let scale = 1.0 / (hd as f32).sqrt();
+        let ok = rt.submit_encoder(|r, enc| {
+            r.encode_op(enc, &Op::AttnB { q: a_q, out: a_outb, layer: 0, heads, hd, kvh, scale, k: t }, &kv, 0);
+        });
+        assert!(ok);
+        let out_b = rt.act_slice(a_outb, t * qdim).to_vec();
+        for p in 0..t {
+            let ok = rt.submit_encoder(|r, enc| {
+                r.encode_op(enc, &Op::Attn {
+                    q: a_q + (p * qdim * 4) as u64, k: a_kk, v: a_vv, layer: 0, out: a_out1,
+                    heads, hd, kvh, win: 0, scale, prep: None, sinks: None,
+                }, &kv, p);
+            });
+            assert!(ok);
+            let out_1 = rt.act_slice(a_out1, qdim);
+            let mut md = 0f32;
+            for i in 0..qdim {
+                md = md.max((out_b[p * qdim + i] - out_1[i]).abs());
+            }
+            assert!(md < 1e-4, "attn_b row {p}: max diff {md}");
+        }
+    }
+
+    #[test]
+    fn prefill_fixture_matches_forward_state() {
+        let dir = fixture_dir();
+        let path = format!("{dir}/mini-qwen4exp.gguf");
+        if !std::path::Path::new(&path).exists() {
+            return;
+        }
+        let trace_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{dir}/trace.json")).expect("read trace"),
+        )
+        .expect("parse trace");
+        let tokens: Vec<u32> = trace_json["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let mut a = Qwen4MetalModel::load(std::path::Path::new(&path), 64)
+            .expect("metal model loads the fixture");
+        let mut want: Vec<Vec<f32>> = Vec::new();
+        for &tok in &tokens {
+            want.push(a.forward_token(tok).expect("forward").to_vec());
+        }
+        for cap in [3usize, 5] {
+            let mut b = Qwen4MetalModel::load(std::path::Path::new(&path), 64)
+                .expect("metal model loads the fixture");
+            b.chunk_cap = cap;
+            let mut max_diff = 0f32;
+            for p in 1..=tokens.len() {
+                b.reset();
+                b.prefill(&tokens[..p - 1]).expect("prefill");
+                let got = b.forward_token(tokens[p - 1]).expect("forward after prefill").to_vec();
+                assert_eq!(
+                    crate::sampler::argmax(&got),
+                    crate::sampler::argmax(&want[p - 1]),
+                    "cap {cap} position {}: argmax",
+                    p - 1
+                );
+                for (x, y) in got.iter().zip(want[p - 1].iter()) {
+                    max_diff = max_diff.max((x - y).abs());
+                }
+            }
+            assert!(b.prefill_chunks > 0, "cap {cap}: the batched path must actually run");
+            assert!(max_diff < 2e-3, "cap {cap}: max logit diff {max_diff} over the 2e-3 fixture bar");
+        }
+    }
+
+    /// Stage 7 real-file gate: the batched prefill must leave the
+    /// same state as decode on the real stock Q4_K_M — feed the
+    /// G2 trace's first 40 tokens through prefill(), then
+    /// teacher-force the remaining positions through
+    /// forward_token and compare against the CPU dump (the same
+    /// 5e-2 bar as metal_g2_metal_compare). Run after
+    /// metal_g2_cpu_dump:
+    ///   cargo test --release metal_g2_prefill_compare -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn metal_g2_prefill_compare() {
+        let path = g2_path();
+        let dump = std::fs::read(g2_dump_path()).expect("read cpu dump (run metal_g2_cpu_dump first)");
+        assert_eq!(&dump[0..8], b"Q4G2DMP1", "dump magic");
+        let rd_u32 = |o: usize| u32::from_le_bytes(dump[o..o + 4].try_into().unwrap());
+        let total = rd_u32(8) as usize;
+        let vocab = rd_u32(12) as usize;
+        let mut off = 16usize;
+        let mut tokens: Vec<u32> = Vec::with_capacity(total);
+        let mut want: Vec<Vec<f32>> = Vec::with_capacity(total);
+        for _ in 0..total {
+            tokens.push(rd_u32(off));
+            off += 4;
+            let mut row = Vec::with_capacity(vocab);
+            for _ in 0..vocab {
+                row.push(f32::from_le_bytes(dump[off..off + 4].try_into().unwrap()));
+                off += 4;
+            }
+            want.push(row);
+        }
+        let mut metal = Qwen4MetalModel::load(std::path::Path::new(&path), 256)
+            .expect("metal model loads Q4_K_M");
+        let split = 40usize;
+        metal.prefill(&tokens[..split]).expect("batched prefill");
+        assert!(metal.prefill_chunks > 0, "the batched path must actually run on the real file");
+        let mut max_diff = 0f64;
+        let mut agree = 0usize;
+        for i in split..total {
+            let got = metal.forward_token(tokens[i]).expect("metal forward").to_vec();
+            let w = &want[i];
+            assert_eq!(got.len(), w.len(), "position {i}: vocab width");
+            let mut md = 0f32;
+            for (x, y) in got.iter().zip(w.iter()) {
+                md = md.max((x - y).abs());
+            }
+            max_diff = max_diff.max(md as f64);
+            if crate::sampler::argmax(&got) == crate::sampler::argmax(w) {
+                agree += 1;
+            }
+        }
+        println!(
+            "G2-prefill Q4_K_M: positions {split}..{total} argmax agree {agree}/{} max logit diff {max_diff:.4e}",
+            total - split
+        );
+        assert_eq!(agree, total - split, "argmax must agree at every post-prefill position");
         assert!(max_diff < 5e-2, "max logit diff {max_diff} over the 5e-2 G2 bar");
     }
 

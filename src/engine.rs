@@ -94,6 +94,22 @@ impl Qwen4Backend {
             Qwen4Backend::Metal(m) => m.forward_token(tok),
         }
     }
+
+    /// Advance a prompt slice without producing logits. The CPU
+    /// driver feeds token by token; the Metal path uses its
+    /// batched prefill (which itself falls back to per-token
+    /// feeding outside the batched regime).
+    fn feed(&mut self, toks: &[u32]) -> Result<(), String> {
+        match self {
+            Qwen4Backend::Cpu(m) => {
+                for &t in toks {
+                    m.forward_token(t)?;
+                }
+                Ok(())
+            }
+            Qwen4Backend::Metal(m) => m.prefill(toks),
+        }
+    }
 }
 
 pub struct UnderkeelEngine {
@@ -612,12 +628,17 @@ impl UnderkeelEngine {
                 }
                 let t0 = std::time::Instant::now();
                 let mut feed_failed = false;
-                for &t in &want[lcp..] {
-                    if model.forward_token(t).is_err() {
+                match model.feed(&want[lcp..]) {
+                    Ok(()) => cached_tokens.extend_from_slice(&want[lcp..]),
+                    Err(_) => {
+                        // A failed feed can leave the recurrent
+                        // state partially advanced; drop it so the
+                        // next prompt replays from a clean state
+                        // instead of trusting the prefix cache.
+                        model.reset();
+                        cached_tokens.clear();
                         feed_failed = true;
-                        break;
                     }
-                    cached_tokens.push(t);
                 }
                 let prefill_s = t0.elapsed().as_secs_f64();
 

@@ -574,7 +574,7 @@ fn moe_batch_chunk(rem: usize) -> (usize, usize) {
 /// Rows are packed per expert in (token, slot) order: only an expert's
 /// final sub-chunk can carry a pad row and it trails the block, so
 /// assignment j of an expert always lands at block_start + j.
-fn moe_group_rows(
+pub(crate) fn moe_group_rows(
     ids_f: &[f32],
     t_n: usize,
     k: usize,
