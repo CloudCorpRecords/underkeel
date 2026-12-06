@@ -10,13 +10,13 @@
 # install directory.
 #
 # Overrides:
-#   UNDERKEEL_VERSION=0.3.0        release tag to install (default: 0.3.0)
+#   UNDERKEEL_VERSION=0.4.0        release tag to install (default: 0.4.0)
 #   UNDERKEEL_INSTALL_DIR=~/.local/bin   install location
 
 set -eu
 
 REPO="CloudCorpRecords/underkeel"
-VERSION="${UNDERKEEL_VERSION:-0.3.0}"
+VERSION="${UNDERKEEL_VERSION:-0.4.0}"
 INSTALL_DIR="${UNDERKEEL_INSTALL_DIR:-$HOME/.local/bin}"
 BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
 
