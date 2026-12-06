@@ -1000,6 +1000,17 @@ fn proj_b(
     // DIRECT_B with in-kernel hi/lo weight planes. The lo
     // accumulator is added only when the activation split is
     // also on (the wres encode writes y directly otherwise).
+    // Stage 11 lever 2 (env-gated, default off, measurement
+    // only): the plain fp16-MMA GEMM tier — the tier the
+    // exactness policy below removed from this ladder. It
+    // exists in the ladder again ONLY so the KL gate and the
+    // pp512 formal can price it on the real file; see
+    // fp16_proj_on().
+    if fp16_proj_on() && rows >= 9 {
+        if rt.encode_matvec_gemm(enc, w, x, y, inn, out, 0.0, rows) {
+            return;
+        }
+    }
     if wres3_proj_on() && rows >= 9 {
         if rt.encode_matvec_gemm_wres3(enc, &w, x, y, inn, out, 0.0, rows) {
             return;
@@ -1390,6 +1401,35 @@ fn wres_expert_on() -> bool {
     std::env::var("UNDERKEEL_Q4_WRES_EXPERT").map_or(false, |v| v == "1")
 }
 
+/// Stage 11 lever 1: the fused routing decode stage
+/// (Op::RouteMoeGrouped — RouteTopk's epilogue inside
+/// MoeGrouped's gather prologue, selection in registers).
+/// Default off until its formal beats the stage-10 decode
+/// median; the ship rule flips the default, with
+/// UNDERKEEL_Q4_ROUTEFUSE=0 as the opt-out (mirrors the
+/// wres3 ship-rule pattern).
+fn routefuse_on() -> bool {
+    std::env::var("UNDERKEEL_Q4_ROUTEFUSE").map_or(false, |v| v == "1")
+}
+
+/// Stage 11 lever 2: the plain fp16-MMA prefill tiers
+/// (DIRECT_B projection GEMM + grouped expert GEMM — the
+/// tiers the stage-7 policy removed from this arch's ladder
+/// after they read max logit diff 2.2650 on the 8-position
+/// probe). Engaged ONLY to price the exactness trade under
+/// the standing policy: the full KL gate (>= 99.9% argmax,
+/// mean KL <= 1e-4, >= 2,688 positions incl. long context)
+/// plus a pp512 formal, recorded in the stage-11 section.
+/// Default off; NOT a shipping tier unless the policy's
+/// promotion rule is met in full.
+fn fp16_proj_on() -> bool {
+    std::env::var("UNDERKEEL_Q4_FP16_PROJ").map_or(false, |v| v == "1")
+}
+
+fn fp16_expert_on() -> bool {
+    std::env::var("UNDERKEEL_Q4_FP16_EXPERT").map_or(false, |v| v == "1")
+}
+
 /// Stage 7: batched-prefill scratch, allocated once at the chunk
 /// cap (64 rows) plus the grouped-expert row bound (a chunk's
 /// assignments plus one pad row per expert bucket). All slots are
@@ -1778,7 +1818,23 @@ fn enc_chunk_b(
     // weight-residual GEMM. Probed exactly like the
     // split tier below and tried first; a declined
     // probe encodes nothing.
-    let wres3_ok = wres3_expert_on()
+    // Stage 11 lever 2 (env-gated, default off, measurement
+    // only): the plain fp16-MMA grouped expert GEMM — the
+    // other half of the tier pair the stage-7 policy removed
+    // (see fp16_expert_on()). Probed exactly like the
+    // compensated tiers below: all three pipes first, the
+    // pair encode (one shared activation transpose for gate
+    // and up) as the last conjunct.
+    let fp16_ok = fp16_expert_on()
+        && rows_used >= 9
+        && n_groups > 0
+        && rt.grouped_pipe_ready(gate_exps.fmt, eff, h, 0.0)
+        && rt.grouped_pipe_ready(up_exps.fmt, eff, h, 0.0)
+        && rt.grouped_pipe_ready(down_exps.fmt, h, eff, 0.0)
+        && rt.encode_expert_grouped_gemm_pair(
+            enc, gate_exps, up_exps, b.pgroups, b.gx, b.gg, b.gu, eff, h, n_groups, rows_used, max_cnt,
+        );
+    let wres3_ok = !fp16_ok && wres3_expert_on()
         && rows_used >= 9
         && n_groups > 0
         && matches!(gate_exps.fmt, Fmt::Q4_K | Fmt::Q6_K)
@@ -1815,7 +1871,13 @@ fn enc_chunk_b(
         && rt.encode_expert_grouped_gemm_split(
             enc, &gate_exps, b.pgroups, b.gx, b.gg, b.glo, eff, h, 0.0, n_groups, rows_used, max_cnt,
         );
-    if wres3_ok {
+    if fp16_ok {
+        rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
+        let down_ok = rt.encode_expert_grouped_gemm(
+            enc, down_exps, b.pgroups, b.gm, b.go, h, eff, 0.0, n_groups, rows_used, max_cnt,
+        );
+        debug_assert!(down_ok, "fp16 down projection declined after the gate probe passed");
+    } else if wres3_ok {
         let up_ok = rt.encode_expert_grouped_gemm_wres3(
             enc, &up_exps, b.pgroups, b.gx, b.gu, eff, h, 0.0, n_groups, rows_used, max_cnt,
         );
@@ -1864,7 +1926,7 @@ fn enc_chunk_b(
         expert_rows_b(rt, enc, kv, pos, up_exps, b.gx, b.gu, h, eff, &groups);
         rt.encode_silu_b(enc, b.gg, b.gu, b.gm, eff, rows_used);
     }
-    if !wres3_ok && !wres_ok && !split_ok {
+    if !fp16_ok && !wres3_ok && !wres_ok && !split_ok {
     match down_exps.fmt {
         Fmt::Q4_K => {
             rt.encode_q4k_indexed(enc, down_exps.off, b.peid, b.gm, b.go, h, eff, rows_used, eff as u64);
@@ -2764,39 +2826,72 @@ impl Qwen4MetalModel {
         let layer = &self.layers[il];
         let moe = &layer.moe;
         let (h, eff, sff, topk) = (cfg.hidden, cfg.expert_ff.max(1), cfg.shared_expert_ff, self.moe_desc.top_k);
-        ops.push(Op::RouteTopk {
-            logits: self.s_router,
-            cur: self.s_cur,
-            gate_inp: Some(moe.gate_inp_dev),
-            ids: self.s_rids,
-            gather_idx: self.s_ridx,
-            slotrow: self.s_rslot,
-            scales: self.s_rscales,
-            sg: self.s_rsg,
-            n_expert: cfg.expert_count as u32,
-            topk: topk as u32,
-            floor: self.moe_desc.renorm_floor,
-            hidden: h as u32,
-        });
-        ops.push(Op::MoeGrouped {
-            gate: moe.gate_exps,
-            up: moe.up_exps,
-            down: moe.down_exps,
-            x: self.s_cur,
-            ids: self.s_rids,
-            gather_idx: self.s_ridx,
-            slotrow: self.s_rslot,
-            scales: self.s_rscales,
-            gx: self.s_gx,
-            gg: self.s_gg,
-            gu: self.s_gu,
-            gm: self.s_gm,
-            go: self.s_go,
-            out: self.s_moe,
-            hidden: h as u32,
-            eff: eff as u32,
-            topk: topk as u32,
-        });
+        // Stage 11 lever 1: with the register-form routing
+        // admitted (n_expert <= 256 — the fused kernel's
+        // capacity), the pair collapses into the single fused
+        // op: routing computed inside the gather dispatch,
+        // the grouped tail unchanged.
+        if routefuse_on() && cfg.expert_count <= 256 {
+            ops.push(Op::RouteMoeGrouped {
+                logits: self.s_router,
+                cur: self.s_cur,
+                gate_inp: Some(moe.gate_inp_dev),
+                gate: moe.gate_exps,
+                up: moe.up_exps,
+                down: moe.down_exps,
+                x: self.s_cur,
+                ids: self.s_rids,
+                gather_idx: self.s_ridx,
+                slotrow: self.s_rslot,
+                scales: self.s_rscales,
+                sg: self.s_rsg,
+                gx: self.s_gx,
+                gg: self.s_gg,
+                gu: self.s_gu,
+                gm: self.s_gm,
+                go: self.s_go,
+                out: self.s_moe,
+                n_expert: cfg.expert_count as u32,
+                topk: topk as u32,
+                floor: self.moe_desc.renorm_floor,
+                hidden: h as u32,
+                eff: eff as u32,
+            });
+        } else {
+            ops.push(Op::RouteTopk {
+                logits: self.s_router,
+                cur: self.s_cur,
+                gate_inp: Some(moe.gate_inp_dev),
+                ids: self.s_rids,
+                gather_idx: self.s_ridx,
+                slotrow: self.s_rslot,
+                scales: self.s_rscales,
+                sg: self.s_rsg,
+                n_expert: cfg.expert_count as u32,
+                topk: topk as u32,
+                floor: self.moe_desc.renorm_floor,
+                hidden: h as u32,
+            });
+            ops.push(Op::MoeGrouped {
+                gate: moe.gate_exps,
+                up: moe.up_exps,
+                down: moe.down_exps,
+                x: self.s_cur,
+                ids: self.s_rids,
+                gather_idx: self.s_ridx,
+                slotrow: self.s_rslot,
+                scales: self.s_rscales,
+                gx: self.s_gx,
+                gg: self.s_gg,
+                gu: self.s_gu,
+                gm: self.s_gm,
+                go: self.s_go,
+                out: self.s_moe,
+                hidden: h as u32,
+                eff: eff as u32,
+                topk: topk as u32,
+            });
+        }
         if sff > 0 {
             ops.push(mv(moe.gate_sh, self.s_cur, self.s_ge, h, sff));
             ops.push(mv(moe.up_sh, self.s_cur, self.s_ue, h, sff));
@@ -3592,6 +3687,156 @@ mod tests {
         assert!(max_diff < 5e-2, "max logit diff {max_diff} over the 5e-2 G2 bar");
     }
 
+    /// Stage 11 lever 2: the standing exactness policy's KL
+    /// gate for the fp16-MMA prefill tiers on this arch,
+    /// following eval.rs's instrument shape (batched-prefill
+    /// prefix, per-token scored continuation, exact
+    /// reference): the reference pass runs the pure exact
+    /// ladder (the G2-prefill-anchored config, itself
+    /// teacher-forced against the CPU oracle at 5.1e-5 class)
+    /// and dumps per-position logits; the fp16 pass engages
+    /// the plain fp16-MMA tiers for the prefill only
+    /// (UNDERKEEL_Q4_FP16_PROJ / _EXPERT) and scores the same
+    /// continuation against the dump with eval.rs's own
+    /// kl_divergence_logits. 2,688 scored positions at
+    /// 640..3328 — spanning the 2,048 sparse budget, so
+    /// long-context positions are included. The policy bar:
+    /// >= 99.9% argmax agreement AND mean KL <= 1e-4.
+    /// Two phases in separate processes (one model resident
+    /// at a time), run explicitly:
+    ///   Q4_KL_PHASE=ref  cargo test --release metal_kl_gate -- --ignored --nocapture
+    ///   Q4_KL_PHASE=fp16 cargo test --release metal_kl_gate -- --ignored --nocapture
+    fn kl_dump_path() -> String {
+        "/tmp/qwen4-kl-ref.bin".to_string()
+    }
+
+    #[test]
+    #[ignore]
+    fn metal_kl_gate() {
+        use std::io::{BufReader, BufWriter, Read, Write};
+        let path = g2_path();
+        if !std::path::Path::new(&path).exists() {
+            println!("KL gate skipped: {path} absent");
+            return;
+        }
+        let phase = std::env::var("Q4_KL_PHASE").unwrap_or_else(|_| "ref".to_string());
+        // Geometry overrides exist for bisection only; the
+        // gate run uses the defaults (640 / 2688).
+        let prefix = std::env::var("Q4_KL_PREFIX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(640usize);
+        let scored = std::env::var("Q4_KL_SCORED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2688usize);
+        let need = prefix + scored + 1;
+        let tokenizer = crate::tokenizer::Tokenizer::from_gguf(std::path::Path::new(&path))
+            .expect("tokenizer");
+        let mut ids = tokenizer.encode(crate::eval::BUILTIN_CORPUS, true, false);
+        while ids.len() < need {
+            let more = tokenizer.encode(crate::eval::BUILTIN_CORPUS, false, false);
+            ids.extend_from_slice(&more);
+        }
+        ids.truncate(need);
+        let kv_cap = prefix + scored + 128;
+        if phase == "ref" {
+            std::env::set_var("UNDERKEEL_Q4_WRES3_PROJ", "0");
+            std::env::set_var("UNDERKEEL_Q4_FP16_PROJ", "0");
+            std::env::set_var("UNDERKEEL_Q4_FP16_EXPERT", "0");
+            let mut model = Qwen4MetalModel::load(std::path::Path::new(&path), kv_cap)
+                .expect("metal model loads Q4_K_M");
+            model.prefill(&ids[..prefix]).expect("reference prefill");
+            let first = model.forward_token(ids[prefix]).expect("reference step").to_vec();
+            let vocab = first.len();
+            let f = std::fs::File::create(kl_dump_path()).expect("create kl dump");
+            let mut w = BufWriter::new(f);
+            w.write_all(b"Q4KLDMP1").unwrap();
+            w.write_all(&(scored as u32).to_le_bytes()).unwrap();
+            w.write_all(&(prefix as u32).to_le_bytes()).unwrap();
+            w.write_all(&(vocab as u32).to_le_bytes()).unwrap();
+            for t in &ids {
+                w.write_all(&t.to_le_bytes()).unwrap();
+            }
+            for v in &first {
+                w.write_all(&v.to_le_bytes()).unwrap();
+            }
+            for i in 1..scored {
+                let logits = model.forward_token(ids[prefix + i]).expect("reference step");
+                for v in logits {
+                    w.write_all(&v.to_le_bytes()).unwrap();
+                }
+            }
+            w.flush().unwrap();
+            println!("KL reference dump: {scored} positions, vocab {vocab}, prefix {prefix}");
+        } else {
+            std::env::set_var("UNDERKEEL_Q4_WRES3_PROJ", "0");
+            std::env::set_var("UNDERKEEL_Q4_FP16_PROJ", "1");
+            std::env::set_var("UNDERKEEL_Q4_FP16_EXPERT", "1");
+            let f = std::fs::File::open(kl_dump_path())
+                .expect("open kl reference dump (run Q4_KL_PHASE=ref first)");
+            let mut r = BufReader::new(f);
+            let mut hdr = [0u8; 20];
+            r.read_exact(&mut hdr).expect("read kl header");
+            assert_eq!(&hdr[0..8], b"Q4KLDMP1", "kl dump magic");
+            let rd = |o: usize| u32::from_le_bytes(hdr[o..o + 4].try_into().unwrap()) as usize;
+            let (d_scored, d_prefix, vocab) = (rd(8), rd(12), rd(16));
+            assert_eq!((d_scored, d_prefix), (scored, prefix), "dump geometry");
+            let mut idb = vec![0u8; need * 4];
+            r.read_exact(&mut idb).expect("read kl tokens");
+            let dids: Vec<u32> = idb
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(dids, ids, "token sequence matches the reference pass");
+            let mut model = Qwen4MetalModel::load(std::path::Path::new(&path), kv_cap)
+                .expect("metal model loads Q4_K_M");
+            model.prefill(&dids[..prefix]).expect("fp16 prefill");
+            let mut row = vec![0u8; vocab * 4];
+            let mut kl_sum = 0.0f64;
+            let mut kl_max = 0.0f64;
+            let mut agree = 0usize;
+            let mut max_ld = 0.0f32;
+            for i in 0..scored {
+                let got = model.forward_token(dids[prefix + i]).expect("fp16 step").to_vec();
+                r.read_exact(&mut row).expect("read reference row");
+                let want: Vec<f32> = row
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let (kl, ok, md) = crate::eval::kl_divergence_logits(&want, &got);
+                kl_sum += kl;
+                if kl > kl_max {
+                    kl_max = kl;
+                }
+                if ok {
+                    agree += 1;
+                }
+                if md > max_ld {
+                    max_ld = md;
+                }
+                if (i + 1) % 512 == 0 {
+                    println!(
+                        "KL fp16: {}/{} positions, mean KL so far {:.6e}, argmax agree {}",
+                        i + 1,
+                        scored,
+                        kl_sum / (i + 1) as f64,
+                        agree
+                    );
+                }
+            }
+            let mean_kl = kl_sum / scored as f64;
+            let agree_pct = 100.0 * agree as f64 / scored as f64;
+            let pass = agree_pct >= 99.9 && mean_kl <= 1e-4;
+            println!(
+                "KL-GATE fp16-prefill tiers: positions {scored} (prefix {prefix}, span {}..{}) argmax agree {agree}/{scored} ({agree_pct:.3}%) mean KL {mean_kl:.6e} max KL {kl_max:.6e} max logit diff {max_ld:.4e} — policy bar >=99.9% argmax AND mean KL <=1e-4: {}",
+                prefix,
+                prefix + scored,
+                if pass { "PASS" } else { "FAIL" }
+            );
+        }
+    }
+
     /// Stage 7 fixture differential: the batched prefill path
     /// must leave the model in the same state as the per-token
     /// graph — checked by comparing the next-token logits after
@@ -3671,6 +3916,118 @@ mod tests {
         }
         let sg_dev = rt.act_slice(a_sg, 1)[0];
         assert!((sg_dev - sg).abs() < 1e-6, "sg {sg_dev} vs {sg}");
+    }
+
+    /// Stage 11 lever 1 unit gate: Op::RouteMoeGrouped's
+    /// register-form routing against the Keel CPU epilogues,
+    /// at the register form's full capacity (256 experts,
+    /// topk 8), with exact ties at the top placed to cross
+    /// lanes (indices 5 / 38) and to repeat within one lane
+    /// (5 / 69): selection must be IDENTICAL to the CPU
+    /// epilogues' total order, weights and the shared gate
+    /// within 1e-6 (the stage-8 standard for device routing),
+    /// the gather output the broadcast source row, and the
+    /// grouped tail live (zero-weight stacks -> exact zero
+    /// output through the real indexed kernels).
+    #[test]
+    fn stage11_gather_routed_matches_keel_epilogues() {
+        use crate::core::KvFmt;
+        std::env::set_var("GEMMA_ARENA_PRIVATE", "0");
+        let mut rt = Runtime::new().expect("metal runtime");
+        rt.begin_model(40_000_000, 8_000_000).expect("begin model");
+        rt.begin_state(1_000_000);
+        let kv = KvState { buf: None, k_off: Vec::new(), v_off: Vec::new(), cap: 0, layers: 0, dead: false, kv_fmt: KvFmt::F32 };
+        let (n_expert, topk, hidden, eff) = (256usize, 8usize, 256usize, 256usize);
+        let floor = 1.0f32 / 16384.0;
+        // One Q4_K block template: d = 1.0 (f16 LE 0x3C00),
+        // dmin = 0, zero scales and nibbles -> every
+        // dequantized weight is exactly 0.
+        let mut block = vec![0u8; 144];
+        block[0] = 0x00;
+        block[1] = 0x3C;
+        let stack_bytes = block.repeat(n_expert * eff * (hidden / 256));
+        let gate_ref = rt.stage(&stack_bytes, Fmt::Q4_K, (n_expert * eff) as u64, hidden as u64);
+        let up_ref = rt.stage(&stack_bytes, Fmt::Q4_K, (n_expert * eff) as u64, hidden as u64);
+        let down_ref = rt.stage(&stack_bytes, Fmt::Q4_K, (n_expert * hidden) as u64, eff as u64);
+        let mut logits: Vec<f32> =
+            (0..n_expert).map(|i| (((i * 37) % 23) as f32) * 0.17 - 1.9).collect();
+        logits[5] = 2.5;
+        logits[38] = 2.5;
+        logits[69] = 2.5;
+        let cur: Vec<f32> = (0..hidden).map(|i| ((i * 13 % 7) as f32) * 0.11 - 0.3).collect();
+        let gate_inp: Vec<f32> = (0..hidden).map(|i| 0.07 - ((i * 7 % 5) as f32) * 0.03).collect();
+        let gi_bytes: Vec<u8> = gate_inp.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let gi_ref = rt.stage(&gi_bytes, Fmt::F32, 1, hidden as u64);
+        rt.finish_staging();
+        let a_logits = rt.act_alloc((n_expert * 4) as u64);
+        let a_cur = rt.act_alloc((hidden * 4) as u64);
+        let a_ids = rt.act_alloc((topk * 4) as u64);
+        let a_gidx = rt.act_alloc((topk * 4) as u64);
+        let a_slot = rt.act_alloc((topk * 4) as u64);
+        let a_scales = rt.act_alloc((topk * 4) as u64);
+        let a_sg = rt.act_alloc(4);
+        let a_gx = rt.act_alloc((topk * hidden * 4) as u64);
+        let a_gg = rt.act_alloc((topk * eff * 4) as u64);
+        let a_gu = rt.act_alloc((topk * eff * 4) as u64);
+        let a_gm = rt.act_alloc((topk * eff * 4) as u64);
+        let a_go = rt.act_alloc((topk * hidden * 4) as u64);
+        let a_out = rt.act_alloc((hidden * 4) as u64);
+        rt.write_act(a_logits, &logits);
+        rt.write_act(a_cur, &cur);
+        let op = Op::RouteMoeGrouped {
+            logits: a_logits,
+            cur: a_cur,
+            gate_inp: Some(gi_ref),
+            gate: gate_ref,
+            up: up_ref,
+            down: down_ref,
+            x: a_cur,
+            ids: a_ids,
+            gather_idx: a_gidx,
+            slotrow: a_slot,
+            scales: a_scales,
+            sg: a_sg,
+            gx: a_gx,
+            gg: a_gg,
+            gu: a_gu,
+            gm: a_gm,
+            go: a_go,
+            out: a_out,
+            n_expert: n_expert as u32,
+            topk: topk as u32,
+            floor,
+            hidden: hidden as u32,
+            eff: eff as u32,
+        };
+        assert!(rt.submit_encoder(|r, enc| {
+            r.encode_op(enc, &op, &kv, 0);
+        }));
+        let probs = keel::softmax_all(&logits).expect("softmax");
+        let (sel, weights) =
+            keel::topk_renorm(&probs, topk, floor).expect("topk");
+        let sg = keel::shared_gate_epilogue(&gate_inp, &cur).expect("sg");
+        let ids: Vec<u32> =
+            rt.act_slice(a_ids, topk).iter().map(|v| v.to_bits()).collect();
+        assert_eq!(ids, sel.iter().map(|&e| e as u32).collect::<Vec<_>>(), "selection");
+        assert_eq!(ids[..3], [5, 38, 69], "ties resolve to the lower index first");
+        let gidx: Vec<u32> =
+            rt.act_slice(a_gidx, topk).iter().map(|v| v.to_bits()).collect();
+        assert_eq!(gidx, vec![0; topk], "gather indices");
+        let slot: Vec<u32> =
+            rt.act_slice(a_slot, topk).iter().map(|v| v.to_bits()).collect();
+        assert_eq!(slot, (0..topk as u32).collect::<Vec<_>>(), "slot rows");
+        let scales = rt.act_slice(a_scales, topk).to_vec();
+        for (a, b) in scales.iter().zip(weights.iter()) {
+            assert!((a - b).abs() < 1e-6, "weight {a} vs {b}");
+        }
+        let sg_dev = rt.act_slice(a_sg, 1)[0];
+        assert!((sg_dev - sg).abs() < 1e-6, "sg {sg_dev} vs {sg}");
+        let gx = rt.act_slice(a_gx, topk * hidden).to_vec();
+        for s in 0..topk {
+            assert_eq!(&gx[s * hidden..(s + 1) * hidden], &cur[..], "gathered row {s}");
+        }
+        let out = rt.act_slice(a_out, hidden).to_vec();
+        assert!(out.iter().all(|&v| v == 0.0), "zero-weight stacks give exact zero output");
     }
 
     #[test]

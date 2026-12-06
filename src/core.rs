@@ -743,6 +743,45 @@ pub enum Op {
         eff: u32,
         topk: u32,
     },
+    /// Q4-D stage 11: the fused decode MoE stage — RouteTopk's
+    /// epilogue folded into MoeGrouped's prologue. One dispatch
+    /// (q4x_gather_routed) computes the routing selection in
+    /// registers (threadgroup 0's simdgroup 0; butterfly merge
+    /// of per-lane sorted lists over the CPU sort's total
+    /// order — the same selection RouteTopk's tournament
+    /// produces) and writes ids / gather indices / slot rows /
+    /// renorm weights / the shared-gate scalar for the grouped
+    /// tail, which then runs MoeGrouped's kernels unchanged
+    /// (indexed gate+up, indexed down, weighted combine).
+    /// Admitted by the host only for n_expert <= 256 (the
+    /// register form's capacity: 32 lanes x 8 candidates) and
+    /// topk <= 8; wider routers keep the RouteTopk +
+    /// MoeGrouped pair.
+    RouteMoeGrouped {
+        logits: Act,
+        cur: Act,
+        gate_inp: Option<TensorRef>,
+        gate: TensorRef,
+        up: TensorRef,
+        down: TensorRef,
+        x: Act,
+        ids: Act,
+        gather_idx: Act,
+        slotrow: Act,
+        scales: Act,
+        sg: Act,
+        gx: Act,
+        gg: Act,
+        gu: Act,
+        gm: Act,
+        go: Act,
+        out: Act,
+        n_expert: u32,
+        topk: u32,
+        floor: f32,
+        hidden: u32,
+        eff: u32,
+    },
     /// HC mix low-rank epilogue: lo[i] = silu(li[i] / streams) for
     /// i < low_rank; inject[s] = li[low_rank + s] / streams when the
     /// module scatters (inject present).
@@ -3169,6 +3208,126 @@ kernel void q4x_route_topk(device const float* logits [[buffer(0)]],
             sg[0] = g;
         }
     } else if (tid == 0u) {
+        sg[0] = 0.0f;
+    }
+}
+
+// Q4-D stage 11: fused routing + gather — Op::RouteTopk's
+// epilogue folded into Op::MoeGrouped's prologue (the gather
+// dispatch). The copy is the decode gather at batch 1: the
+// routing semantics fix gather_idx to zero (the single source
+// row), so y[slot * hidden + c] = x[c]. Threadgroup 0's
+// simdgroup 0 additionally computes the routing selection in
+// REGISTERS: each lane loads 8 strided logits, keeps them as a
+// sorted list (value descending, ties to the lower index —
+// the CPU sort's total order), and a 5-round butterfly merge
+// (simd_shuffle exchanges, merge-top-8 is associative and
+// commutative under the total order) leaves every lane
+// holding the global top-8. Lane 0 writes ids / gather_idx /
+// slotrow / scales; the shared-gate dot is a simd reduction
+// over the same simdgroup. No threadgroup barriers anywhere:
+// the selection never leaves the simdgroup, and the routing
+// buffers are read only by LATER dispatches (the grouped
+// tail), so no in-kernel visibility is needed. The softmax
+// denominator is a simd_sum tree — a different summation
+// order than q4x_route_topk's, perturbing weights at the
+// ~1e-7 level, the same class stage 8 accepted for the
+// tournament kernel against the CPU epilogues; the renorm
+// sum still accumulates sequentially in selection order.
+// Register capacity bounds admission: 32 lanes x 8
+// candidates = n_expert <= 256, topk <= 8 (host-enforced).
+kernel void q4x_gather_routed(device const float* x [[buffer(0)]],
+                              device float* y [[buffer(1)]],
+                              device const float* logits [[buffer(2)]],
+                              device const float* cur [[buffer(3)]],
+                              device const float* gate_inp [[buffer(4)]],
+                              device uint* ids [[buffer(5)]],
+                              device uint* gather_idx [[buffer(6)]],
+                              device uint* slotrow [[buffer(7)]],
+                              device float* scales [[buffer(8)]],
+                              device float* sg [[buffer(9)]],
+                              constant Q4xRouteP& p [[buffer(10)]],
+                              uint tid [[thread_position_in_grid]],
+                              uint tg [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sgid [[simdgroup_index_in_threadgroup]])
+{
+    const uint total = p.topk * p.hidden;
+    if (tid < total) {
+        y[tid] = x[tid - (tid / p.hidden) * p.hidden];
+    }
+    if (tg != 0u || sgid != 0u) return;
+    // Per-lane candidate list: 8 strided logits, sorted
+    // descending over the total order (insertion, the same
+    // form q4x_route_topk builds its per-thread lists with).
+    // Experts past n_expert are -inf sentinels with the
+    // maximal index, so they sort last and never win a real
+    // slot; their exp() is exactly 0.
+    float myv[8];
+    uint myi[8];
+    float lmax = -INFINITY;
+    for (uint j = 0u; j < 8u; j++) {
+        uint e = lane + 32u * j;
+        float v = e < p.n_expert ? logits[e] : -INFINITY;
+        myv[j] = v;
+        myi[j] = e < p.n_expert ? e : 4294967295u;
+        lmax = max(lmax, v);
+    }
+    const float gmax = simd_max(lmax);
+    float lsum = 0.0f;
+    for (uint j = 0u; j < 8u; j++) lsum += exp(myv[j] - gmax);
+    const float ssum = simd_sum(lsum);
+    for (uint a = 1u; a < 8u; a++) {
+        float v = myv[a];
+        uint id = myi[a];
+        uint b = a;
+        while (b > 0u && (myv[b - 1u] < v || (myv[b - 1u] == v && myi[b - 1u] > id))) {
+            myv[b] = myv[b - 1u];
+            myi[b] = myi[b - 1u];
+            b--;
+        }
+        myv[b] = v;
+        myi[b] = id;
+    }
+    // Butterfly merge: after the 5 rounds every lane holds
+    // the global top-8 in selection order.
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov[8];
+        uint oi[8];
+        for (uint j = 0u; j < 8u; j++) {
+            ov[j] = simd_shuffle(myv[j], lane ^ off);
+            oi[j] = simd_shuffle(myi[j], lane ^ off);
+        }
+        float mv[8];
+        uint mi[8];
+        uint ia = 0u, ib = 0u;
+        for (uint j = 0u; j < 8u; j++) {
+            bool takea = ib >= 8u || (ia < 8u && (myv[ia] > ov[ib] || (myv[ia] == ov[ib] && myi[ia] < oi[ib])));
+            if (takea) { mv[j] = myv[ia]; mi[j] = myi[ia]; ia++; }
+            else { mv[j] = ov[ib]; mi[j] = oi[ib]; ib++; }
+        }
+        for (uint j = 0u; j < 8u; j++) { myv[j] = mv[j]; myi[j] = mi[j]; }
+    }
+    if (lane == 0u) {
+        float wsum = 0.0f;
+        float pb[8];
+        for (uint j = 0u; j < p.topk; j++) {
+            float pbs = exp(myv[j] - gmax) / ssum;
+            pb[j] = pbs;
+            wsum += pbs;
+            ids[j] = myi[j];
+            gather_idx[j] = 0u;
+            slotrow[j] = j;
+        }
+        float denom = max(wsum, p.floor);
+        for (uint j = 0u; j < p.topk; j++) scales[j] = pb[j] / denom;
+    }
+    if (p.has_sg != 0u) {
+        float part = 0.0f;
+        for (uint i = lane; i < p.hidden; i += 32u) part += gate_inp[i] * cur[i];
+        part = simd_sum(part);
+        if (lane == 0u) sg[0] = 1.0f / (1.0f + exp(-part));
+    } else if (lane == 0u) {
         sg[0] = 0.0f;
     }
 }
@@ -8323,6 +8482,23 @@ fn op_access(op: &Op, pos: usize, v: &mut Vec<Acc>) -> bool {
             acc_act(v, *out, (*hidden * 4) as u64, true);
             false
         }
+        Op::RouteMoeGrouped { logits, cur, x, ids, gather_idx, slotrow, scales, sg, gx, gg, gu, gm, go, out, hidden, eff, topk, n_expert, .. } => {
+            acc_act(v, *logits, (*n_expert * 4) as u64, false);
+            acc_act(v, *cur, (*hidden * 4) as u64, false);
+            acc_act(v, *x, (*hidden * 4) as u64, false);
+            acc_act(v, *ids, (*topk * 4) as u64, true);
+            acc_act(v, *gather_idx, (*topk * 4) as u64, true);
+            acc_act(v, *slotrow, (*topk * 4) as u64, true);
+            acc_act(v, *scales, (*topk * 4) as u64, true);
+            acc_act(v, *sg, 4, true);
+            acc_act(v, *gx, (*topk * *hidden * 4) as u64, true);
+            acc_act(v, *gg, (*topk * *eff * 4) as u64, true);
+            acc_act(v, *gu, (*topk * *eff * 4) as u64, true);
+            acc_act(v, *gm, (*topk * *eff * 4) as u64, true);
+            acc_act(v, *go, (*topk * *hidden * 4) as u64, true);
+            acc_act(v, *out, (*hidden * 4) as u64, true);
+            false
+        }
         Op::Act { g, u, o, n } | Op::SiluMul { g, u, o, n } | Op::SiluMulOai { g, u, o, n } => {
             let bytes = (*n * 4) as u64;
             acc_act(v, *g, bytes, false);
@@ -10188,6 +10364,7 @@ impl Runtime {
             Op::ScaleRows { .. } => "ScaleRows".to_string(),
             Op::RouteTopk { .. } => "RouteTopk".to_string(),
             Op::MoeGrouped { .. } => "MoeGrouped".to_string(),
+            Op::RouteMoeGrouped { .. } => "RouteMoeGrouped".to_string(),
             Op::StreamEmbedX { .. } => "StreamEmbedX".to_string(),
         }
     }
@@ -15625,6 +15802,9 @@ kernel void moe_route1(
             Op::MoeGrouped { gate, up, down, x, ids, gather_idx, slotrow, scales, gx, gg, gu, gm, go, out, hidden, eff, topk } => {
                 self.enc_moe_grouped(enc, gate, up, down, *x, *ids, *gather_idx, *slotrow, *scales, *gx, *gg, *gu, *gm, *go, *out, *hidden, *eff, *topk);
             }
+            Op::RouteMoeGrouped { logits, cur, gate_inp, gate, up, down, x, ids, gather_idx, slotrow, scales, sg, gx, gg, gu, gm, go, out, n_expert, topk, floor, hidden, eff } => {
+                self.enc_route_moe_grouped(enc, gate, up, down, *logits, *cur, *gate_inp, *x, *ids, *gather_idx, *slotrow, *scales, *sg, *gx, *gg, *gu, *gm, *go, *out, *n_expert, *topk, *floor, *hidden, *eff);
+            }
             Op::HcMixLo { li, lo, inject, low_rank, streams } => {
                 self.enc_hc_lo(enc, *li, *lo, *inject, *low_rank, *streams);
             }
@@ -16132,6 +16312,34 @@ kernel void moe_route1(
     ) {
         let (hidden, eff, topk) = (hidden as usize, eff as usize, topk as usize);
         self.encode_gather_rows(enc, x, gather_idx, gx, topk, hidden);
+        self.enc_moe_grouped_tail(enc, gate, up, down, ids, slotrow, scales, gx, gg, gu, gm, go, out, hidden, eff, topk);
+    }
+
+    /// The MoeGrouped body after the gather: indexed
+    /// gate+up, indexed down, weighted combine — driven
+    /// entirely by the routing buffers (ids / slotrow /
+    /// scales), however they were produced (Op::RouteTopk's
+    /// kernel, or the fused q4x_gather_routed prologue).
+    #[allow(clippy::too_many_arguments)]
+    fn enc_moe_grouped_tail(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate: &TensorRef,
+        up: &TensorRef,
+        down: &TensorRef,
+        ids: Act,
+        slotrow: Act,
+        scales: Act,
+        gx: Act,
+        gg: Act,
+        gu: Act,
+        gm: Act,
+        go: Act,
+        out: Act,
+        hidden: usize,
+        eff: usize,
+        topk: usize,
+    ) {
         match (gate.fmt, up.fmt) {
             (Fmt::Q4_K, Fmt::Q4_K) => {
                 self.encode_q4k_dual_b(enc, gate.off, up.off, ids, gx, gm, eff, hidden, topk, hidden as u64);
@@ -16153,6 +16361,94 @@ kernel void moe_route1(
             _ => panic!("MoeGrouped: unsupported down format {:?}", down.fmt),
         }
         self.encode_bcombine(enc, go, slotrow, scales, out, hidden, topk, 1);
+    }
+
+    /// Q4-D stage 11: the fused routing + gather dispatch
+    /// (see the q4x_gather_routed kernel): MoeGrouped's
+    /// gather with RouteTopk's epilogue computed in
+    /// registers by threadgroup 0's simdgroup 0. `gate_inp`
+    /// is the shared-gate vector in the weight arena; None
+    /// writes sg = 0.
+    #[allow(clippy::too_many_arguments)]
+    fn enc_gather_routed(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        x: Act,
+        y: Act,
+        logits: Act,
+        cur: Act,
+        gate_inp: Option<TensorRef>,
+        ids: Act,
+        gather_idx: Act,
+        slotrow: Act,
+        scales: Act,
+        sg: Act,
+        n_expert: u32,
+        topk: u32,
+        floor: f32,
+        hidden: u32,
+    ) {
+        let act = self.act.as_ref().expect("act arena");
+        #[repr(C)]
+        struct P { n_expert: u32, topk: u32, floor: f32, hidden: u32, has_sg: u32 }
+        let prm = P { n_expert, topk, floor, hidden, has_sg: u32::from(gate_inp.is_some()) };
+        enc.set_compute_pipeline_state(&self.q4x_pipe("q4x_gather_routed"));
+        enc.set_buffer(0, Some(act), x);
+        enc.set_buffer(1, Some(act), y);
+        enc.set_buffer(2, Some(act), logits);
+        enc.set_buffer(3, Some(act), cur);
+        match gate_inp {
+            Some(t) => {
+                let arena = self.arena.as_ref().expect("weight arena");
+                enc.set_buffer(4, Some(arena), t.off);
+            }
+            None => enc.set_buffer(4, Some(act), 0),
+        }
+        enc.set_buffer(5, Some(act), ids);
+        enc.set_buffer(6, Some(act), gather_idx);
+        enc.set_buffer(7, Some(act), slotrow);
+        enc.set_buffer(8, Some(act), scales);
+        enc.set_buffer(9, Some(act), sg);
+        enc.set_bytes(10, std::mem::size_of::<P>() as u64, &prm as *const P as *const std::ffi::c_void);
+        enc.dispatch_threads(
+            MTLSize { width: (topk * hidden) as u64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    /// Q4-D stage 11: Op::RouteMoeGrouped — the fused
+    /// decode MoE stage: the routed gather, then the grouped
+    /// tail MoeGrouped runs after its own gather.
+    #[allow(clippy::too_many_arguments)]
+    fn enc_route_moe_grouped(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate: &TensorRef,
+        up: &TensorRef,
+        down: &TensorRef,
+        logits: Act,
+        cur: Act,
+        gate_inp: Option<TensorRef>,
+        x: Act,
+        ids: Act,
+        gather_idx: Act,
+        slotrow: Act,
+        scales: Act,
+        sg: Act,
+        gx: Act,
+        gg: Act,
+        gu: Act,
+        gm: Act,
+        go: Act,
+        out: Act,
+        n_expert: u32,
+        topk: u32,
+        floor: f32,
+        hidden: u32,
+        eff: u32,
+    ) {
+        self.enc_gather_routed(enc, x, gx, logits, cur, gate_inp, ids, gather_idx, slotrow, scales, sg, n_expert, topk, floor, hidden);
+        self.enc_moe_grouped_tail(enc, gate, up, down, ids, slotrow, scales, gx, gg, gu, gm, go, out, hidden as usize, eff as usize, topk as usize);
     }
 
     /// Q4-D stage 8: indexed Q2_K matvec pipe — the stock
