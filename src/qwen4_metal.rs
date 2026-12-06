@@ -1436,8 +1436,61 @@ fn fp16_expert_on() -> bool {
 /// row-major [rows][width] except the residual family (res/xn) and
 /// the PLE norm family, which are stream-major
 /// [streams][rows][hidden] to match the single-step layouts.
+/// Stage 12 diagnostic: zero-fill bitmask from
+/// UNDERKEEL_Q4_ZF — 1 = zero act arena + KV buffer at load,
+/// 2 = zero act arena at each prefill_chunk entry, 4 = zero
+/// act arena at each forward_token entry. Converts an
+/// uninitialized/out-of-range read of recycled arena memory
+/// into a deterministic value so the read can be localized.
+/// Stage 12 diagnostic: per-segment stream fingerprints
+/// inside prefill_chunk (Q4_DIAG_STREAM=1), and an unmerged
+/// submit pipeline (Q4_DIAG_UNMERGE=1) that splits each
+/// merged B+A submit into two waited submits.
+fn q4_diag_stream() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("Q4_DIAG_STREAM").map_or(false, |v| v != "0"))
+}
+
+fn q4_diag_unmerge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("Q4_DIAG_UNMERGE").map_or(false, |v| v != "0"))
+}
+
+fn fnv_f32(data: &[f32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &v in data {
+        for b in v.to_bits().to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+fn diag_stream(rt: &Runtime, b: &BatchScratch, t: usize, wide: usize, h: usize, n_expert: usize, tag: &str) {
+    let res = fnv_f32(rt.act_slice(b.res, t * wide));
+    let cur = fnv_f32(rt.act_slice(b.cur, t * h));
+    let moe = fnv_f32(rt.act_slice(b.moe, t * h));
+    let router = fnv_f32(rt.act_slice(b.router, t * n_expert));
+    println!("STREAM {tag} res {res:016x} cur {cur:016x} moe {moe:016x} router {router:016x}");
+}
+
+fn q4_zf() -> u32 {
+    static ZF: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ZF.get_or_init(|| {
+        std::env::var("UNDERKEEL_Q4_ZF")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 #[derive(Clone)]
 struct BatchScratch {
+    /// Grouped-expert rows the row buffers were allocated
+    /// with (t*topk + n_expert); route_rows asserts the
+    /// grouping stays within it.
+    rows_cap: usize,
     emb: Act,
     res: Act,
     xn: Act,
@@ -2440,6 +2493,15 @@ impl Qwen4MetalModel {
             });
         rt.write_act(s_inj0, &vec![0f32; hc]);
 
+        if q4_zf() & 1 != 0 {
+            rt.zero_act_all();
+            if let Some(buf) = &kv.buf {
+                unsafe {
+                    std::ptr::write_bytes(buf.contents() as *mut u8, 0, buf.length() as usize);
+                }
+            }
+        }
+
         Ok(Self {
             rt,
             cfg,
@@ -2928,6 +2990,9 @@ impl Qwen4MetalModel {
 
     /// Feed one token; returns the next-token logits.
     pub fn forward_token(&mut self, tok: u32) -> Result<&[f32], String> {
+        if q4_zf() & 4 != 0 {
+            self.rt.zero_act_all();
+        }
         if self.pos >= self.kv_cap {
             return Err(format!(
                 "qwen4exp metal: KV capacity {} reached at position {} (stage-6 graph cap)",
@@ -3137,7 +3202,18 @@ impl Qwen4MetalModel {
         let kvdim = self.cfg.kv_heads * self.cfg.head_dim;
         let eff = self.cfg.expert_ff.max(1);
         let sff = self.cfg.shared_expert_ff.max(1);
-        let rows_cap = t * self.moe_desc.top_k.max(1);
+        // Grouped-expert row bound: moe_group_rows emits the
+        // t*topk assignments PLUS one pad row per singleton
+        // expert bucket (the moe_batch_chunk (1, 2) case), so
+        // the row buffers must hold t*topk + n_expert rows.
+        // Sizing them at t*topk alone spilled the gather /
+        // dual / down kernels into the adjacent act slots --
+        // the down projection read its gm input back out of
+        // the bytes its own go output rows were overwriting,
+        // a data race that poisoned the stream from segment B
+        // of layer 0 onward (stage-12 root cause; rows_used
+        // measured 1047..1072 against a 1024 cap at t=128).
+        let rows_cap = t * self.moe_desc.top_k.max(1) + self.cfg.expert_count.max(1);
         let emb_w = hc_desc_wide_emb(&self.cfg).max(1);
         let idx_dim = self.cfg.indexer_head_dim.max(1);
         let idx_q = (self.cfg.indexer_heads * self.cfg.indexer_head_dim).max(1);
@@ -3146,6 +3222,7 @@ impl Qwen4MetalModel {
         let rt = &mut self.rt;
         let mut a = |n: usize| rt.act_alloc((n * 4) as u64);
         let batch = BatchScratch {
+            rows_cap,
             emb: a(t * h),
             res: a(hc * t * h),
             xn: a(hc * t * h),
@@ -3269,6 +3346,14 @@ let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(n_expert);
 let rows_used = crate::gguf_llm::moe_group_rows(
     &ids_f, t, topk, n_expert, b.pidx, b.pslotrow, b.peid, &self.rt, &mut groups, 0,
 );
+assert!(
+    rows_used <= b.rows_cap,
+    "qwen4exp metal: grouped rows {rows_used} exceed the batch scratch bound {}",
+    b.rows_cap
+);
+if std::env::var("Q4_DIAG_ROWS").is_ok() {
+    println!("ROWS t {t} topk {topk} rows_used {rows_used} alloc_cap {}", b.rows_cap);
+}
 let mut gf = Vec::with_capacity(groups.len() * 3);
 for &(e, r0, c) in &groups {
     gf.push(f32::from_bits(e as u32));
@@ -3297,6 +3382,9 @@ let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
         debug_assert!(t >= 2 && t <= BATCH_T);
         let start = self.pos;
         self.ensure_batch();
+        if q4_zf() & 2 != 0 {
+            self.rt.zero_act_all();
+        }
         let b = self.batch.as_ref().expect("batch scratch").clone();
         let (h, hc, lr, eps) = (self.cfg.hidden, self.cfg.hc_count, self.cfg.hc_low_rank, self.cfg.eps);
         let (nh, nkv, hd) = (self.cfg.heads, self.cfg.kv_heads, self.cfg.head_dim);
@@ -3373,6 +3461,9 @@ let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
             );
             enc_chunk_a(rt, enc, kv, pos, &ctx, &cls[0], &b, t);
         })?;
+        if q4_diag_stream() {
+            diag_stream(&self.rt, &b, t, h * hc, h, n_expert, "A00");
+        }
         self.fold_mirror_rows(0, start, t)?;
         let mut route = self.route_rows(&cls[0].moe, &b, t)?;
         for il in 1..n_layers {
@@ -3383,16 +3474,34 @@ let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
             }
             let (prev, cur) = (&cls[il - 1], &cls[il]);
             let r = &route;
-            self.submit_b(|rt, enc, kv, pos| {
-                enc_chunk_b(rt, enc, kv, pos, &ctx, prev, &b, t, r);
-                enc_chunk_a(rt, enc, kv, pos, &ctx, cur, &b, t);
-            })?;
+            if q4_diag_unmerge() {
+                self.submit_b(|rt, enc, kv, pos| {
+                    enc_chunk_b(rt, enc, kv, pos, &ctx, prev, &b, t, r);
+                })?;
+                if q4_diag_stream() {
+                    diag_stream(&self.rt, &b, t, h * hc, h, n_expert, &format!("B{:02}", il - 1));
+                }
+                self.submit_b(|rt, enc, kv, pos| {
+                    enc_chunk_a(rt, enc, kv, pos, &ctx, cur, &b, t);
+                })?;
+            } else {
+                self.submit_b(|rt, enc, kv, pos| {
+                    enc_chunk_b(rt, enc, kv, pos, &ctx, prev, &b, t, r);
+                    enc_chunk_a(rt, enc, kv, pos, &ctx, cur, &b, t);
+                })?;
+            }
+            if q4_diag_stream() {
+                diag_stream(&self.rt, &b, t, h * hc, h, n_expert, &format!("M{:02}", il));
+            }
             self.fold_mirror_rows(il, start, t)?;
             route = self.route_rows(&cur.moe, &b, t)?;
         }
         self.submit_b(|rt, enc, kv, pos| {
             enc_chunk_b(rt, enc, kv, pos, &ctx, &cls[n_layers - 1], &b, t, &route);
         })?;
+        if q4_diag_stream() {
+            diag_stream(&self.rt, &b, t, h * hc, h, n_expert, "END");
+        }
         self.pos = start + t;
         self.prefill_chunks += 1;
         Ok(())
@@ -3456,7 +3565,7 @@ let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
 /// cap BATCH_T rows, grouped-expert row bound BATCH_T * topk).
 fn batch_slot_floats(cfg: &Qwen4Config, topk: usize) -> usize {
     let t = BATCH_T;
-    let rows_cap = t * topk.max(1);
+    let rows_cap = t * topk.max(1) + cfg.expert_count.max(1);
     let (h, hc, lr) = (cfg.hidden, cfg.hc_count, cfg.hc_low_rank);
     let wide = h * hc;
     let (dd, nk, nv) = (cfg.ssm_state_size, cfg.ssm_group_count, cfg.ssm_time_step_rank);
@@ -3835,6 +3944,109 @@ mod tests {
                 if pass { "PASS" } else { "FAIL" }
             );
         }
+    }
+
+    /// Stage 12 diagnostic: fingerprint the durable state
+    /// (KV regions, recurrent/PLE state slots, host mirrors)
+    /// after a batched prefill, plus the next-token logits, so
+    /// two runs can be diffed component by component to find
+    /// where run-to-run divergence enters.
+    ///   Q4_DIAG_PREFIX=128 cargo test --release metal_state_diag -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn metal_state_diag() {
+        fn fnv(data: &[f32]) -> (u64, f64) {
+            let mut h: u64 = 0xcbf29ce484222325;
+            let mut sum = 0f64;
+            for &v in data {
+                for b in v.to_bits().to_le_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                sum += (v as f64).abs();
+            }
+            (h, sum)
+        }
+        let path = g2_path();
+        if !std::path::Path::new(&path).exists() {
+            println!("state diag skipped: {path} absent");
+            return;
+        }
+        let prefix: usize = std::env::var("Q4_DIAG_PREFIX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128);
+        let tokenizer = crate::tokenizer::Tokenizer::from_gguf(std::path::Path::new(&path))
+            .expect("tokenizer");
+        let mut ids = tokenizer.encode(crate::eval::BUILTIN_CORPUS, true, false);
+        while ids.len() < prefix + 1 {
+            let more = tokenizer.encode(crate::eval::BUILTIN_CORPUS, false, false);
+            ids.extend_from_slice(&more);
+        }
+        ids.truncate(prefix + 1);
+        let mut model = Qwen4MetalModel::load(std::path::Path::new(&path), prefix + 512)
+            .expect("metal model loads Q4_K_M");
+        model.prefill(&ids[..prefix]).expect("prefill");
+        println!("DIAG pos {} chunks {}", model.pos(), model.prefill_chunks);
+        let (h_dim, hc) = (model.cfg.hidden, model.cfg.hc_count);
+        let _ = (h_dim, hc);
+        let kv_dim = model.cfg.kv_heads * model.cfg.head_dim;
+        let buf = model.kv.buf.as_ref().expect("kv buf").clone();
+        let base = buf.contents() as *const f32;
+        for il in 0..model.layers.len() {
+            match &model.layers[il].mixer {
+                MixerDevice::Attn(a) => {
+                    let ki = a.kv_index;
+                    for (nm, off) in [("K", model.kv.k_off[ki]), ("V", model.kv.v_off[ki])] {
+                        let n = prefix * kv_dim;
+                        let data = unsafe { std::slice::from_raw_parts(base.add((off / 4) as usize), n) };
+                        let (hh, sm) = fnv(data);
+                        println!("DIAG L{il:02} KV{nm} hash {hh:016x} sumabs {sm:.6e}");
+                    }
+                    if let Some(m) = model.mirrors.get(&il) {
+                        let mut all: Vec<f32> = Vec::new();
+                        for pool in &m.pools {
+                            all.extend_from_slice(pool);
+                        }
+                        let (hh, sm) = fnv(&all);
+                        println!(
+                            "DIAG L{il:02} MIRROR pools {} raw {} hash {hh:016x} sumabs {sm:.6e}",
+                            m.pools.len(),
+                            m.raw.len()
+                        );
+                    }
+                }
+                MixerDevice::Delta(dv) => {
+                    let (dd, nk, nv) = (
+                        model.cfg.ssm_state_size,
+                        model.cfg.ssm_group_count,
+                        model.cfg.ssm_time_step_rank,
+                    );
+                    let conv_dim = (2 * nk + nv) * dd;
+                    let slot_floats =
+                        ((model.cfg.ssm_conv_kernel - 1) * conv_dim + nv * dd * dd) + 16;
+                    let mut data = vec![0f32; slot_floats];
+                    model.rt.read_state(dv.state_off, &mut data);
+                    let (hh, sm) = fnv(&data);
+                    println!("DIAG L{il:02} DELTA hash {hh:016x} sumabs {sm:.6e}");
+                }
+            }
+            if let Some(ple) = &model.layers[il].ple {
+                let ple_hist =
+                    (model.cfg.ple_conv_kernel.saturating_sub(1)) * model.cfg.ple_ngram_size;
+                let slot_floats = ple_hist * (model.cfg.hidden * model.cfg.hc_count) + 16;
+                let mut data = vec![0f32; slot_floats];
+                model.rt.read_state(ple.state_off, &mut data);
+                let (hh, sm) = fnv(&data);
+                println!("DIAG L{il:02} PLESTATE hash {hh:016x} sumabs {sm:.6e}");
+            }
+        }
+        let logits = model.forward_token(ids[prefix]).expect("scored step").to_vec();
+        let (hh, sm) = fnv(&logits);
+        println!(
+            "DIAG LOGITS hash {hh:016x} sumabs {sm:.6e} argmax {}",
+            crate::sampler::argmax(&logits)
+        );
     }
 
     /// Stage 7 fixture differential: the batched prefill path
@@ -4485,6 +4697,142 @@ mod tests {
             total - split
         );
         assert_eq!(agree, total - split, "argmax must agree at every post-prefill position");
+        assert!(max_diff < 5e-2, "max logit diff {max_diff} over the 5e-2 G2 bar");
+    }
+
+    /// Stage 12: the long-context G2 extension owed since
+    /// stage 6 -- teacher-forced Metal-vs-CPU-oracle agreement
+    /// at positions PAST the 2,048 sparse budget, on the KL
+    /// harness's corpus stream. The CPU phase runs the f32
+    /// driver over Q4_G2L_TOTAL steps (default 2112) and dumps
+    /// only the scored window (the last Q4_G2L_SCORED positions,
+    /// default 64, starting at 2048); the Metal phase prefills
+    /// to the window and compares under the standing G2 bar
+    /// (argmax at every position, max logit diff < 5e-2).
+    ///   cargo test --release metal_g2_long_cpu_dump -- --ignored --nocapture
+    ///   cargo test --release metal_g2_long_metal_compare -- --ignored --nocapture
+    fn g2l_path() -> String {
+        "/tmp/qwen4-g2long-dump.bin".to_string()
+    }
+
+    fn g2l_geometry() -> (usize, usize) {
+        let total: usize = std::env::var("Q4_G2L_TOTAL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2112);
+        let scored: usize = std::env::var("Q4_G2L_SCORED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64);
+        (total, scored)
+    }
+
+    fn g2l_ids(total: usize, path: &str) -> Vec<u32> {
+        let tokenizer = crate::tokenizer::Tokenizer::from_gguf(std::path::Path::new(path))
+            .expect("tokenizer");
+        let mut ids = tokenizer.encode(crate::eval::BUILTIN_CORPUS, true, false);
+        while ids.len() < total {
+            let more = tokenizer.encode(crate::eval::BUILTIN_CORPUS, false, false);
+            ids.extend_from_slice(&more);
+        }
+        ids.truncate(total);
+        ids
+    }
+
+    #[test]
+    #[ignore]
+    fn metal_g2_long_cpu_dump() {
+        use std::io::Write;
+        let path = g2_path();
+        if !std::path::Path::new(&path).exists() {
+            println!("G2-long dump skipped: {path} absent");
+            return;
+        }
+        let (total, scored) = g2l_geometry();
+        let start = total - scored;
+        let ids = g2l_ids(total, &path);
+        let mut cpu = crate::qwen4_fwd::Qwen4Model::load(std::path::Path::new(&path))
+            .expect("cpu driver loads Q4_K_M");
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"Q4G2LDMP");
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(start as u32).to_le_bytes());
+        out.extend_from_slice(&(scored as u32).to_le_bytes());
+        let mut vocab = 0u32;
+        for i in 0..total {
+            let logits = cpu.forward_token(ids[i]).expect("cpu forward").to_vec();
+            if i == 0 {
+                vocab = logits.len() as u32;
+            }
+            if i >= start {
+                if i == start {
+                    out.extend_from_slice(&vocab.to_le_bytes());
+                }
+                out.extend_from_slice(&ids[i].to_le_bytes());
+                for v in &logits {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            if (i + 1) % 128 == 0 {
+                println!("G2-long cpu dump: {}/{total} steps", i + 1);
+                std::io::stdout().flush().ok();
+            }
+        }
+        std::fs::write(g2l_path(), &out).expect("write g2-long dump");
+        println!("G2-long cpu dump: total {total} scored {scored} from {start}, vocab {vocab}");
+    }
+
+    #[test]
+    #[ignore]
+    fn metal_g2_long_metal_compare() {
+        let path = g2_path();
+        let dump = std::fs::read(g2l_path()).expect("read g2-long cpu dump (run metal_g2_long_cpu_dump first)");
+        assert_eq!(&dump[0..8], b"Q4G2LDMP", "g2-long dump magic");
+        let rd_u32 = |o: usize| u32::from_le_bytes(dump[o..o + 4].try_into().unwrap());
+        let (total, start, scored, vocab) =
+            (rd_u32(8) as usize, rd_u32(12) as usize, rd_u32(16) as usize, rd_u32(20) as usize);
+        let mut off = 24usize;
+        let mut tokens: Vec<u32> = Vec::with_capacity(scored);
+        let mut want: Vec<Vec<f32>> = Vec::with_capacity(scored);
+        for _ in 0..scored {
+            tokens.push(rd_u32(off));
+            off += 4;
+            let mut row = Vec::with_capacity(vocab);
+            for _ in 0..vocab {
+                row.push(f32::from_le_bytes(dump[off..off + 4].try_into().unwrap()));
+                off += 4;
+            }
+            want.push(row);
+        }
+        let ids = g2l_ids(total, &path);
+        assert_eq!(tokens, ids[start..total], "dump tokens match the corpus stream");
+        let mut metal = Qwen4MetalModel::load(std::path::Path::new(&path), total + 128)
+            .expect("metal model loads Q4_K_M");
+        metal.prefill(&ids[..start]).expect("batched prefill to the window");
+        assert!(metal.prefill_chunks > 0, "the batched path must actually run");
+        let mut max_diff = 0f64;
+        let mut mean_diff = 0f64;
+        let mut agree = 0usize;
+        for (j, &tok) in tokens.iter().enumerate() {
+            let got = metal.forward_token(tok).expect("metal forward").to_vec();
+            let w = &want[j];
+            assert_eq!(got.len(), w.len(), "position {}: vocab width", start + j);
+            let mut md = 0f32;
+            for (x, y) in got.iter().zip(w.iter()) {
+                let d = (x - y).abs();
+                md = md.max(d);
+                mean_diff += d as f64;
+            }
+            max_diff = max_diff.max(md as f64);
+            if crate::sampler::argmax(&got) == crate::sampler::argmax(w) {
+                agree += 1;
+            }
+        }
+        mean_diff /= (scored * vocab) as f64;
+        println!(
+            "G2-long Q4_K_M: positions {start}..{total} argmax agree {agree}/{scored} max logit diff {max_diff:.4e} mean logit diff {mean_diff:.4e}"
+        );
+        assert_eq!(agree, scored, "argmax must agree at every long-context position");
         assert!(max_diff < 5e-2, "max logit diff {max_diff} over the 5e-2 G2 bar");
     }
 

@@ -9247,6 +9247,16 @@ impl Runtime {
         self.state_buf = Some(buf);
     }
 
+    /// Zero the whole activation arena in place (diagnostic:
+    /// converts an uninitialized-read in the act arena into a
+    /// deterministic value; Q4-D stage 12 root-cause work).
+    pub fn zero_act_all(&self) {
+        let act = self.act.as_ref().expect("zero_act_all before begin_model");
+        unsafe {
+            std::ptr::write_bytes(act.contents() as *mut u8, 0, act.length() as usize);
+        }
+    }
+
     /// Zero the recurrent-state buffer in place (fresh sequence on
     /// the same staged weights; used by multi-prompt drivers).
     pub fn zero_state(&self) {
