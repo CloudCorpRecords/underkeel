@@ -976,6 +976,18 @@ use std::path::Path;
 /// path; the ladder only picks the widest one that admits the
 /// (format, shape) pair, so any staged weight format projects
 /// correctly.
+fn proj_no_scratch(w: TensorRef, inn: usize, rows: usize) -> bool {
+    (w.fmt == Fmt::F32 && rows >= 2)
+        || (w.fmt == Fmt::BF16
+            && rows >= 2
+            && std::env::var("UNDERKEEL_Q4_BF16_MMA").map_or(true, |v| v != "0"))
+        || (w.fmt == Fmt::Q8_0
+            && rows >= 9
+            && inn % 32 == 0
+            && !fp16_proj_on()
+            && std::env::var("UNDERKEEL_Q4_Q8_F32MMA").map_or(true, |v| v != "0"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn proj_b(
     rt: &Runtime,
@@ -1034,11 +1046,13 @@ fn proj_b(
     }
     if wres_proj_on() && rows >= 9 && rt.encode_matvec_gemm_wres(enc, &w, x, y, lo, inn, out, 0.0, rows, split_proj_on()) {
         if split_proj_on() {
+            rt.maybe_barrier(enc);
             rt.encode_op(enc, &Op::Add { x: y, a: lo, n: rows * out }, kv, pos);
         }
         return;
     }
     if split_proj_on() && rows >= 9 && rt.encode_matvec_gemm_split(enc, &w, x, y, lo, inn, out, 0.0, rows) {
+        rt.maybe_barrier(enc);
         rt.encode_op(enc, &Op::Add { x: y, a: lo, n: rows * out }, kv, pos);
         return;
     }
@@ -1087,39 +1101,40 @@ fn mix_b(
     eps: f32,
     t: usize,
 ) {
-    rt.encode_op(
-        enc,
-        &Op::GroupedRmsNorm {
-            x: b.res,
-            y: b.xn,
-            w: w.norm,
-            streams: hc as u32,
-            rows: t as u32,
-            n: h as u32,
-            eps,
-        },
-        kv,
-        pos,
-    );
-    rt.encode_op(
-        enc,
-        &Op::StreamTransposePm { x: b.xn, y: b.xnpm, hidden: h as u32, streams: hc as u32, rows: t as u32 },
-        kv,
-        pos,
-    );
+    rt.encode_q4x_grouped_rms_pm(enc, b.res, b.xn, b.xnpm, w.norm, hc as u32, t as u32, h as u32, eps);
+    rt.maybe_barrier(enc);
+    mix_b_body(rt, enc, kv, pos, b, w, h, hc, lr, t);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_b_body(
+    rt: &Runtime,
+    enc: &metal::ComputeCommandEncoderRef,
+    kv: &KvState,
+    pos: usize,
+    b: &BatchScratch,
+    w: &HcDevice,
+    h: usize,
+    hc: usize,
+    lr: usize,
+    t: usize,
+) {
     match w.down_inject {
         Some(di) => {
             proj_b(rt, enc, kv, pos, di, b.xnpm, b.li, b.plo, h * hc, lr + hc, t);
+            rt.maybe_barrier(enc);
             rt.encode_op(
                 enc,
                 &Op::HcMixLoB { li: b.li, lo: b.lo, inject: Some(b.inj), low_rank: lr as u32, streams: hc as u32, rows: t as u32 },
                 kv,
                 pos,
             );
+            rt.maybe_barrier(enc);
         }
         None => {
             let down = w.down.expect("hc module has a down form");
             proj_b(rt, enc, kv, pos, down, b.xnpm, b.li, b.plo, h * hc, lr, t);
+            rt.maybe_barrier(enc);
             rt.encode_op(
                 enc,
                 &Op::HcMixLoB { li: b.li, lo: b.lo, inject: None, low_rank: lr as u32, streams: hc as u32, rows: t as u32 },
@@ -1129,17 +1144,30 @@ fn mix_b(
             if let Some(iw) = w.inject_w {
                 proj_b(rt, enc, kv, pos, iw, b.xnpm, b.injraw, b.plo, h * hc, hc, t);
                 rt.encode_op(enc, &Op::Zero { x: b.inj, n: t * hc }, kv, pos);
+                rt.maybe_barrier(enc);
                 rt.encode_op(enc, &Op::Fma { x: b.inj, f: b.injraw, n: t * hc, s: 1.0 / hc as f32 }, kv, pos);
             }
+            rt.maybe_barrier(enc);
         }
     }
-    proj_b(rt, enc, kv, pos, w.up, b.lo, b.gate, b.plo, lr, h * hc, t);
-    rt.encode_op(
-        enc,
-        &Op::HcMixMeanB { xn: b.xn, gate: b.gate, out: b.cur, hidden: h as u32, streams: hc as u32, rows: t as u32 },
-        kv,
-        pos,
-    );
+    if w.up.fmt == Fmt::BF16
+        && t >= 2
+        && h % 4 == 0
+        && std::env::var("UNDERKEEL_Q4_BF16_MMA").map_or(true, |v| v != "0")
+    {
+        rt.encode_q4x_bf16_up_mix_mean(enc, w.up.off, b.lo, b.xn, b.cur, t, h, lr, hc);
+        rt.maybe_barrier(enc);
+    } else {
+        proj_b(rt, enc, kv, pos, w.up, b.lo, b.gate, b.plo, lr, h * hc, t);
+        rt.maybe_barrier(enc);
+        rt.encode_op(
+            enc,
+            &Op::HcMixMeanB { xn: b.xn, gate: b.gate, out: b.cur, hidden: h as u32, streams: hc as u32, rows: t as u32 },
+            kv,
+            pos,
+        );
+        rt.maybe_barrier(enc);
+    }
 }
 
 /// Stage 7: the batched form of `push_combine`.
@@ -1545,6 +1573,9 @@ struct BatchScratch {
     pgroups: Act,
     pids: Act,
     pbscales: Act,
+    ptiles: Act,
+    pind: Act,
+    raw_all: Act,
     moe: Act,
     sgsc: Act,
     sg: Act,
@@ -1665,6 +1696,8 @@ fn enc_chunk_a(
     cl: &ChunkLayer,
     b: &BatchScratch,
     t: usize,
+    gpu_group: bool,
+    skip_first_norm: bool,
 ) {
     let (h, hc, lr, eps) = (ctx.h, ctx.hc, ctx.lr, ctx.eps);
     let (nh, nkv, hd) = (ctx.nh, ctx.nkv, ctx.hd);
@@ -1687,38 +1720,48 @@ fn enc_chunk_a(
     let mixer = cl.mixer;
     let moe = &cl.moe;
     if let Some(ple) = &ple {
+        let pk_ns = proj_no_scratch(ple.key, emb_w, t);
+        let pv_ns = proj_no_scratch(ple.value, emb_w, t);
         proj_b(rt, enc, kv, pos, ple.key, b.pemb, b.pkey_pm, b.plo, emb_w, h * hc, t);
-        rt.encode_op(
-            enc,
-            &Op::StreamTranspose { x: b.pkey_pm, y: b.pkey, hidden: h as u32, streams: hc as u32, rows: t_u },
-            kv,
-            pos,
-        );
+        if !pk_ns || !pv_ns {
+            rt.maybe_barrier(enc);
+        }
         proj_b(rt, enc, kv, pos, ple.value, b.pemb, b.pval, b.plo, emb_w, h, t);
-        rt.encode_op(
-            enc,
-            &Op::GroupedRmsNorm { x: b.pkey, y: b.pkeyn, w: ple.norm_key, streams: hc as u32, rows: t_u, n: h as u32, eps },
-            kv,
-            pos,
-        );
         rt.encode_op(
             enc,
             &Op::GroupedRmsNorm { x: b.res, y: b.pquery, w: ple.norm_query, streams: hc as u32, rows: t_u, n: h as u32, eps },
             kv,
             pos,
         );
+        rt.maybe_barrier(enc);
+        rt.encode_op(
+            enc,
+            &Op::StreamTranspose { x: b.pkey_pm, y: b.pkey, hidden: h as u32, streams: hc as u32, rows: t_u },
+            kv,
+            pos,
+        );
+        rt.maybe_barrier(enc);
+        rt.encode_op(
+            enc,
+            &Op::GroupedRmsNorm { x: b.pkey, y: b.pkeyn, w: ple.norm_key, streams: hc as u32, rows: t_u, n: h as u32, eps },
+            kv,
+            pos,
+        );
+        rt.maybe_barrier(enc);
         rt.encode_op(
             enc,
             &Op::PleGateB { key: b.pkeyn, query: b.pquery, value: b.pval, gated: b.pgated, hidden: h as u32, streams: hc as u32, rows: t_u },
             kv,
             pos,
         );
+        rt.maybe_barrier(enc);
         rt.encode_op(
             enc,
             &Op::GroupedRmsNorm { x: b.pgated, y: b.pnormed, w: ple.norm_conv, streams: hc as u32, rows: t_u, n: h as u32, eps },
             kv,
             pos,
         );
+        rt.maybe_barrier(enc);
         rt.encode_op(
             enc,
             &Op::PleConvB {
@@ -1736,12 +1779,23 @@ fn enc_chunk_a(
             kv,
             pos,
         );
+        rt.maybe_barrier(enc);
     }
-    mix_b(rt, enc, kv, pos, &b, &hc_attn, h, hc, lr, eps, t);
+    if skip_first_norm && ple.is_none() {
+        mix_b_body(rt, enc, kv, pos, &b, &hc_attn, h, hc, lr, t);
+    } else {
+        mix_b(rt, enc, kv, pos, &b, &hc_attn, h, hc, lr, eps, t);
+    }
     match &mixer {
         MixerBits::Delta(dv) => {
+            let qg_ns = proj_no_scratch(dv.qkv_gate, h, t);
+            let ba_ns = proj_no_scratch(dv.beta_alpha, h, t);
             proj_b(rt, enc, kv, pos, dv.qkv_gate, b.cur, b.qkvz, b.plo, h, conv_dim + vdim, t);
+            if !qg_ns || !ba_ns {
+                rt.maybe_barrier(enc);
+            }
             proj_b(rt, enc, kv, pos, dv.beta_alpha, b.cur, b.ba, b.plo, h, 2 * nv, t);
+            rt.maybe_barrier(enc);
             rt.encode_op(
                 enc,
                 &Op::DeltaStepXB {
@@ -1767,12 +1821,37 @@ fn enc_chunk_a(
                 kv,
                 pos,
             );
+            rt.maybe_barrier(enc);
             proj_b(rt, enc, kv, pos, dv.out, b.yg, b.bout, b.plo, vdim, h, t);
+            rt.maybe_barrier(enc);
         }
         MixerBits::Attn(att) => {
+            let q_ns = proj_no_scratch(att.q, h, t);
+            let k_ns = proj_no_scratch(att.k, h, t);
+            let v_ns = proj_no_scratch(att.v, h, t);
             proj_b(rt, enc, kv, pos, att.q, b.cur, b.qp, b.plo, h, nh * 2 * hd, t);
+            if !q_ns || !k_ns {
+                rt.maybe_barrier(enc);
+            }
             proj_b(rt, enc, kv, pos, att.k, b.cur, b.kk, b.plo, h, nkv * hd, t);
+            if !k_ns || !v_ns {
+                rt.maybe_barrier(enc);
+            }
             proj_b(rt, enc, kv, pos, att.v, b.cur, b.vv, b.plo, h, nkv * hd, t);
+            if let Some((k_proj, _q_proj, _q_norm)) = &att.indexer {
+                // Batched prefill runs strictly in the dense regime (pos < budget_pos);
+                // only k_proj is needed to populate the sparse mirror for later positions.
+                let raw_dst = if gpu_group {
+                    b.raw_all + (att.kv_index * t * idx_dim * 4) as u64
+                } else {
+                    b.raw
+                };
+                if !v_ns || !proj_no_scratch(*k_proj, h, t) {
+                    rt.maybe_barrier(enc);
+                }
+                proj_b(rt, enc, kv, pos, *k_proj, b.cur, raw_dst, b.plo, h, idx_dim, t);
+            }
+            rt.maybe_barrier(enc);
             rt.encode_op(
                 enc,
                 &Op::HeadPrepXB {
@@ -1795,11 +1874,7 @@ fn enc_chunk_a(
                 kv,
                 pos,
             );
-            if let Some((k_proj, _q_proj, _q_norm)) = &att.indexer {
-                // Batched prefill runs strictly in the dense regime (pos < budget_pos);
-                // only k_proj is needed to populate the sparse mirror for later positions.
-                proj_b(rt, enc, kv, pos, *k_proj, b.cur, b.raw, b.plo, h, idx_dim, t);
-            }
+            rt.maybe_barrier(enc);
             rt.encode_op(
                 enc,
                 &Op::AttnB {
@@ -1815,18 +1890,116 @@ fn enc_chunk_a(
                 kv,
                 pos,
             );
+            rt.maybe_barrier(enc);
             rt.encode_op(enc, &Op::GateMul { x: b.aout, gate: b.agate, n: t * nh * hd }, kv, pos);
+            rt.maybe_barrier(enc);
             proj_b(rt, enc, kv, pos, att.out, b.aout, b.bout, b.plo, nh * hd, h, t);
+            rt.maybe_barrier(enc);
         }
     }
-    combine_b(rt, enc, kv, pos, &b, &hc_attn, b.bout, h, hc, t);
-    mix_b(rt, enc, kv, pos, &b, &hc_ffn, h, hc, lr, eps, t);
+    // Fused HcCombineB(hc_attn) + GroupedRmsNorm(hc_ffn) + StreamTransposePm in ONE pass!
+    let inj_attn = if hc_attn.scatters() { b.inj } else { b.inj0 };
+    rt.encode_q4x_hc_combine_rms_pm(
+        enc, b.res, b.bout, inj_attn, b.xn, b.xnpm, hc_ffn.norm,
+        hc as u32, t as u32, h as u32, eps,
+    );
+    rt.maybe_barrier(enc);
+    mix_b_body(rt, enc, kv, pos, &b, &hc_ffn, h, hc, lr, t);
     proj_b(rt, enc, kv, pos, moe.router, b.cur, b.router, b.plo, h, n_expert, t);
-    if n_expert <= 256 && ctx.topk <= 16 {
-        rt.encode_q4x_route_topk_b(enc, b.router, b.pids, b.pbscales, t, n_expert, ctx.topk, ctx.renorm_floor);
-    }
     if ctx.sff > 0 {
         rt.encode_shared_gate_b(enc, b.cur, moe.gate_inp_dev.off, b.sgsc, h, t);
+    }
+    rt.maybe_barrier(enc);
+    if n_expert <= 256 && ctx.topk <= 16 {
+        rt.encode_q4x_route_topk_b(enc, b.router, b.pids, b.pbscales, t, n_expert, ctx.topk, ctx.renorm_floor);
+        if gpu_group {
+            rt.maybe_barrier(enc);
+            rt.encode_q4x_group_tiles_gpu(
+                enc, b.pids, b.pidx, b.pslotrow, b.ptiles, b.pind,
+                t, ctx.topk, n_expert, ctx.eff.div_ceil(32), h.div_ceil(64),
+            );
+        }
+    }
+}
+
+/// GPU-grouped concurrent Segment B (exact FP32 flat-tile Q4_K MoE + overlapping shared expert).
+#[allow(clippy::too_many_arguments)]
+fn enc_chunk_b_gpu_conc(
+    rt: &Runtime,
+    enc: &metal::ComputeCommandEncoderRef,
+    kv: &KvState,
+    pos: usize,
+    ctx: &ChunkCtx,
+    cl: &ChunkLayer,
+    b: &BatchScratch,
+    t: usize,
+    next_attn_norm: Option<TensorRef>,
+) {
+    let (h, hc) = (ctx.h, ctx.hc);
+    let (eff, sff) = (ctx.eff, ctx.sff);
+    let topk = ctx.topk;
+    let (gate_exps, up_exps, down_exps) = (cl.moe.gate_exps, cl.moe.up_exps, cl.moe.down_exps);
+    let (gate_sh, up_sh, down_sh) = (cl.moe.gate_sh, cl.moe.up_sh, cl.moe.down_sh);
+    let hc_ffn = cl.hc_ffn;
+    let sh_conc = sff > 0
+        && !fp16_proj_on()
+        && gate_sh.fmt == Fmt::Q8_0
+        && up_sh.fmt == Fmt::Q8_0
+        && down_sh.fmt == Fmt::Q8_0
+        && h % 32 == 0
+        && sff % 32 == 0
+        && t >= 9
+        && std::env::var("UNDERKEEL_Q4_Q8_F32MMA").map_or(true, |v| v != "0");
+
+    // Wave 1 (concurrent): routed tile16_dual || tile32_dual (reads b.cur directly via pidx!) || gate_sh || up_sh
+    rt.encode_q4x_q4k_tile_dual_f32_indirect(
+        enc, gate_exps.off, up_exps.off, b.cur, b.gm, b.pidx, b.ptiles, b.pind, eff, h,
+    );
+    if sh_conc {
+        rt.encode_q8_0_gemm_f32_b(enc, gate_sh.off, b.cur, b.sg, t, sff, h);
+        rt.encode_q8_0_gemm_f32_b(enc, up_sh.off, b.cur, b.su, t, sff, h);
+    }
+    rt.maybe_barrier(enc);
+
+    // Wave 2 (concurrent): routed tile16_down || tile32_down || shared SiluMul
+    rt.encode_q4x_q4k_tile_f32_indirect(
+        enc, down_exps.off, b.gm, b.go, b.ptiles, b.pind, h, eff,
+    );
+    if sh_conc {
+        rt.encode_op(enc, &Op::SiluMul { g: b.sg, u: b.su, o: b.sm, n: t * sff }, kv, pos);
+    }
+    rt.maybe_barrier(enc);
+
+    // Wave 3 (concurrent): vectorized bcombine || shared down_sh
+    rt.encode_q4x_bcombine_v4(enc, b.go, b.pslotrow, b.pbscales, b.moe, h, topk, t);
+    if sh_conc {
+        rt.encode_q8_0_gemm_f32_b(enc, down_sh.off, b.sm, b.sout, t, h, sff);
+    }
+    rt.maybe_barrier(enc);
+
+    if sh_conc {
+        rt.encode_op(enc, &Op::FmaScaled { x: b.moe, f: b.sout, s: b.sgsc, n: h, rows: t }, kv, pos);
+        rt.maybe_barrier(enc);
+    } else if sff > 0 {
+        proj_b(rt, enc, kv, pos, gate_sh, b.cur, b.sg, b.plo, h, sff, t);
+        rt.maybe_barrier(enc);
+        proj_b(rt, enc, kv, pos, up_sh, b.cur, b.su, b.plo, h, sff, t);
+        rt.maybe_barrier(enc);
+        rt.encode_op(enc, &Op::SiluMul { g: b.sg, u: b.su, o: b.sm, n: t * sff }, kv, pos);
+        rt.maybe_barrier(enc);
+        proj_b(rt, enc, kv, pos, down_sh, b.sm, b.sout, b.plo, sff, h, t);
+        rt.maybe_barrier(enc);
+        rt.encode_op(enc, &Op::FmaScaled { x: b.moe, f: b.sout, s: b.sgsc, n: h, rows: t }, kv, pos);
+        rt.maybe_barrier(enc);
+    }
+    if let Some(wn) = next_attn_norm {
+        let inject = if hc_ffn.scatters() { b.inj } else { b.inj0 };
+        rt.encode_q4x_hc_combine_rms_pm(
+            enc, b.res, b.moe, inject, b.xn, b.xnpm, wn,
+            hc as u32, t as u32, h as u32, ctx.eps,
+        );
+    } else {
+        combine_b(rt, enc, kv, pos, b, &hc_ffn, b.moe, h, hc, t);
     }
 }
 
@@ -2020,7 +2193,11 @@ fn enc_chunk_b(
         }
     }
     }
-    rt.encode_bcombine(enc, b.go, b.pslotrow, b.pbscales, b.moe, h, topk, t);
+    if topk <= 16 {
+        rt.encode_q4x_bcombine_v4(enc, b.go, b.pslotrow, b.pbscales, b.moe, h, topk, t);
+    } else {
+        rt.encode_bcombine(enc, b.go, b.pslotrow, b.pbscales, b.moe, h, topk, t);
+    }
     if sff > 0 {
         proj_b(rt, enc, kv, pos, gate_sh, b.cur, b.sg, b.plo, h, sff, t);
         proj_b(rt, enc, kv, pos, up_sh, b.cur, b.su, b.plo, h, sff, t);
@@ -3402,6 +3579,9 @@ impl Qwen4MetalModel {
             pgroups: a(n_expert * 3),
             pids: a(t * topk),
             pbscales: a(t * topk),
+            ptiles: a(1024 * 4),
+            pind: a(16),
+            raw_all: a(self.kv.layers.max(1) * t * idx_dim),
             moe: a(t * h),
             sgsc: a(t),
             sg: a(t * sff),
@@ -3428,6 +3608,11 @@ impl Qwen4MetalModel {
     /// Fold a chunk's raw indexer rows into a sparse layer's host
     /// mirror, position by position — `update_mirror` over rows.
     fn fold_mirror_rows(&mut self, il: usize, start: usize, t: usize) -> Result<(), String> {
+        let b_raw = self.batch.as_ref().expect("batch scratch").raw;
+        self.fold_mirror_rows_from(il, start, t, b_raw)
+    }
+
+    fn fold_mirror_rows_from(&mut self, il: usize, start: usize, t: usize, src: Act) -> Result<(), String> {
         let (ratio, has_ix) = match &self.layers[il].mixer {
             MixerDevice::Attn(a) => (a.ratio, a.indexer.is_some()),
             MixerDevice::Delta(_) => return Ok(()),
@@ -3436,8 +3621,7 @@ impl Qwen4MetalModel {
             return Ok(());
         }
         let idx_dim = self.cfg.indexer_head_dim;
-        let b = self.batch.as_ref().expect("batch scratch");
-        let raw_all = self.rt.act_slice(b.raw, t * idx_dim).to_vec();
+        let raw_all = self.rt.act_slice(src, t * idx_dim).to_vec();
         let k_norm_host = match &self.layers[il].mixer {
             MixerDevice::Attn(a) => a.indexer.as_ref().unwrap().k_norm_host.clone(),
             MixerDevice::Delta(_) => unreachable!(),
@@ -3586,6 +3770,75 @@ impl Qwen4MetalModel {
         };
         let n_layers = self.layers.len();
         let cls: Vec<ChunkLayer> = self.layers.iter().map(chunk_layer).collect();
+        if std::env::var("Q4_OP_PROFILE").map_or(false, |v| v == "1") {
+            self.prefill_chunk_op_profile(start, t, &ctx, &cls, &b, &ple_emb)?;
+            self.pos = start + t;
+            self.prefill_chunks += 1;
+            return Ok(());
+        }
+        let use_gpu_moe = !q4_diag_stream()
+            && !q4_diag_unmerge()
+            && !prof
+            && !fp16_expert_on()
+            && !wres3_expert_on()
+            && !wres_expert_on()
+            && !split_expert_on()
+            && n_expert <= 256
+            && topk <= 16
+            && h % 256 == 0
+            && eff % 256 == 0
+            && std::env::var("UNDERKEEL_Q4_EXPERT_GRP").map_or(true, |v| v != "0")
+            && std::env::var("UNDERKEEL_Q4_GPU_GROUP").map_or(true, |v| v != "0")
+            && cls.iter().all(|cl| {
+                cl.moe.gate_exps.fmt == Fmt::Q4_K
+                    && cl.moe.up_exps.fmt == Fmt::Q4_K
+                    && cl.moe.down_exps.fmt == Fmt::Q4_K
+            });
+        if use_gpu_moe {
+            if let Some(pe) = &ple_emb {
+                self.rt.write_act(b.pemb, pe);
+            }
+            let kv = &self.kv;
+            let pos = self.pos;
+            let ok = self.rt.submit_q4x_prefill_layers(
+                n_layers,
+                |rt, enc, il| {
+                    if il == 0 {
+                        rt.encode_op(
+                            enc,
+                            &Op::StreamEmbedXB { emb: b.emb, res: b.res, hidden: h as u32, streams: hc as u32, rows: t_u },
+                            kv,
+                            pos,
+                        );
+                        rt.maybe_barrier(enc);
+                    }
+                    let pre_normed = il > 0 && cls[il].ple.is_none();
+                    enc_chunk_a(rt, enc, kv, pos, &ctx, &cls[il], &b, t, true, pre_normed);
+                },
+                |rt, enc, il| {
+                    let next_norm = if il + 1 < n_layers && cls[il + 1].ple.is_none() {
+                        Some(cls[il + 1].hc_attn.norm)
+                    } else {
+                        None
+                    };
+                    enc_chunk_b_gpu_conc(rt, enc, kv, pos, &ctx, &cls[il], &b, t, next_norm);
+                },
+            );
+            if !ok {
+                return Err("qwen4exp metal: gpu-grouped prefill submit failed".to_string());
+            }
+            for il in 0..n_layers {
+                if let MixerBits::Attn(att) = &cls[il].mixer {
+                    if att.indexer.is_some() {
+                        let raw_src = b.raw_all + (att.kv_index * t * idx_dim * 4) as u64;
+                        self.fold_mirror_rows_from(il, start, t, raw_src)?;
+                    }
+                }
+            }
+            self.pos = start + t;
+            self.prefill_chunks += 1;
+            return Ok(());
+        }
         // Stage 10 merged-submit pipeline: segment B of layer
         // il-1 and segment A of layer il share ONE waited submit
         // (the two segments have no host dependency between
@@ -3607,7 +3860,7 @@ impl Qwen4MetalModel {
                 kv,
                 pos,
             );
-            enc_chunk_a(rt, enc, kv, pos, &ctx, &cls[0], &b, t);
+            enc_chunk_a(rt, enc, kv, pos, &ctx, &cls[0], &b, t, false, false);
         })?;
         dt_a += ts.elapsed().as_secs_f64();
         if q4_diag_stream() {
@@ -3636,14 +3889,14 @@ impl Qwen4MetalModel {
                 }
                 let ts = std::time::Instant::now();
                 self.submit_b(|rt, enc, kv, pos| {
-                    enc_chunk_a(rt, enc, kv, pos, &ctx, cur, &b, t);
+                    enc_chunk_a(rt, enc, kv, pos, &ctx, cur, &b, t, false, false);
                 })?;
                 dt_a += ts.elapsed().as_secs_f64();
             } else {
                 let ts = std::time::Instant::now();
                 self.submit_b(|rt, enc, kv, pos| {
                     enc_chunk_b(rt, enc, kv, pos, &ctx, prev, &b, t, r);
-                    enc_chunk_a(rt, enc, kv, pos, &ctx, cur, &b, t);
+                    enc_chunk_a(rt, enc, kv, pos, &ctx, cur, &b, t, false, false);
                 })?;
                 dt_m += ts.elapsed().as_secs_f64();
             }
@@ -3671,6 +3924,164 @@ impl Qwen4MetalModel {
         }
         self.pos = start + t;
         self.prefill_chunks += 1;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_chunk_op_profile(
+        &mut self,
+        start: usize,
+        t: usize,
+        ctx: &ChunkCtx,
+        cls: &[ChunkLayer],
+        b: &BatchScratch,
+        ple_emb: &Option<Vec<f32>>,
+    ) -> Result<(), String> {
+        use std::time::Instant;
+        let (h, hc, lr, eps) = (ctx.h, ctx.hc, ctx.lr, ctx.eps);
+        let (nh, nkv, hd) = (ctx.nh, ctx.nkv, ctx.hd);
+        let (dd, nk, nv) = (ctx.dd, ctx.nk, ctx.nv);
+        let (conv_dim, vdim, eff, sff) = (ctx.conv_dim, ctx.vdim, ctx.eff, ctx.sff);
+        let (n_expert, topk) = (ctx.n_expert, ctx.topk);
+        let t_u = t as u32;
+        let mut names = [
+            "ple", "hc_attn_mix_norm_tr", "hc_attn_mix_proj", "delta_qkv_ba", "delta_step",
+            "delta_out", "attn_qkv", "attn_prep_idx", "attn_b_gatemul", "attn_out",
+            "hc_attn_comb", "hc_ffn_mix_norm_tr", "hc_ffn_mix_bf16", "router_topk",
+            "exp_gather", "exp_dual", "exp_down", "exp_bcombine", "shared_exp", "hc_ffn_comb",
+        ];
+        let mut acc = [0.0f64; 20];
+        macro_rules! timed {
+            ($idx:expr, $body:expr) => {{
+                let t0 = Instant::now();
+                self.submit_b($body)?;
+                acc[$idx] += t0.elapsed().as_secs_f64() * 1e3;
+            }};
+        }
+        self.submit_b(|rt, enc, kv, pos| {
+            rt.encode_op(enc, &Op::StreamEmbedXB { emb: b.emb, res: b.res, hidden: h as u32, streams: hc as u32, rows: t_u }, kv, pos);
+        })?;
+        for (il, cl) in cls.iter().enumerate() {
+            if self.ple_layer == Some(il) {
+                if let Some(pe) = ple_emb { self.rt.write_act(b.pemb, pe); }
+            }
+            if let Some(ple) = &cl.ple {
+                let ple = *ple;
+                timed!(0, |rt, enc, kv, pos| {
+                    proj_b(rt, enc, kv, pos, ple.key, b.pemb, b.pkey_pm, b.plo, ctx.emb_w, h * hc, t);
+                    rt.encode_op(enc, &Op::StreamTranspose { x: b.pkey_pm, y: b.pkey, hidden: h as u32, streams: hc as u32, rows: t_u }, kv, pos);
+                    proj_b(rt, enc, kv, pos, ple.value, b.pemb, b.pval, b.plo, ctx.emb_w, h, t);
+                    rt.encode_op(enc, &Op::GroupedRmsNorm { x: b.pkey, y: b.pkeyn, w: ple.norm_key, streams: hc as u32, rows: t_u, n: h as u32, eps }, kv, pos);
+                    rt.encode_op(enc, &Op::GroupedRmsNorm { x: b.res, y: b.pquery, w: ple.norm_query, streams: hc as u32, rows: t_u, n: h as u32, eps }, kv, pos);
+                    rt.encode_op(enc, &Op::PleGateB { key: b.pkeyn, query: b.pquery, value: b.pval, gated: b.pgated, hidden: h as u32, streams: hc as u32, rows: t_u }, kv, pos);
+                    rt.encode_op(enc, &Op::GroupedRmsNorm { x: b.pgated, y: b.pnormed, w: ple.norm_conv, streams: hc as u32, rows: t_u, n: h as u32, eps }, kv, pos);
+                    rt.encode_op(enc, &Op::PleConvB { normed: b.pnormed, gated: b.pgated, res: b.res, state_off: ple.state_off, conv_w: ple.conv1d, channels: (h * hc) as u32, kernel: ctx.ple_kern as u32, dilation: ctx.ple_dil as u32, hidden: h as u32, rows: t_u }, kv, pos);
+                });
+            }
+            let hc_a = cl.hc_attn;
+            timed!(1, |rt, enc, kv, pos| {
+                rt.encode_op(enc, &Op::GroupedRmsNorm { x: b.res, y: b.xn, w: hc_a.norm, streams: hc as u32, rows: t_u, n: h as u32, eps }, kv, pos);
+                rt.encode_op(enc, &Op::StreamTransposePm { x: b.xn, y: b.xnpm, hidden: h as u32, streams: hc as u32, rows: t_u }, kv, pos);
+            });
+            timed!(2, |rt, enc, kv, pos| {
+                if let Some(di) = hc_a.down_inject {
+                    proj_b(rt, enc, kv, pos, di, b.xnpm, b.li, b.plo, h * hc, lr + hc, t);
+                    rt.encode_op(enc, &Op::HcMixLoB { li: b.li, lo: b.lo, inject: Some(b.inj), low_rank: lr as u32, streams: hc as u32, rows: t_u }, kv, pos);
+                }
+                if hc_a.up.fmt == Fmt::BF16 && t >= 2 && h % 4 == 0 {
+                    rt.encode_q4x_bf16_up_mix_mean(enc, hc_a.up.off, b.lo, b.xn, b.cur, t, h, lr, hc);
+                } else {
+                    proj_b(rt, enc, kv, pos, hc_a.up, b.lo, b.gate, b.plo, lr, h * hc, t);
+                    rt.encode_op(enc, &Op::HcMixMeanB { xn: b.xn, gate: b.gate, out: b.cur, hidden: h as u32, streams: hc as u32, rows: t_u }, kv, pos);
+                }
+            });
+            match &cl.mixer {
+                MixerBits::Delta(dv) => {
+                    let dv = *dv;
+                    timed!(3, |rt, enc, kv, pos| {
+                        proj_b(rt, enc, kv, pos, dv.qkv_gate, b.cur, b.qkvz, b.plo, h, conv_dim + vdim, t);
+                        proj_b(rt, enc, kv, pos, dv.beta_alpha, b.cur, b.ba, b.plo, h, 2 * nv, t);
+                    });
+                    timed!(4, |rt, enc, kv, pos| {
+                        rt.encode_op(enc, &Op::DeltaStepXB { qkv: b.qkvz, z: b.qkvz + (conv_dim * 4) as u64, a: b.ba + (nv * 4) as u64, b: b.ba, out: b.yg, state_off: dv.state_off, conv_w: dv.conv1d, ssm_a: dv.ssm_a, dt_bias: dv.dt_bias, norm_w: dv.norm, k_heads: nk as u32, v_heads: nv as u32, lin_dim: dd as u32, conv_kernel: ctx.ssm_kern as u32, eps, sigmoid_gate: ctx.sigmoid_gate, tiled: ctx.tiled, k: t_u }, kv, pos);
+                    });
+                    timed!(5, |rt, enc, kv, pos| {
+                        proj_b(rt, enc, kv, pos, dv.out, b.yg, b.bout, b.plo, vdim, h, t);
+                    });
+                }
+                MixerBits::Attn(att) => {
+                    let att = *att;
+                    timed!(6, |rt, enc, kv, pos| {
+                        proj_b(rt, enc, kv, pos, att.q, b.cur, b.qp, b.plo, h, nh * 2 * hd, t);
+                        proj_b(rt, enc, kv, pos, att.k, b.cur, b.kk, b.plo, h, nkv * hd, t);
+                        proj_b(rt, enc, kv, pos, att.v, b.cur, b.vv, b.plo, h, nkv * hd, t);
+                    });
+                    timed!(7, |rt, enc, kv, pos| {
+                        rt.encode_op(enc, &Op::HeadPrepXB { qp: b.qp, q: b.q, gate: b.agate, kk: b.kk, vv: b.vv, layer: att.kv_index, q_norm: att.q_norm, k_norm: att.k_norm, fr: ctx.fr, heads: nh as u32, kvh: nkv as u32, hd: hd as u32, rope_dim: ctx.rope_dim as u32, eps, k: t_u }, kv, pos);
+                        if let Some((kp, _, _)) = &att.indexer {
+                            proj_b(rt, enc, kv, pos, *kp, b.cur, b.raw, b.plo, h, ctx.idx_dim, t);
+                        }
+                    });
+                    timed!(8, |rt, enc, kv, pos| {
+                        rt.encode_op(enc, &Op::AttnB { q: b.q, out: b.aout, layer: att.kv_index, heads: nh, hd, kvh: nkv, scale: 1.0 / (hd as f32).sqrt(), k: t }, kv, pos);
+                        rt.encode_op(enc, &Op::GateMul { x: b.aout, gate: b.agate, n: t * nh * hd }, kv, pos);
+                    });
+                    timed!(9, |rt, enc, kv, pos| {
+                        proj_b(rt, enc, kv, pos, att.out, b.aout, b.bout, b.plo, nh * hd, h, t);
+                    });
+                }
+            }
+            let hc_f = cl.hc_ffn;
+            timed!(10, |rt, enc, _, _| {
+                let inj_a = if hc_a.scatters() { b.inj } else { b.inj0 };
+                rt.encode_q4x_hc_combine_rms_pm(enc, b.res, b.bout, inj_a, b.xn, b.xnpm, hc_f.norm, hc as u32, t_u, h as u32, eps);
+            });
+            timed!(12, |rt, enc, kv, pos| {
+                if let Some(di) = hc_f.down_inject {
+                    proj_b(rt, enc, kv, pos, di, b.xnpm, b.li, b.plo, h * hc, lr + hc, t);
+                    rt.encode_op(enc, &Op::HcMixLoB { li: b.li, lo: b.lo, inject: Some(b.inj), low_rank: lr as u32, streams: hc as u32, rows: t_u }, kv, pos);
+                }
+                if hc_f.up.fmt == Fmt::BF16 && t >= 2 && h % 4 == 0 {
+                    rt.encode_q4x_bf16_up_mix_mean(enc, hc_f.up.off, b.lo, b.xn, b.cur, t, h, lr, hc);
+                } else {
+                    proj_b(rt, enc, kv, pos, hc_f.up, b.lo, b.gate, b.plo, lr, h * hc, t);
+                    rt.encode_op(enc, &Op::HcMixMeanB { xn: b.xn, gate: b.gate, out: b.cur, hidden: h as u32, streams: hc as u32, rows: t_u }, kv, pos);
+                }
+            });
+            let moe = cl.moe.clone();
+            timed!(13, |rt, enc, kv, pos| {
+                proj_b(rt, enc, kv, pos, moe.router, b.cur, b.router, b.plo, h, n_expert, t);
+                if n_expert <= 256 && topk <= 16 {
+                    rt.encode_q4x_route_topk_b(enc, b.router, b.pids, b.pbscales, t, n_expert, topk, ctx.renorm_floor);
+                    rt.encode_q4x_group_tiles_gpu(enc, b.pids, b.pidx, b.pslotrow, b.ptiles, b.pind, t, topk, n_expert, eff.div_ceil(32), h.div_ceil(64));
+                }
+                if sff > 0 { rt.encode_shared_gate_b(enc, b.cur, moe.gate_inp_dev.off, b.sgsc, h, t); }
+            });
+            self.fold_mirror_rows(il, start, t)?;
+            timed!(15, |rt, enc, _, _| {
+                rt.encode_q4x_q4k_tile_dual_f32_indirect(enc, moe.gate_exps.off, moe.up_exps.off, b.cur, b.gm, b.pidx, b.ptiles, b.pind, eff, h);
+            });
+            timed!(16, |rt, enc, _, _| {
+                rt.encode_q4x_q4k_tile_f32_indirect(enc, moe.down_exps.off, b.gm, b.go, b.ptiles, b.pind, h, eff);
+            });
+            timed!(17, |rt, enc, _, _| { rt.encode_q4x_bcombine_v4(enc, b.go, b.pslotrow, b.pbscales, b.moe, h, topk, t); });
+            timed!(18, |rt, enc, kv, pos| {
+                if sff > 0 {
+                    proj_b(rt, enc, kv, pos, moe.gate_sh, b.cur, b.sg, b.plo, h, sff, t);
+                    proj_b(rt, enc, kv, pos, moe.up_sh, b.cur, b.su, b.plo, h, sff, t);
+                    rt.encode_op(enc, &Op::SiluMul { g: b.sg, u: b.su, o: b.sm, n: t * sff }, kv, pos);
+                    proj_b(rt, enc, kv, pos, moe.down_sh, b.sm, b.sout, b.plo, sff, h, t);
+                    rt.encode_op(enc, &Op::FmaScaled { x: b.moe, f: b.sout, s: b.sgsc, n: h, rows: t }, kv, pos);
+                }
+            });
+            timed!(19, |rt, enc, kv, pos| { combine_b(rt, enc, kv, pos, b, &hc_f, b.moe, h, hc, t); });
+        }
+        let tot: f64 = acc.iter().sum();
+        eprintln!("[q4-op-prof] t={t} total={tot:.1}ms");
+        for i in 0..names.len() {
+            eprintln!("  {:20} {:6.1} ms ({:4.1}%)", names[i], acc[i], 100.0 * acc[i] / tot.max(1e-6));
+        }
+        let _ = &mut names;
         Ok(())
     }
 
@@ -3756,6 +4167,7 @@ fn batch_slot_floats(cfg: &Qwen4Config, topk: usize) -> usize {
         + t * h + t + t * sff + t * sff + t * sff + t * h
         + t * emb_w + t * wide + hc * t * h + hc * t * h + hc * t * h + t * h + hc * t * h + hc * t * h
         + rows_cap * h + t * wide
+        + 1024 * 4 + 16 + cfg.recurrent_layers.iter().filter(|&&r| !r).count().max(1) * t * idx_dim
 }
 
 /// The gathered PLE embedding width, from the config's own
@@ -4228,6 +4640,124 @@ mod tests {
     /// deterministic pseudo-random data. Layouts are the ones the
     /// ops document (stream-major residual/PLE families,
     /// position-major rows elsewhere).
+    #[test]
+    fn q4x_flat_tile_matches_grouped() {
+        std::env::set_var("GEMMA_ARENA_PRIVATE", "0");
+        let mut rt = Runtime::new().expect("metal runtime");
+        let (t, topk, n_expert, h, eff) = (40usize, 8usize, 256usize, 2048usize, 512usize);
+        let rows_cap = t * topk + n_expert;
+        let q4k_blk = 144usize;
+        let exp_bytes_du = eff * (h / 256) * q4k_blk;
+        let exp_bytes_dn = h * (eff / 256) * q4k_blk;
+        let w_bytes = n_expert * (exp_bytes_du * 2 + exp_bytes_dn) + 1_000_000;
+        let act_bytes = 64_000_000u64;
+        rt.begin_model(w_bytes as u64, act_bytes).expect("begin");
+
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        let make_q4k = |n_blks: usize, r: &mut dyn FnMut() -> u32| -> Vec<u8> {
+            let mut out = vec![0u8; n_blks * 144];
+            for b in 0..n_blks {
+                let o = b * 144;
+                // d = 0.05 (fp16), dmin = 0.02 (fp16)
+                out[o..o + 2].copy_from_slice(&0x2A66u16.to_le_bytes());
+                out[o + 2..o + 4].copy_from_slice(&0x251Eu16.to_le_bytes());
+                for j in 4..144 { out[o + j] = (r() >> 16) as u8; }
+            }
+            out
+        };
+        let wg_raw = make_q4k(n_expert * eff * (h / 256), &mut rnd);
+        let wu_raw = make_q4k(n_expert * eff * (h / 256), &mut rnd);
+        let wd_raw = make_q4k(n_expert * h * (eff / 256), &mut rnd);
+        let wg = rt.stage(&wg_raw, Fmt::Q4_K, (n_expert * eff) as u64, h as u64);
+        let wu = rt.stage(&wu_raw, Fmt::Q4_K, (n_expert * eff) as u64, h as u64);
+        let wd = rt.stage(&wd_raw, Fmt::Q4_K, (n_expert * h) as u64, eff as u64);
+
+        let mut a = |n: usize| rt.act_alloc((n * 4) as u64);
+        let cur = a(t * h);
+        let pids = a(t * topk);
+        let pbscales = a(t * topk);
+        let pidx = a(rows_cap);
+        let pslotrow = a(t * topk);
+        let peid = a(rows_cap);
+        let pgroups = a(n_expert * 3);
+        let ptiles = a(1024 * 4);
+        let pind = a(16);
+        let gx = a(rows_cap * h);
+        let gm_ref = a(rows_cap * eff);
+        let go_ref = a(rows_cap * h);
+        let moe_ref = a(t * h);
+        let gm_gpu = a(rows_cap * eff);
+        let go_gpu = a(rows_cap * h);
+        let moe_gpu = a(t * h);
+
+        let x_data: Vec<f32> = (0..t * h).map(|_| ((rnd() >> 8) as f32 / 16_777_216.0) - 0.5).collect();
+        rt.write_act(cur, &x_data);
+        // Force some experts to have >16 assignments (expert 0 gets 25) and others <=16.
+        let mut ids_f = vec![0f32; t * topk];
+        let mut sc_f = vec![0f32; t * topk];
+        for j in 0..t {
+            for s in 0..topk {
+                let e = if s == 0 && j < 25 { 0 } else { (j * 7 + s * 13) % n_expert };
+                ids_f[j * topk + s] = f32::from_bits(e as u32);
+                sc_f[j * topk + s] = 1.0 / topk as f32;
+            }
+        }
+        rt.write_act(pids, &ids_f);
+        rt.write_act(pbscales, &sc_f);
+
+        // Reference: CPU grouping + q4x_q4k_grouped_dual_f32 + q4x_q4k_grouped_f32 + bcombine_v4
+        let mut groups = Vec::new();
+        let rows_used = crate::gguf_llm::moe_group_rows(&ids_f, t, topk, n_expert, pidx, pslotrow, peid, &rt, &mut groups, 0);
+        let mut gf = Vec::new();
+        for &(e, r0, c) in &groups {
+            gf.push(f32::from_bits(e as u32));
+            gf.push(f32::from_bits(r0 as u32));
+            gf.push(f32::from_bits(c as u32));
+        }
+        rt.write_act(pgroups, &gf);
+        let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap();
+        let n_groups = groups.len();
+        rt.submit_encoder(|r, enc| {
+            r.encode_gather_rows(enc, cur, pidx, gx, rows_used, h);
+            r.encode_q4k_grouped_dual_f32(enc, wg.off, wu.off, pgroups, gx, gm_ref, eff, h, n_groups, max_cnt);
+            r.encode_q4k_grouped_f32(enc, wd.off, pgroups, gm_ref, go_ref, h, eff, n_groups, max_cnt);
+            r.encode_q4x_bcombine_v4(enc, go_ref, pslotrow, pbscales, moe_ref, h, topk, t);
+        });
+        let want = rt.act_slice(moe_ref, t * h).to_vec();
+
+        // Candidate: GPU grouping + tile16/32_dual_f32 + tile16/32_f32 + bcombine_v4
+        rt.submit_q4x_prefill_layers(
+            1,
+            |r, enc, _| {
+                r.encode_q4x_group_tiles_gpu(enc, pids, pidx, pslotrow, ptiles, pind, t, topk, n_expert, eff.div_ceil(32), h.div_ceil(64));
+            },
+            |r, enc, _| {
+                r.encode_q4x_q4k_tile_dual_f32_indirect(enc, wg.off, wu.off, cur, gm_gpu, pidx, ptiles, pind, eff, h);
+                r.maybe_barrier(enc);
+                r.encode_q4x_q4k_tile_f32_indirect(enc, wd.off, gm_gpu, go_gpu, ptiles, pind, h, eff);
+                r.maybe_barrier(enc);
+                r.encode_q4x_bcombine_v4(enc, go_gpu, pslotrow, pbscales, moe_gpu, h, topk, t);
+            },
+        );
+        let got = rt.act_slice(moe_gpu, t * h).to_vec();
+        let mut md = 0f32;
+        let mut bad = 0usize;
+        for (i, (&x, &y)) in got.iter().zip(want.iter()).enumerate() {
+            let d = (x - y).abs();
+            if d > md { md = d; }
+            if d > 1e-3 || !x.is_finite() {
+                if bad < 5 { eprintln!("mismatch i={i} tok={} got={x} want={y}", i / h); }
+                bad += 1;
+            }
+        }
+        eprintln!("q4x_flat_tile_matches_grouped: max_diff={md:.4e} bad={bad}/{}", t * h);
+        assert!(md < 1e-3, "max diff {md}");
+    }
+
     #[test]
     fn stage8_route_topk_matches_keel_epilogues() {
         use crate::core::KvFmt;

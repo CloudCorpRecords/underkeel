@@ -72,6 +72,19 @@ pub fn p39_hybrid_override() -> i32 {
     P39_HYBRID_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// PHASE41: in-process override for the flat-tile FP16-MMA expert
+/// stage gate (-1 = env decides, 0 = forced off, 1 = forced on).
+static P41_TILE32_OVERRIDE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_p41_tile32_override(v: i32) {
+    P41_TILE32_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn p41_tile32_override() -> i32 {
+    P41_TILE32_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// PHASE38: in-process override for the FA2-MMA prefill attention
 /// gate harness (-1 = env decides, 0 = forced off, 1 = forced on).
 static ATTN_FA2_OVERRIDE: std::sync::atomic::AtomicI32 =
@@ -1932,6 +1945,10 @@ impl GgufLlm {
         self.rt.set_fa_decode(on);
     }
 
+    pub fn fa_version(&self) -> u32 {
+        self.rt.fa_version()
+    }
+
     /// Ensure at least `needed` free KV slots remain by performing GPU RoPE-aware
     /// Attention-Sink KV shifting (preserving the first `n_keep` sink tokens).
     /// Returns the number of discarded tokens (`0` if no shift was needed).
@@ -3612,7 +3629,7 @@ impl GgufLlm {
         if !self.prefix_cache {
             self.reset();
             if !prefix.is_empty() {
-                self.prefill(prefix, batch_prefill);
+                self.prefill_ex(prefix, batch_prefill, false);
                 self.cached_tokens.extend_from_slice(prefix);
             }
             return 0;
@@ -3627,7 +3644,7 @@ impl GgufLlm {
         self.pos = lcp;
         self.last_prefix_hits = lcp;
         if lcp < prefix.len() {
-            self.prefill(&prefix[lcp..], batch_prefill);
+            self.prefill_ex(&prefix[lcp..], batch_prefill, false);
             self.cached_tokens.extend_from_slice(&prefix[lcp..]);
         }
         lcp
@@ -4497,10 +4514,9 @@ impl GgufLlm {
                 rt.ensure_x_ht((q_dim * k_pad * 2) as u64);
             }
             if p37_expert_gemm {
-                // x_ht scratch for the widest expert input (gate/up
-                // read `hidden` columns) at the grouped-row padded
-                // batch (arena capacity bound).
-                rt.ensure_x_ht((hidden * MOE_PREFILL_ROWS * 2) as u64);
+                // x_ht scratch for both expert input (hidden) and fused
+                // gate+up->x_ht_mid (ff) at the grouped-row padded batch.
+                rt.ensure_x_ht(((hidden + ff) * MOE_PREFILL_ROWS * 2) as u64);
             }
             // (graph base, graph row, batch base, batch row), in elems.
             let table: [(Act, usize, Act, usize); 7] = [
@@ -4532,24 +4548,38 @@ impl GgufLlm {
                         runtime.encode_embed_b(enc, tokens, plan.bx),
                         "MoE batch embed failed"
                     );
+                    runtime.maybe_barrier(enc);
                 }
+                let mut last_x_ht: Option<(Act, usize)> = None;
                 for op in seg {
                     match op {
                         Op::RmsNorm { x, y, w, n, eps, .. } => {
+                            if last_x_ht.is_some() { runtime.maybe_barrier(enc); }
+                            last_x_ht = None;
                             assert!(
                                 runtime.encode_rms_b(enc, *x, *y, *w, *n, *eps, t_n),
                                 "batch rms failed"
                             );
+                            runtime.maybe_barrier(enc);
                         }
                         Op::Matvec { w, x, y, inn, out, cap, .. } => {
                             let yb = if *y == plan.bqkv { plan.pq } else { *y };
+                            let reuse_ht = last_x_ht == Some((*x, *inn));
+                            if !reuse_ht && last_x_ht.is_some() {
+                                runtime.maybe_barrier(enc);
+                            }
                             let p36_done = p36_gemm && {
                                 let xs = ((map_off(*x, 1) - map_off(*x, 0)) / 4) as usize;
                                 let ys = ((map_off(*y, 1) - map_off(*y, 0)) / 4) as usize;
-                                xs == *inn && ys == *out && runtime.encode_matvec_gemm(
-                                    enc, *w, *x, yb, *inn, *out, *cap, t_n,
+                                xs == *inn && ys == *out && runtime.encode_matvec_gemm_ex(
+                                    enc, *w, *x, yb, *inn, *out, *cap, t_n, reuse_ht,
                                 )
                             };
+                            if p36_done {
+                                last_x_ht = Some((*x, *inn));
+                            } else {
+                                last_x_ht = None;
+                            }
                             if p36_done {
                                 // dispatched above
                             } else if std::env::var("UNDERKEEL_R9_A_OLD").is_ok() {
@@ -4571,6 +4601,7 @@ impl GgufLlm {
                                     );
                                     s += consume;
                                 }
+                                runtime.maybe_barrier(enc);
                             } else {
                                 match w.fmt {
                                     Fmt::Q4_K => runtime.encode_q4k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
@@ -4579,15 +4610,21 @@ impl GgufLlm {
                                     Fmt::Q8_0 => runtime.encode_q8_0_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
                                     _ => unreachable!("segment matvec fmt escaped the batch classifier"),
                                 }
+                                runtime.maybe_barrier(enc);
                             }
                         }
                         Op::AddBias { v, b, n } => {
+                            if last_x_ht.is_some() { runtime.maybe_barrier(enc); }
+                            last_x_ht = None;
                             assert!(
                                 runtime.encode_addbias_b(enc, *v, *b, *n, t_n),
                                 "batch addbias failed"
                             );
+                            runtime.maybe_barrier(enc);
                         }
                         Op::StdPrep { q, k: kk, v, layer, nq, nk, fr, heads, kvh, hd, rope_dim, rope_neox, eps } => {
+                            if last_x_ht.is_some() { runtime.maybe_barrier(enc); }
+                            last_x_ht = None;
                             let batched = !p38_skip_prep && r10_prep_b && runtime.encode_std_prep_b(
                                 enc, kv,
                                 map_off(*q, 0), map_off(*kk, 0), map_off(*v, 0),
@@ -4610,8 +4647,11 @@ impl GgufLlm {
                                     runtime.encode_op(enc, &o2, kv, start_pos + t);
                                 }
                             }
+                            runtime.maybe_barrier(enc);
                         }
                         Op::Attn { q, out, layer, heads, hd, kvh, win, scale, prep, .. } => {
+                            if last_x_ht.is_some() { runtime.maybe_barrier(enc); }
+                            last_x_ht = None;
                             let fa2 = !p38_skip_attn && p38_attn && prep.is_none() && t_n >= 32
                                 && (*hd == 64 || *hd == 128) && runtime.encode_attn_fa2_mma(
                                 enc, map_off(*q, 0), kv, *layer, map_off(*out, 0),
@@ -4639,16 +4679,21 @@ impl GgufLlm {
                                     runtime.encode_op(enc, &o2, kv, start_pos + t);
                                 }
                             }
+                            runtime.maybe_barrier(enc);
                         }
                         Op::ResNorm { bf, bx, bh, wnext, n, eps } => {
+                            if last_x_ht.is_some() { runtime.maybe_barrier(enc); }
+                            last_x_ht = None;
                             assert!(
                                 runtime.encode_resnorm_b(enc, *bf, *bx, *bh, *wnext, *n, *eps, t_n),
                                 "batch resnorm failed"
                             );
+                            runtime.maybe_barrier(enc);
                         }
                         _ => unreachable!("segment op escaped the batch classifier"),
                     }
                 }
+                if last_x_ht.is_some() { runtime.maybe_barrier(enc); }
                 let router = layer.router_w.expect("F32 router");
                 let batched_route = r10_route_b && runtime.encode_moe_route_b(
                     enc,
@@ -4681,6 +4726,7 @@ impl GgufLlm {
                         );
                     }
                 }
+                runtime.maybe_barrier(enc);
             };
 
             let skip_exp = std::env::var("UNDERKEEL_R9_SKIP_EXPERTS").is_ok();
@@ -4693,28 +4739,61 @@ impl GgufLlm {
                 && ff % 256 == 0
                 && !b_old
                 && !b_nodual
-                && std::env::var("UNDERKEEL_P41_TILE32").map(|v| v != "0").unwrap_or(true);
+                && match p41_tile32_override() {
+                    0 => false,
+                    1 => true,
+                    _ => std::env::var("UNDERKEEL_P41_TILE32").map(|v| v != "0").unwrap_or(true),
+                };
+            let p41_split_t: usize = std::env::var("UNDERKEEL_P41_SPLIT_T")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             let enc_submit_b = |runtime: &Runtime, enc: &metal::ComputeCommandEncoderRef, li: usize,
                                 groups: &[(usize, usize, usize)], rows_used: usize, max_cnt: usize,
                                 n_small: usize, small_rows: usize, max_cnt_small: usize, max_cnt_big: usize,
                                 ntiles: usize| {
                 let layer = &plan.layers[li];
                 runtime.encode_gather_rows(enc, plan.bh, plan.pidx, plan.pgx, rows_used, hidden);
-                if p41_tile32 && ntiles > 0
+                if p41_tile32 && (ntiles > 0 || n_small > 0)
                     && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K
                     && matches!(layer.down.fmt, Fmt::Q4_K | Fmt::Q6_K)
                 {
-                    // Flat-tile FP16-MMA fused Gate+Up+SiLU + flat-tile Down:
-                    // zero f32->f16 transpose pass, zero pgg/pgu/silu DRAM round-trip,
-                    // zero maxw wasted threadgroups.
-                    runtime.encode_moe_q4k_tile32_dual_f16mma(
-                        enc, layer.gate.off, layer.up.off, plan.ptiles,
-                        plan.pgx, plan.pgm, ff, hidden, ntiles,
-                    );
-                    let ok_down = runtime.encode_moe_tile32_f16mma(
-                        enc, layer.down, plan.ptiles, plan.pgm, plan.pgo, hidden, ff, ntiles,
-                    );
-                    debug_assert!(ok_down, "tile32 down declined after fmt check");
+                    // Flat-tile DIRECT_B BN=32 FP16-MMA fused Gate+Up+SiLU -> x_ht_mid
+                    // + flat-tile DIRECT_B BN=32 Down (BK=64 Q4_K / BK=32 Q6_K, 8 accs/SG,
+                    // single-pass 8 KB epilogue, zero pgg/pgu/silu/pgm/2nd-transpose,
+                    // zero maxw wasted threadgroups).
+                    if ntiles > 0 {
+                        let (k_pad, x_ht_mid_off) = runtime.encode_moe_q4k_tile32_dual_f16mma(
+                            enc, layer.gate.off, layer.up.off, plan.ptiles,
+                            plan.pgx, ff, hidden, rows_used, ntiles,
+                        ).expect("tile32 DIRECT_B dual declined");
+                        let ok_down = runtime.encode_moe_tile32_f16mma(
+                            enc, layer.down, plan.ptiles, x_ht_mid_off, plan.pgo,
+                            hidden, ff, k_pad, rows_used, ntiles,
+                        );
+                        debug_assert!(ok_down, "tile32 DIRECT_B down declined after fmt check");
+                    }
+                    if n_small > 0 {
+                        if q4k_small_mma && hidden % 256 == 0 && max_cnt_small > 0 {
+                            runtime.encode_q4k_grouped_dual_f32(
+                                enc, layer.gate.off, layer.up.off, plan.pgroups,
+                                plan.pgx, plan.pgm, ff, hidden, n_small, max_cnt_small,
+                            );
+                        } else {
+                            runtime.encode_q4k_dual_b(enc, layer.gate.off, layer.up.off, plan.peid, plan.pgx, plan.pgm, ff, hidden, small_rows, hidden as u64);
+                        }
+                        match layer.down.fmt {
+                            Fmt::Q4_K if q4k_small_mma && ff % 256 == 0 && max_cnt_small > 0 => {
+                                runtime.encode_q4k_grouped_f32(
+                                    enc, layer.down.off, plan.pgroups,
+                                    plan.pgm, plan.pgo, hidden, ff, n_small, max_cnt_small,
+                                );
+                            }
+                            Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, small_rows, ff as u64),
+                            Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, small_rows, ff as u64, crate::keel::q6k_repack_enabled()),
+                            _ => unreachable!("down fmt escaped moe_fused_ok"),
+                        }
+                    }
                 } else if b_old {
                     assert!(
                         !crate::keel::q6k_repack_enabled(),
@@ -4832,7 +4911,7 @@ impl GgufLlm {
                         }
                     } else if !p37_down {
                         match layer.down.fmt {
-                            Fmt::Q4_K if q4k_small_mma && ff % 256 == 0 && max_cnt > 0 => {
+                            Fmt::Q4_K if r10_grouped && q4k_small_mma && ff % 256 == 0 && max_cnt > 0 => {
                                 runtime.encode_q4k_grouped_f32(
                                     enc, layer.down.off, plan.pgroups,
                                     plan.pgm, plan.pgo, hidden, ff, groups.len(), max_cnt,
@@ -4856,12 +4935,17 @@ impl GgufLlm {
             {
                 rt.read_act(plan.pbids, ids_f);
                 groups.clear();
-                let eff_split = if p41_tile32 { 0 } else { split_t };
+                let eff_split = if p41_tile32 { p41_split_t } else { split_t };
                 let rows_used = moe_group_rows(ids_f, t_n, k, n_expert, plan.pidx, plan.pslotrow, plan.peid, rt, groups, eff_split);
+                let n_small = if eff_split > 0 {
+                    groups.iter().take_while(|&&(_, _, c)| c < eff_split).count()
+                } else {
+                    0
+                };
                 let mut ntiles = 0usize;
                 if p41_tile32 {
-                    let mut tf: Vec<f32> = Vec::with_capacity(groups.len() * 8);
-                    for &(e, r0, c) in groups.iter() {
+                    let mut tf: Vec<f32> = Vec::with_capacity((groups.len() - n_small) * 8);
+                    for &(e, r0, c) in groups[n_small..].iter() {
                         let mut m0 = 0usize;
                         while m0 < c {
                             tf.push(f32::from_bits(e as u32));
@@ -4872,7 +4956,18 @@ impl GgufLlm {
                             m0 += 32;
                         }
                     }
-                    rt.write_act(plan.ptiles, &tf);
+                    if !tf.is_empty() {
+                        rt.write_act(plan.ptiles, &tf);
+                    }
+                    if n_small > 0 {
+                        let mut gf: Vec<f32> = Vec::with_capacity(n_small * 3);
+                        for &(e, r0, c) in groups[..n_small].iter() {
+                            gf.push(f32::from_bits(e as u32));
+                            gf.push(f32::from_bits(r0 as u32));
+                            gf.push(f32::from_bits(c as u32));
+                        }
+                        rt.write_act(plan.pgroups, &gf);
+                    }
                 } else if r10_grouped || p37_expert_gemm {
                     let mut gf: Vec<f32> = Vec::with_capacity(groups.len() * 3);
                     for &(e, r0, c) in groups.iter() {
@@ -4883,11 +4978,6 @@ impl GgufLlm {
                     rt.write_act(plan.pgroups, &gf);
                 }
                 let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
-                let n_small = if eff_split > 0 {
-                    groups.iter().take_while(|&&(_, _, c)| c < eff_split).count()
-                } else {
-                    0
-                };
                 let small_rows = if n_small == 0 {
                     0
                 } else if n_small < groups.len() {
@@ -4901,7 +4991,119 @@ impl GgufLlm {
             };
 
             let n_layers = plan.layers.len();
-            if n_layers > 0 {
+            let all_tile32_ok = p41_tile32
+                && p41_split_t == 0
+                && n_expert <= 256
+                && !time_t
+                && !p37_stats
+                && !p40_stats
+                && std::env::var("UNDERKEEL_P41_GPU_GROUP").map(|v| v != "0").unwrap_or(true)
+                && plan.layers.iter().all(|l| {
+                    l.gate.fmt == Fmt::Q4_K
+                        && l.up.fmt == Fmt::Q4_K
+                        && matches!(l.down.fmt, Fmt::Q4_K | Fmt::Q6_K)
+                });
+            if n_layers > 0 && all_tile32_ok {
+                // Single-submit full-chunk MoE prefill: all N layers + optional lm_head/argmax
+                // in ONE Metal command buffer using GPU adaptive BN=64/BN=32 grouping + indirect dispatch!
+                let total_rows = t_n * k;
+                let split64: usize = std::env::var("UNDERKEEL_P41_SPLIT64")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(32);
+                let use_conc = std::env::var("UNDERKEEL_P41_CONCURRENT").map(|v| v != "0").unwrap_or(true);
+                let enc_tail = |runtime: &Runtime, enc: &metal::ComputeCommandEncoderRef| {
+                    runtime.moe_argmax_fresh.set(false);
+                    let mut lm = plan.lm.clone();
+                    if let Op::Matvec { x, .. } = &mut lm {
+                        *x = plan.bh + ((t_n - 1) * hidden * 4) as u64;
+                    }
+                    runtime.encode_op(enc, &lm, kv, start_pos + t_n - 1);
+                    if runtime.encode_argmax_logits(enc, graph.logits, graph.vocab) {
+                        runtime.moe_argmax_fresh.set(true);
+                    }
+                };
+                if use_conc {
+                    let k_pad = (total_rows + 63 + 63) & !63;
+                    let x_ht_mid_off = (hidden * k_pad * 2) as u64;
+                    let tail_opt = if want_pred { Some(enc_tail) } else { None };
+                    rt.submit_encoder_concurrent_layers(
+                        n_layers,
+                        |runtime, enc, li| {
+                            // Encoder A (direct grids only): Q/K/V overlap + Attn + O + Router
+                            // + moe_group_tiles_gpu + gather->x_ht_in. End of Encoder A guarantees
+                            // indirect args in plan.pgroups are visible to Command Processor!
+                            enc_submit_a(runtime, enc, li);
+                            runtime.encode_moe_group_tiles_gpu(
+                                enc, plan.pbids, plan.pidx, plan.pslotrow, plan.ptiles, plan.pgroups,
+                                t_n, k, n_expert, ff.div_ceil(64), ff.div_ceil(32), hidden.div_ceil(64), split64,
+                            );
+                            runtime.maybe_barrier(enc);
+                            let res = runtime.encode_moe_gather_to_xht_f16(
+                                enc, plan.bh, plan.pidx, ff, hidden, total_rows,
+                            );
+                            debug_assert!(res == Some((k_pad, x_ht_mid_off)));
+                        },
+                        |runtime, enc, li| {
+                            // Encoder B (indirect grids): tile32_dual || tile64_dual concurrent,
+                            // then tile32_down || tile64_down concurrent, then bcombine+resnorm.
+                            let layer = &plan.layers[li];
+                            let ok_dual = runtime.encode_moe_q4k_tile32_dual_f16mma_ht(
+                                enc, layer.gate.off, layer.up.off, plan.ptiles, plan.pgroups,
+                                x_ht_mid_off, ff, hidden, k_pad, total_rows,
+                            );
+                            debug_assert!(ok_dual, "tile32/64 indirect dual declined");
+                            runtime.maybe_barrier(enc);
+                            let ok_down = runtime.encode_moe_tile32_f16mma_ex(
+                                enc, layer.down, plan.ptiles, Some(plan.pgroups + 16), x_ht_mid_off,
+                                plan.pgo, hidden, ff, k_pad, total_rows, 0,
+                            );
+                            debug_assert!(ok_down, "tile32/64 indirect down declined");
+                            runtime.maybe_barrier(enc);
+                            runtime.encode_moe_bcombine_resnorm_b(
+                                enc, plan.pgo, plan.pslotrow, plan.pbscales,
+                                plan.bx, plan.bh, layer.next_norm, hidden, k, eps, t_n,
+                            );
+                        },
+                        tail_opt,
+                    );
+                } else {
+                    rt.submit_encoder(|runtime, enc| {
+                        for li in 0..n_layers {
+                            enc_submit_a(runtime, enc, li);
+                            runtime.encode_moe_group_tiles_gpu(
+                                enc, plan.pbids, plan.pidx, plan.pslotrow, plan.ptiles, plan.pgroups,
+                                t_n, k, n_expert, ff.div_ceil(64), ff.div_ceil(32), hidden.div_ceil(64), split64,
+                            );
+                            let layer = &plan.layers[li];
+                            let (k_pad, x_ht_mid_off) = runtime.encode_moe_q4k_tile32_dual_f16mma_ex(
+                                enc, layer.gate.off, layer.up.off, plan.ptiles, Some(plan.pgroups),
+                                Some(plan.pidx), plan.bh, ff, hidden, total_rows, 0,
+                            ).expect("tile32/64 indirect dual declined");
+                            let ok_down = runtime.encode_moe_tile32_f16mma_ex(
+                                enc, layer.down, plan.ptiles, Some(plan.pgroups + 16), x_ht_mid_off,
+                                plan.pgo, hidden, ff, k_pad, total_rows, 0,
+                            );
+                            debug_assert!(ok_down, "tile32/64 indirect down declined");
+                            runtime.encode_moe_bcombine_resnorm_b(
+                                enc, plan.pgo, plan.pslotrow, plan.pbscales,
+                                plan.bx, plan.bh, layer.next_norm, hidden, k, eps, t_n,
+                            );
+                        }
+                        if want_pred {
+                            enc_tail(runtime, enc);
+                        }
+                    });
+                }
+                if want_pred {
+                    if rt.moe_argmax_fresh.get() {
+                        rt.moe_argmax_fresh.set(false);
+                        pred = Some(rt.argmax_result());
+                    } else {
+                        lm_logits = rt.act_slice(graph.logits, graph.vocab).to_vec();
+                    }
+                }
+            } else if n_layers > 0 {
                 let merge_ba = !time_t && std::env::var("UNDERKEEL_R9_UNMERGE").is_err();
                 let t0 = std::time::Instant::now();
                 rt.submit_encoder(|runtime, enc| enc_submit_a(runtime, enc, 0));
@@ -5041,6 +5243,13 @@ impl GgufLlm {
     }
 
     pub fn prefill(&mut self, tokens: &[u32], batch_prefill: bool) -> Option<u32> {
+        self.prefill_ex(tokens, batch_prefill, true)
+    }
+
+    /// Prefill `tokens` into KV cache starting at `self.pos`. When `want_pred` is false
+    /// (e.g., `sync_prefix` / `generate_n1`), skips `lm_head` + argmax on EVERY chunk
+    /// (including the last); when `want_pred` is true, still skips them on intermediate chunks.
+    pub fn prefill_ex(&mut self, tokens: &[u32], batch_prefill: bool, want_pred: bool) -> Option<u32> {
         let max_b = if self.rt.prefill_fp16_mma { MAX_BATCH } else { 32 };
         let pbatch: usize = std::env::var("LLM_PREFILL_BATCH")
             .ok()
@@ -5060,7 +5269,7 @@ impl GgufLlm {
             while i < tokens.len() {
                 let t = (tokens.len() - i).min(chunk_t);
                 self.ensure_capacity(t);
-                last = self.prefill_moe_chunk(&tokens[i..i + t], i + t == tokens.len());
+                last = self.prefill_moe_chunk(&tokens[i..i + t], want_pred && i + t == tokens.len());
                 self.pos += t;
                 i += t;
             }
@@ -5077,7 +5286,7 @@ impl GgufLlm {
             while i < tokens.len() {
                 let t = (tokens.len() - i).min(MOE_PREFILL_T);
                 self.ensure_capacity(t);
-                last = self.prefill_moe_chunk(&tokens[i..i + t], i + t == tokens.len());
+                last = self.prefill_moe_chunk(&tokens[i..i + t], want_pred && i + t == tokens.len());
                 self.pos += t;
                 i += t;
             }
@@ -5092,32 +5301,29 @@ impl GgufLlm {
                 let max_free = self.kv.cap.saturating_sub(self.n_keep).max(2);
                 k = k.min(max_free);
                 self.ensure_capacity(k);
-                let preds = self
-                    .rt
-                    .encode_batch_greedy(&self.graph, &self.kv, self.pos, &tokens[i..i + k], false)
-                    .expect("batched prefill failed");
-                last = preds.last().copied();
+                let need_pred = want_pred && i + k == tokens.len();
+                if need_pred {
+                    let preds = self
+                        .rt
+                        .encode_batch_greedy(&self.graph, &self.kv, self.pos, &tokens[i..i + k], false)
+                        .expect("batched prefill failed");
+                    last = preds.last().copied();
+                } else {
+                    assert!(
+                        self.rt
+                            .encode_batch_prefill_nopred(&self.graph, &self.kv, self.pos, &tokens[i..i + k]),
+                        "batched prefill (no-pred) failed"
+                    );
+                }
                 self.pos += k;
                 i += k;
             } else {
                 self.ensure_capacity(1);
+                let need_pred = want_pred && i + 1 == tokens.len();
                 let pred = if self.moe.is_some() {
-                    // ROUND8 (copy-only): intermediate prefill tokens
-                    // skip the lm_head GPU work too (the Round 6 change
-                    // only skipped the CPU readback). KV state is
-                    // unaffected: lm_head is a terminal read of the
-                    // final hidden state. The final token of the call
-                    // keeps the full forward, preserving the return
-                    // value exactly.
-                    self.moe_skip_lm = i + 1 != tokens.len();
+                    self.moe_skip_lm = !need_pred;
                     self.forward_moe(tokens[i]);
-                    // ROUND6 (copy-only): only the final prompt token needs
-                    // the lm_head + CPU argmax readback; intermediate
-                    // prefill tokens skip both (their predictions are
-                    // discarded by the caller anyway). Command buffers
-                    // execute in submission order, so act-buffer reuse
-                    // across the queued forwards stays hazard-free.
-                    if i + 1 == tokens.len() {
+                    if need_pred {
                         self.moe_token()
                     } else {
                         0

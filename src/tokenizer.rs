@@ -462,7 +462,10 @@ impl Tokenizer {
             }
             if add_generation_prompt {
                 s.push_str("<|im_start|>assistant\n");
-                if self.arch == "qwen3" && !thinking && self.token_to_id.contains_key("<think>") {
+                if matches!(self.arch.as_str(), "qwen3" | "qwen3moe" | "qwen3vl" | "qwen4exp")
+                    && !thinking
+                    && self.token_to_id.contains_key("<think>")
+                {
                     s.push_str("<think>\n\n</think>\n\n");
                 }
             }
