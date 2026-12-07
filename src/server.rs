@@ -386,7 +386,15 @@ fn parse_opts(req: &Value, default_ngram: Option<usize>) -> GenerateOptions {
         .get("seed")
         .and_then(|v| v.as_u64())
         .unwrap_or_else(unix_ts);
-    let thinking = req.get("thinking").and_then(|v| v.as_bool()).unwrap_or(false);
+    let thinking = req
+        .get("thinking")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            req.get("chat_template_kwargs")
+                .and_then(|k| k.get("enable_thinking"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false);
     let ngram_k = match req.get("ngram") {
         Some(Value::Number(n)) => n.as_u64().map(|x| x as usize).filter(|&x| x >= 2),
         Some(Value::Null) => default_ngram,

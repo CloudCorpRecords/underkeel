@@ -172,6 +172,7 @@ pub struct UnderkeelEngine {
     pub max_ctx: usize,
     pub kv_fmt: KvFmt,
     pub tokenizer: Tokenizer,
+    last_prefix_hits: usize,
     backend: Backend,
 }
 
@@ -249,6 +250,7 @@ impl UnderkeelEngine {
                             max_ctx: max_ctx.max(256),
                             kv_fmt: KvFmt::F32,
                             tokenizer,
+                            last_prefix_hits: 0,
                             backend: Backend::Qwen4 {
                                 model: Qwen4Backend::Metal(mm),
                                 cached_tokens: Vec::new(),
@@ -275,6 +277,7 @@ impl UnderkeelEngine {
                         max_ctx: max_ctx.max(256),
                         kv_fmt: KvFmt::F32,
                         tokenizer,
+                        last_prefix_hits: 0,
                         backend: Backend::Qwen4 { model: Qwen4Backend::Cpu(qm), cached_tokens: Vec::new() },
                     });
                 }
@@ -375,6 +378,7 @@ impl UnderkeelEngine {
             max_ctx,
             kv_fmt: actual_kv_fmt,
             tokenizer,
+            last_prefix_hits: 0,
             backend,
         })
     }
@@ -416,8 +420,7 @@ impl UnderkeelEngine {
         match &self.backend {
             Backend::Standard(llm) => llm.last_prefix_hits,
             Backend::Cpu { .. } => 0,
-            Backend::Gemma4 { .. } => 0,
-            Backend::Qwen4 { .. } => 0,
+            Backend::Gemma4 { .. } | Backend::Qwen4 { .. } => self.last_prefix_hits,
         }
     }
 
@@ -702,6 +705,7 @@ impl UnderkeelEngine {
                     .count();
                 cached_tokens.truncate(lcp);
                 cache.len = lcp;
+                self.last_prefix_hits = lcp;
 
                 let t0 = std::time::Instant::now();
                 // Batched prefill for remaining prefix tokens (k <= 64 via FP16-MMA!)
@@ -885,6 +889,7 @@ impl UnderkeelEngine {
                     cached_tokens.clear();
                     lcp = 0;
                 }
+                self.last_prefix_hits = lcp;
                 let t0 = std::time::Instant::now();
                 let mut feed_failed = false;
                 match model.feed(&want[lcp..]) {
@@ -1326,7 +1331,12 @@ impl UnderkeelEngine {
         // under the fully bit-exact class; arms then run the
         // promoted defaults (ATTN on, EXPERT on, P39 on) with the
         // early exit off (control) and on (candidate).
-        let p40_gate = std::env::var("UNDERKEEL_FAGATE_P40").is_ok_and(|v| v != "0");
+        let p41_gate = std::env::var("UNDERKEEL_FAGATE_P41").is_ok_and(|v| v != "0");
+        let p40_gate = p41_gate || std::env::var("UNDERKEEL_FAGATE_P40").is_ok_and(|v| v != "0");
+        let gtag = if p41_gate { "P41" } else { "P40" };
+        if p41_gate {
+            crate::gguf_llm::set_p41_tile32_override(0);
+        }
         if p40_gate {
             crate::gguf_llm::set_attn_fa2_override(0);
             crate::gguf_llm::set_expert_gemm_override(0);
@@ -1871,11 +1881,21 @@ impl UnderkeelEngine {
             // (not teacher-forced) and the first divergence from
             // the recorded stock chain is reported — this answers
             // the generation-identity question directly.
-            for (name, ov) in [("control (P40 off)", 0i32), ("candidate (P40 on)", 1i32)] {
+            let arms: [(&str, i32); 2] = if p41_gate {
+                [("control (P41 off)", 0i32), ("candidate (P41 on)", 1i32)]
+            } else {
+                [("control (P40 off)", 0i32), ("candidate (P40 on)", 1i32)]
+            };
+            for (name, ov) in arms {
                 crate::gguf_llm::set_attn_fa2_override(1);
                 crate::gguf_llm::set_expert_gemm_override(1);
                 crate::gguf_llm::set_p39_hybrid_override(1);
-                crate::core::set_p40_exit_override(ov);
+                if p41_gate {
+                    crate::core::set_p40_exit_override(1);
+                    crate::gguf_llm::set_p41_tile32_override(ov);
+                } else {
+                    crate::core::set_p40_exit_override(ov);
+                }
                 llm.set_fa_decode(false);
                 llm.set_kv_fmt(KvFmt::F32);
                 let mut tot_pos = 0usize;
@@ -1913,7 +1933,7 @@ impl UnderkeelEngine {
                     }
                     let pn = gen as f64;
                     println!(
-                        "fagate P40 {name} stream prompt_len={}: positions={gen} agree={p_agree} ({:.4}%) meanKL(ref||cfg)={:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={:.3e}",
+                        "fagate {gtag} {name} stream prompt_len={}: positions={gen} agree={p_agree} ({:.4}%) meanKL(ref||cfg)={:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={:.3e}",
                         prompt.len(),
                         100.0 * p_agree as f64 / pn,
                         p_kl_rc / pn,
@@ -1937,7 +1957,7 @@ impl UnderkeelEngine {
                     "GATE FAIL"
                 };
                 println!(
-                    "fagate P40 CONFIG {name}: positions={tot_pos} agree={tot_agree} ({agree_pct:.4}%) meanKL(ref||cfg)={mean_kl:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={max_kl_rc:.3e} max|dlogit|={max_dlogit:.6} -> {verdict}",
+                    "fagate {gtag} CONFIG {name}: positions={tot_pos} agree={tot_agree} ({agree_pct:.4}%) meanKL(ref||cfg)={mean_kl:.3e} meanKL(cfg||ref)={:.3e} maxKL(ref||cfg)={max_kl_rc:.3e} max|dlogit|={max_dlogit:.6} -> {verdict}",
                     sum_kl_cr / n
                 );
             }
@@ -1946,6 +1966,9 @@ impl UnderkeelEngine {
             crate::gguf_llm::set_expert_gemm_override(1);
             crate::gguf_llm::set_p39_hybrid_override(1);
             crate::core::set_p40_exit_override(1);
+            if p41_gate {
+                crate::gguf_llm::set_p41_tile32_override(1);
+            }
             llm.set_fa_decode(false);
             llm.set_kv_fmt(KvFmt::F32);
             for (prompt, inputs, _rows) in &chains {
@@ -1963,11 +1986,11 @@ impl UnderkeelEngine {
                 }
                 match first_div {
                     None => println!(
-                        "fagate P40 fresh-chain prompt_len={}: IDENTICAL over {gen} tokens",
+                        "fagate {gtag} fresh-chain prompt_len={}: IDENTICAL over {gen} tokens",
                         prompt.len()
                     ),
                     Some(d) => println!(
-                        "fagate P40 fresh-chain prompt_len={}: first divergence at generated position {d} of {gen}",
+                        "fagate {gtag} fresh-chain prompt_len={}: first divergence at generated position {d} of {gen}",
                         prompt.len()
                     ),
                 }
@@ -1976,18 +1999,23 @@ impl UnderkeelEngine {
             crate::gguf_llm::set_expert_gemm_override(-1);
             crate::gguf_llm::set_p39_hybrid_override(-1);
             crate::core::set_p40_exit_override(-1);
+            crate::gguf_llm::set_p41_tile32_override(-1);
         }
-        let configs: [(&str, KvFmt, bool); 4] = [
+        let configs: [(&str, KvFmt, bool); 5] = [
             ("control (f32, FA off)", KvFmt::F32, false),
             ("f16 KV (Step 0)", KvFmt::F16, false),
             ("FA decode (f32 KV)", KvFmt::F32, true),
             ("FA decode (f16 KV)", KvFmt::F16, true),
+            ("FA decode (q8_0 KV)", KvFmt::Q8_0, true),
         ];
         for (name, kv, fa) in configs {
             if idx3_gate || gemm_gate || expert_gate || attn_gate || p40_gate {
                 break;
             }
             llm.set_fa_decode(fa);
+            if kv == KvFmt::Q8_0 && llm.fa_version() < 4 {
+                continue;
+            }
             llm.set_kv_fmt(kv);
             let mut tot_pos = 0usize;
             let mut tot_agree = 0usize;

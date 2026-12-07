@@ -1157,17 +1157,14 @@ kernel void {fn_name}(
             device const uchar* qh = rb + 128 + q_off_h;
             device const char* sc = (device const char*)(rb + 192 + is);
             float d = float(*(device const half*)(rb + 208));
-            float4 sums = float4(0.0f);
-            #pragma unroll
-            for (uint l = 0; l < 4; l++) {{
-                uint q1b = q1[l];
-                uint q2b = q2[l];
-                uint qhb = qh[l];
-                sums.x += ya[l] * (float(int((q1b & 0x0Fu) | ((qhb & 0x03u) << 4))) - 32.0f);
-                sums.y += yb[l] * (float(int((q2b & 0x0Fu) | ((qhb & 0x0Cu) << 2))) - 32.0f);
-                sums.z += yc[l] * (float(int((q1b >> 4) | (qhb & 0x30u))) - 32.0f);
-                sums.w += yd[l] * (float(int((q2b >> 4) | ((qhb & 0xC0u) >> 2))) - 32.0f);
-            }}
+            uchar4 a4 = as_type<uchar4>(ushort2(*(device const packed_ushort2*)q1));
+            uchar4 b4 = as_type<uchar4>(ushort2(*(device const packed_ushort2*)q2));
+            uchar4 h4 = as_type<uchar4>(ushort2(*(device const packed_ushort2*)qh));
+            float4 sums;
+            sums.x = dot(ya, float4(int4((a4 & uchar(0x0Fu)) | ((h4 & uchar(0x03u)) << uchar(4u))) - 32));
+            sums.y = dot(yb, float4(int4((b4 & uchar(0x0Fu)) | ((h4 & uchar(0x0Cu)) << uchar(2u))) - 32));
+            sums.z = dot(yc, float4(int4((a4 >> uchar(4u))   | (h4 & uchar(0x30u))) - 32));
+            sums.w = dot(yd, float4(int4((b4 >> uchar(4u))   | ((h4 & uchar(0xC0u)) >> uchar(2u))) - 32));
             float tot = d * (sums.x * float(sc[0]) + sums.y * float(sc[2])
                            + sums.z * float(sc[4]) + sums.w * float(sc[6]));
             if (row == 0) {{ sumf0 += tot; }} else {{ sumf1 += tot; }}
@@ -1179,6 +1176,115 @@ kernel void {fn_name}(
 {cap_code}        if (first_row < {rows}u) y[first_row] = t0;
         if (first_row + 1u < {rows}u) y[first_row + 1u] = t1;
     }}
+}}
+"#
+        )
+    }
+
+    /// Parameterized Q6_K matvec with explicit `(nsg, nr)` geometry (`nr` in `1..=4`)
+    /// and branchless `packed_ushort2` loads (unconditionally 2B-aligned for 210B blocks,
+    /// zero warp divergence). Shares `x` loads across `nr` rows per simdgroup.
+    /// Keeps stock `(tid, ix)` lane mapping by default (0-ULP bit-identical); optional
+    /// `UNDERKEEL_Q6K_CONTIG=1` tests contiguous 16-lane superblock mapping (`ix = lane / 16`).
+    pub fn msl_q6k_geo(&self, rows: usize, cols: usize, cap: f32, nsg: usize, nr: usize) -> String {
+        assert!(cols % 256 == 0, "q6k cols must be a multiple of 256");
+        assert!(rows > 0 && (1..=4).contains(&nr) && (1..=8).contains(&nsg));
+        assert!(self.eps().is_none(), "msl_q6k_geo does not yet lower RmsNorm");
+        let nb = cols / 256;
+        let row_bytes = nb * 210;
+        let fn_name = format!("keel_{}_q6k", self.name);
+        let exact_rows = rows % (nsg * nr) == 0;
+        let contig = std::env::var("UNDERKEEL_Q6K_CONTIG").map(|v| v == "1").unwrap_or(false);
+        let lane_map = if contig {
+            "    const uint ix  = lane / 16u;\n    const uint tid = lane % 16u;"
+        } else {
+            "    const uint tid = lane / 2u;\n    const uint ix  = lane % 2u;"
+        };
+        let mut decl_sums = String::new();
+        let mut row_body = String::new();
+        let mut red_sums = String::new();
+        let mut write_sums = String::new();
+        for r in 0..nr {
+            decl_sums.push_str(&format!("    float sumf{r} = 0.0f;\n"));
+            let rb_expr = if exact_rows {
+                format!("device const uchar* rb = blk + {}ul;", r * row_bytes)
+            } else {
+                format!(
+                    "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rb = w + ulong(rr_{r}) * {row_bytes}ul + ulong(i) * 210ul;",
+                    rows - 1
+                )
+            };
+            row_body.push_str(&format!(
+                r#"        {{
+            {rb_expr}
+            device const uchar* q1 = rb + q_off_l;
+            device const uchar* q2 = q1 + 32;
+            device const uchar* qh = rb + 128 + q_off_h;
+            device const char* sc = (device const char*)(rb + 192 + is);
+            float d = float(*(device const half*)(rb + 208));
+            uchar4 a4 = as_type<uchar4>(ushort2(*(device const packed_ushort2*)q1));
+            uchar4 b4 = as_type<uchar4>(ushort2(*(device const packed_ushort2*)q2));
+            uchar4 h4 = as_type<uchar4>(ushort2(*(device const packed_ushort2*)qh));
+            float4 sums;
+            sums.x = dot(ya, float4(int4((a4 & uchar(0x0Fu)) | ((h4 & uchar(0x03u)) << uchar(4u))) - 32));
+            sums.y = dot(yb, float4(int4((b4 & uchar(0x0Fu)) | ((h4 & uchar(0x0Cu)) << uchar(2u))) - 32));
+            sums.z = dot(yc, float4(int4((a4 >> uchar(4u))   | (h4 & uchar(0x30u))) - 32));
+            sums.w = dot(yd, float4(int4((b4 >> uchar(4u))   | ((h4 & uchar(0xC0u)) >> uchar(2u))) - 32));
+            sumf{r} += d * (sums.x * float(sc[0]) + sums.y * float(sc[2])
+                          + sums.z * float(sc[4]) + sums.w * float(sc[6]));
+        }}
+"#
+            ));
+            red_sums.push_str(&format!("    float t{r} = simd_sum(sumf{r});\n"));
+            if cap > 0.0 {
+                write_sums.push_str(&format!("        t{r} = {cap:?}f * tanh(clamp(t{r} / {cap:?}f, -15.0f, 15.0f));\n"));
+            }
+            if exact_rows {
+                write_sums.push_str(&format!("        y[first_row + {r}u] = t{r};\n"));
+            } else {
+                write_sums.push_str(&format!("        if (first_row + {r}u < {rows}u) y[first_row + {r}u] = t{r};\n"));
+            }
+        }
+        let rows_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        let blk_decl = if exact_rows {
+            "        device const uchar* blk = rows_p + ulong(i) * 210ul;\n"
+        } else {
+            ""
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Keel Q6_K geo ({nsg}x{nr}): branchless packed_ushort2 loads, {nr} rows/SG sharing x.
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+{rows_decl}{lane_map}
+    const uint ip  = tid / 8u;
+    const uint il  = tid % 8u;
+    const uint l0  = 4u * il;
+    const uint is  = 8u * ip + l0 / 16u;
+    const uint y_off   = 128u * ip + l0;
+    const uint q_off_l = 64u * ip + l0;
+    const uint q_off_h = 32u * ip + l0;
+{decl_sums}    for (uint i = ix; i < {nb}u; i += 2u) {{
+        device const float* y1 = x + i * 256u + y_off;
+        float4 ya = *(device const float4*)(y1);
+        float4 yb = *(device const float4*)(y1 + 32u);
+        float4 yc = *(device const float4*)(y1 + 64u);
+        float4 yd = *(device const float4*)(y1 + 96u);
+{blk_decl}{row_body}    }}
+{red_sums}    if (lane == 0u) {{
+{write_sums}    }}
 }}
 "#
         )
@@ -2168,11 +2274,9 @@ kernel void {fn_name}(
         let fn_name = format!("keel_{}_q6k_b", self.name);
 
         if k >= 9 && fp16_mma {
-            let mma_q0 = Self::emit_f16_mma_tile("b * 256u + n * 128u");
-            let mma_q2 = Self::emit_f16_mma_tile("b * 256u + n * 128u + 64u");
-            let mma_q1 = Self::emit_f16_mma_tile("b * 256u + n * 128u + 32u");
-            let mma_q3 = Self::emit_f16_mma_tile("b * 256u + n * 128u + 96u");
-            // Vectorized 2B-aligned ushort loads + low-reg (q0,q2) then (q1,q3) ordering (2.94 TF/s!)
+            let mma_q02 = Self::emit_f16_mma_tile_bk64("b * 256u + n * 128u", "b * 256u + n * 128u + 64u");
+            let mma_q13 = Self::emit_f16_mma_tile_bk64("b * 256u + n * 128u + 32u", "b * 256u + n * 128u + 96u");
+            // Vectorized 2B-aligned ushort loads + BK=64 paired (q0,q2) and (q1,q3) (half barriers, same 8 KB TG mem!)
             let k_loop = format!(
                 r#"    for (uint b = 0u; b < {nb}u; b++) {{
         device const uchar* blk = row_p + ulong(b) * 210ul;
@@ -2185,40 +2289,39 @@ kernel void {fn_name}(
             device const char* sc = (device const char*)(blk + 192u + n * 8u + t_half);
             half ds0 = d * half(sc[0]), ds1 = d * half(sc[2]), ds2 = d * half(sc[4]), ds3 = d * half(sc[6]);
             threadgroup half4* d0 = (threadgroup half4*)(sa + r_loc * 32u + t_half * 16u);
+            threadgroup half4* d1 = (threadgroup half4*)(sa + 2048u + r_loc * 32u + t_half * 16u);
             uchar4 h0 = as_type<uchar4>(ushort2(qhp[0], qhp[1])), h1 = as_type<uchar4>(ushort2(qhp[2], qhp[3]));
             uchar4 h2 = as_type<uchar4>(ushort2(qhp[4], qhp[5])), h3 = as_type<uchar4>(ushort2(qhp[6], qhp[7]));
             {{
                 uchar4 l0 = as_type<uchar4>(ushort2(ql0p[0], ql0p[1])), l1 = as_type<uchar4>(ushort2(ql0p[2], ql0p[3]));
                 uchar4 l2 = as_type<uchar4>(ushort2(ql0p[4], ql0p[5])), l3 = as_type<uchar4>(ushort2(ql0p[6], ql0p[7]));
-                half m0 = -32.0h * ds0;
+                half m0 = -32.0h * ds0, m2 = -32.0h * ds2;
                 d0[0] = fma(half4((l0 & uchar(0x0Fu)) | ((h0 & uchar(0x03u)) << uchar(4u))), ds0, m0);
                 d0[1] = fma(half4((l1 & uchar(0x0Fu)) | ((h1 & uchar(0x03u)) << uchar(4u))), ds0, m0);
                 d0[2] = fma(half4((l2 & uchar(0x0Fu)) | ((h2 & uchar(0x03u)) << uchar(4u))), ds0, m0);
                 d0[3] = fma(half4((l3 & uchar(0x0Fu)) | ((h3 & uchar(0x03u)) << uchar(4u))), ds0, m0);
-{mma_q0}                half m2 = -32.0h * ds2;
-                d0[0] = fma(half4((l0 >> uchar(4u)) | (h0 & uchar(0x30u))), ds2, m2);
-                d0[1] = fma(half4((l1 >> uchar(4u)) | (h1 & uchar(0x30u))), ds2, m2);
-                d0[2] = fma(half4((l2 >> uchar(4u)) | (h2 & uchar(0x30u))), ds2, m2);
-                d0[3] = fma(half4((l3 >> uchar(4u)) | (h3 & uchar(0x30u))), ds2, m2);
-{mma_q2}            }}
+                d1[0] = fma(half4((l0 >> uchar(4u)) | (h0 & uchar(0x30u))), ds2, m2);
+                d1[1] = fma(half4((l1 >> uchar(4u)) | (h1 & uchar(0x30u))), ds2, m2);
+                d1[2] = fma(half4((l2 >> uchar(4u)) | (h2 & uchar(0x30u))), ds2, m2);
+                d1[3] = fma(half4((l3 >> uchar(4u)) | (h3 & uchar(0x30u))), ds2, m2);
+{mma_q02}            }}
             {{
                 uchar4 l0 = as_type<uchar4>(ushort2(ql1p[0], ql1p[1])), l1 = as_type<uchar4>(ushort2(ql1p[2], ql1p[3]));
                 uchar4 l2 = as_type<uchar4>(ushort2(ql1p[4], ql1p[5])), l3 = as_type<uchar4>(ushort2(ql1p[6], ql1p[7]));
-                half m1 = -32.0h * ds1;
+                half m1 = -32.0h * ds1, m3 = -32.0h * ds3;
                 d0[0] = fma(half4((l0 & uchar(0x0Fu)) | ((h0 & uchar(0x0Cu)) << uchar(2u))), ds1, m1);
                 d0[1] = fma(half4((l1 & uchar(0x0Fu)) | ((h1 & uchar(0x0Cu)) << uchar(2u))), ds1, m1);
                 d0[2] = fma(half4((l2 & uchar(0x0Fu)) | ((h2 & uchar(0x0Cu)) << uchar(2u))), ds1, m1);
                 d0[3] = fma(half4((l3 & uchar(0x0Fu)) | ((h3 & uchar(0x0Cu)) << uchar(2u))), ds1, m1);
-{mma_q1}                half m3 = -32.0h * ds3;
-                d0[0] = fma(half4((l0 >> uchar(4u)) | ((h0 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
-                d0[1] = fma(half4((l1 >> uchar(4u)) | ((h1 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
-                d0[2] = fma(half4((l2 >> uchar(4u)) | ((h2 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
-                d0[3] = fma(half4((l3 >> uchar(4u)) | ((h3 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
-{mma_q3}            }}
+                d1[0] = fma(half4((l0 >> uchar(4u)) | ((h0 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
+                d1[1] = fma(half4((l1 >> uchar(4u)) | ((h1 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
+                d1[2] = fma(half4((l2 >> uchar(4u)) | ((h2 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
+                d1[3] = fma(half4((l3 >> uchar(4u)) | ((h3 & uchar(0xC0u)) >> uchar(2u))), ds3, m3);
+{mma_q13}            }}
         }}
     }}"#
             );
-            return Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, cap, 64 * 32, &k_loop);
+            return Self::emit_f16_mma_kernel(&fn_name, rows, row_bytes, cap, 64 * 64, &k_loop);
         }
 
         if !fp16_act && k >= 5 {
@@ -2632,6 +2735,153 @@ kernel void {fn_name}(
     /// Dispatch: `q4k_grid(rows)` -> `((rows + 15) / 16, 128)`.
     pub fn msl_q4k(&self, rows: usize, cols: usize) -> String {
         self.msl_q4k_rpt(rows, cols, 4, 4)
+    }
+
+    /// Fused dense Q4_K Gate+Up+SiLU matvec for stacked `[gate | up]` weights (`[2*ff][cols]`):
+    /// shares `x` loads across paired gate row `first_row + r` and up row `ff + first_row + r`,
+    /// fuses `silu(g) * u` on lane 0, eliminates intermediate `bgu` DRAM traffic and SiluMul dispatch.
+    /// Exact 8L_reg Q4_K dot math per row (100% bit-identical to unfused Matvec + SiluMul).
+    pub fn msl_q4k_dual_silu(&self, ff: usize, cols: usize, nsg: usize, nr: usize) -> String {
+        assert!(cols % 256 == 0, "q4k_dual_silu cols must be a multiple of 256");
+        assert!(ff > 0 && (1..=4).contains(&nr) && (1..=8).contains(&nsg));
+        let nb = cols / 256;
+        let row_bytes = nb * 144;
+        let up_base = ff * row_bytes;
+        let fn_name = format!("keel_{}_q4k_dual_silu", self.name);
+        let exact_rows = ff % (nsg * nr) == 0;
+
+        let mut decls = String::new();
+        let mut body = String::new();
+        let mut reds = String::new();
+        let mut writes = String::new();
+        for r in 0..nr {
+            decls.push_str(&format!("    float sg{r} = 0.0f, su{r} = 0.0f;\n"));
+            let (rg_expr, ru_expr) = if exact_rows {
+                (
+                    format!("device const uchar* rb = blk + {}ul;", r * row_bytes),
+                    format!("device const uchar* rb = blk + {}ul;", up_base + r * row_bytes),
+                )
+            } else {
+                (
+                    format!(
+                        "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rb = w + ulong(rr_{r}) * {row_bytes}ul + ulong(b) * 144ul;",
+                        ff - 1
+                    ),
+                    format!(
+                        "uint rr_{r} = min(first_row + {r}u, {}u);\n            device const uchar* rb = w + ulong({ff}u + rr_{r}) * {row_bytes}ul + ulong(b) * 144ul;",
+                        ff - 1
+                    ),
+                )
+            };
+            for (acc_name, rb_expr) in [(format!("sg{r}"), rg_expr), (format!("su{r}"), ru_expr)] {
+                body.push_str(&format!(
+                    r#"        {{
+            {rb_expr}
+            half2 dm = *(device const half2*)rb;
+            uint s0 = *(device const uint*)(rb + 4u);
+            uint s1 = *(device const uint*)(rb + 8u);
+            uint s2 = *(device const uint*)(rb + 12u);
+            uint p0 = s0 >> sh, p1 = s1 >> sh, p2 = s2 >> sh;
+            uint sc_lo = is_lo ? (p0 & 0x3Fu) : ((p2 & 0x0Fu) | ((p0 >> 2u) & 0x30u));
+            uint sc_hi = is_lo ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
+            uint m_lo  = is_lo ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
+            uint m_hi  = is_lo ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
+            device const ushort4* qp = (device const ushort4*)(rb + q_off);
+            ushort4 qa = qp[0];
+            ushort4 qb = qp[1];
+            float dlo = (ya0 * float(qa.x & 0x000Fu) + ya1 * float(qa.x & 0x0F00u))
+                      + (ya2 * float(qa.y & 0x000Fu) + ya3 * float(qa.y & 0x0F00u))
+                      + (ya4 * float(qa.z & 0x000Fu) + ya5 * float(qa.z & 0x0F00u))
+                      + (ya6 * float(qa.w & 0x000Fu) + ya7 * float(qa.w & 0x0F00u))
+                      + (ya8 * float(qb.x & 0x000Fu) + ya9 * float(qb.x & 0x0F00u))
+                      + (ya10 * float(qb.y & 0x000Fu) + ya11 * float(qb.y & 0x0F00u))
+                      + (ya12 * float(qb.z & 0x000Fu) + ya13 * float(qb.z & 0x0F00u))
+                      + (ya14 * float(qb.w & 0x000Fu) + ya15 * float(qb.w & 0x0F00u));
+            float dhi = (yb0 * float(qa.x & 0x00F0u) + yb1 * float(qa.x & 0xF000u))
+                      + (yb2 * float(qa.y & 0x00F0u) + yb3 * float(qa.y & 0xF000u))
+                      + (yb4 * float(qa.z & 0x00F0u) + yb5 * float(qa.z & 0xF000u))
+                      + (yb6 * float(qa.w & 0x00F0u) + yb7 * float(qa.w & 0xF000u))
+                      + (yb8 * float(qb.x & 0x00F0u) + yb9 * float(qb.x & 0xF000u))
+                      + (yb10 * float(qb.y & 0x00F0u) + yb11 * float(qb.y & 0xF000u))
+                      + (yb12 * float(qb.z & 0x00F0u) + yb13 * float(qb.z & 0xF000u))
+                      + (yb14 * float(qb.w & 0x00F0u) + yb15 * float(qb.w & 0xF000u));
+            {acc_name} += float(dm.x) * (dlo * float(sc_lo) + dhi * float(sc_hi))
+                        - float(dm.y) * (sa * float(m_lo) + sb * float(m_hi));
+        }}
+"#
+                ));
+            }
+            reds.push_str(&format!(
+                "    float tg{r} = simd_sum(sg{r});\n    float tu{r} = simd_sum(su{r});\n"
+            ));
+            if exact_rows {
+                writes.push_str(&format!(
+                    "        y[first_row + {r}u] = (tg{r} / (1.0f + exp(-tg{r}))) * tu{r};\n"
+                ));
+            } else {
+                writes.push_str(&format!(
+                    "        if (first_row + {r}u < {ff}u) y[first_row + {r}u] = (tg{r} / (1.0f + exp(-tg{r}))) * tu{r};\n"
+                ));
+            }
+        }
+        let rows_p_decl = if exact_rows {
+            format!("    device const uchar* rows_p = w + ulong(first_row) * {row_bytes}ul;\n")
+        } else {
+            String::new()
+        };
+        let blk_decl = if exact_rows {
+            "        device const uchar* blk = rows_p + ulong(b) * 144ul;\n"
+        } else {
+            ""
+        };
+        format!(
+            r#"#include <metal_stdlib>
+using namespace metal;
+// Fused dense Q4_K Gate+Up+SiLU ({nsg}x{nr} output rows/TG = {nr_w} weight rows/SG).
+kernel void {fn_name}(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{{
+    const uint first_row = (tg * {nsg}u + sg) * {nr}u;
+    const uint ix = lane >> 3u;
+    const uint lt = lane & 7u;
+    const uint ic = lt >> 1u;
+    const uint il = lt & 1u;
+    const uint q_off = 16u + (ic << 5u) + (il << 4u);
+    const uint x_off = (ic << 6u) + (il << 4u);
+    const uint sh = (ic & 1u) << 4u;
+    const bool is_lo = ic < 2u;
+{rows_p_decl}{decls}    for (uint b = ix; b < {nb}u; b += 4u) {{
+        device const float* xb = x + b * 256u + x_off;
+        float4 xa0 = *(device const float4*)(xb);
+        float4 xa1 = *(device const float4*)(xb + 4u);
+        float4 xa2 = *(device const float4*)(xb + 8u);
+        float4 xa3 = *(device const float4*)(xb + 12u);
+        float4 xb0 = *(device const float4*)(xb + 32u);
+        float4 xb1 = *(device const float4*)(xb + 36u);
+        float4 xb2 = *(device const float4*)(xb + 40u);
+        float4 xb3 = *(device const float4*)(xb + 44u);
+        float sa = (xa0.x+xa0.y+xa0.z+xa0.w)+(xa1.x+xa1.y+xa1.z+xa1.w)+(xa2.x+xa2.y+xa2.z+xa2.w)+(xa3.x+xa3.y+xa3.z+xa3.w);
+        float sb = (xb0.x+xb0.y+xb0.z+xb0.w)+(xb1.x+xb1.y+xb1.z+xb1.w)+(xb2.x+xb2.y+xb2.z+xb2.w)+(xb3.x+xb3.y+xb3.z+xb3.w);
+        float ya0=xa0.x, ya1=xa0.y*0.00390625f, ya2=xa0.z, ya3=xa0.w*0.00390625f;
+        float ya4=xa1.x, ya5=xa1.y*0.00390625f, ya6=xa1.z, ya7=xa1.w*0.00390625f;
+        float ya8=xa2.x, ya9=xa2.y*0.00390625f, ya10=xa2.z, ya11=xa2.w*0.00390625f;
+        float ya12=xa3.x, ya13=xa3.y*0.00390625f, ya14=xa3.z, ya15=xa3.w*0.00390625f;
+        float yb0=xb0.x*0.0625f, yb1=xb0.y*0.000244140625f, yb2=xb0.z*0.0625f, yb3=xb0.w*0.000244140625f;
+        float yb4=xb1.x*0.0625f, yb5=xb1.y*0.000244140625f, yb6=xb1.z*0.0625f, yb7=xb1.w*0.000244140625f;
+        float yb8=xb2.x*0.0625f, yb9=xb2.y*0.000244140625f, yb10=xb2.z*0.0625f, yb11=xb2.w*0.000244140625f;
+        float yb12=xb3.x*0.0625f, yb13=xb3.y*0.000244140625f, yb14=xb3.z*0.0625f, yb15=xb3.w*0.000244140625f;
+{blk_decl}{body}    }}
+{reds}    if (lane == 0u) {{
+{writes}    }}
+}}
+"#,
+            nr_w = nr * 2
+        )
     }
 
     /// Q4_K matvec with explicit rows-per-threadgroup geometry
@@ -3254,26 +3504,26 @@ kernel void {fn_name}(
             uint sc_hi = is_lo ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
             uint m_lo  = is_lo ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
             uint m_hi  = is_lo ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
-            device const uchar4* qhp = (device const uchar4*)(rb + h_off);
-            device const uchar4* qsp = (device const uchar4*)(rb + q_off);
+            uint4 qhv = *(device const uint4*)(rb + h_off);
+            uint4 qsv = *(device const uint4*)(rb + q_off);
             float dlo = 0.0f, dhi = 0.0f;
             {{
-                uchar4 qs = qsp[0], qh = qhp[0];
+                uchar4 qs = as_type<uchar4>(qsv.x), qh = as_type<uchar4>(qhv.x);
                 dlo += dot(xa0, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
                 dhi += dot(xb0, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
             }}
             {{
-                uchar4 qs = qsp[1], qh = qhp[1];
+                uchar4 qs = as_type<uchar4>(qsv.y), qh = as_type<uchar4>(qhv.y);
                 dlo += dot(xa1, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
                 dhi += dot(xb1, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
             }}
             {{
-                uchar4 qs = qsp[2], qh = qhp[2];
+                uchar4 qs = as_type<uchar4>(qsv.z), qh = as_type<uchar4>(qhv.z);
                 dlo += dot(xa2, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
                 dhi += dot(xb2, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
             }}
             {{
-                uchar4 qs = qsp[3], qh = qhp[3];
+                uchar4 qs = as_type<uchar4>(qsv.w), qh = as_type<uchar4>(qhv.w);
                 dlo += dot(xa3, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
                 dhi += dot(xb3, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
             }}
@@ -3386,26 +3636,26 @@ kernel void {fn_name}(
             uint sc_hi = is_lo ? ((p0 >> 8u) & 0x3Fu) : (((p2 >> 8u) & 0x0Fu) | ((p0 >> 10u) & 0x30u));
             uint m_lo  = is_lo ? (p1 & 0x3Fu) : (((p2 >> 4u) & 0x0Fu) | ((p1 >> 2u) & 0x30u));
             uint m_hi  = is_lo ? ((p1 >> 8u) & 0x3Fu) : (((p2 >> 12u) & 0x0Fu) | ((p1 >> 10u) & 0x30u));
-            device const uchar4* qhp = (device const uchar4*)(rb + h_off);
-            device const uchar4* qsp = (device const uchar4*)(rb + q_off);
+            uint4 qhv = *(device const uint4*)(rb + h_off);
+            uint4 qsv = *(device const uint4*)(rb + q_off);
             float dlo = 0.0f, dhi = 0.0f;
             {{
-                uchar4 qs = qsp[0], qh = qhp[0];
+                uchar4 qs = as_type<uchar4>(qsv.x), qh = as_type<uchar4>(qhv.x);
                 dlo += dot(xa0, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
                 dhi += dot(xb0, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
             }}
             {{
-                uchar4 qs = qsp[1], qh = qhp[1];
+                uchar4 qs = as_type<uchar4>(qsv.y), qh = as_type<uchar4>(qhv.y);
                 dlo += dot(xa1, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
                 dhi += dot(xb1, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
             }}
             {{
-                uchar4 qs = qsp[2], qh = qhp[2];
+                uchar4 qs = as_type<uchar4>(qsv.z), qh = as_type<uchar4>(qhv.z);
                 dlo += dot(xa2, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
                 dhi += dot(xb2, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
             }}
             {{
-                uchar4 qs = qsp[3], qh = qhp[3];
+                uchar4 qs = as_type<uchar4>(qsv.w), qh = as_type<uchar4>(qhv.w);
                 dlo += dot(xa3, float4((qs & uchar(0x0Fu)) | (((qh >> sh_lo) & uchar(1u)) << uchar(4u))));
                 dhi += dot(xb3, float4((qs >> uchar(4u))   | (((qh >> sh_hi) & uchar(1u)) << uchar(4u))));
             }}
@@ -7253,7 +7503,7 @@ pub fn q4k_geo_for(rows: usize) -> Option<(usize, usize)> {
     // (same run median); 2x4 took the pair-win tiebreak. All nr=2
     // variants and 4x2/8x2 lost; nr=8 does not generate (the rpt
     // generator declares accumulators for nr <= 4 only).
-    if (2048..=4096).contains(&rows) && rows % 8 == 0 {
+    if rows >= 2048 && rows % 8 == 0 {
         Some((2, 4))
     } else {
         None
@@ -7636,21 +7886,11 @@ pub fn q5k_geo_for(rows: usize) -> Option<(usize, usize)> {
     if q5k_geo_explicit() {
         return None; // explicitly off / stock / unparseable
     }
-    // Unset: the rows-scoped defaults (see q5k_geo docs).
-    if rows == 2048 {
-        // Phase 24: at the MoE O-projection point (2048 rows),
-        // 1x2 (2 rows/TG, 1024 TGs) beat the Phase 8 (4,2) by a
-        // paired +2.39% whole-token (5/5 pairs, verdict WIN),
-        // generation md5 / KL bit-exact. Scoped to exactly the
-        // measured shape; every other row count keeps its prior
-        // default until screened.
-        // Phase 31: 1x1 (1 row/TG, 2048 TGs) beat 1x2 by a paired
-        // +0.81 tok/s (+0.66%, 5/5 pairs, verdict WIN; sensitivity
-        // without the flagged first cycle +0.79, 4/4, clean WIN),
-        // generation md5 / KL bit-exact under the env and on this
-        // flipped build env-unset. Same scope: rows == 2048 only.
+    // Unset: 1x1 won Phase 31 on rows==2048 (Qwen3-MoE) and won +4.0% on
+    // rows==5120 (Phi-4-mini QKVF) by eliminating nr=4 register pressure.
+    if rows >= 2048 {
         Some((1, 1))
-    } else if rows < 4096 && rows % 8 == 0 {
+    } else if rows % 8 == 0 {
         Some((4, 2))
     } else {
         None
@@ -7835,6 +8075,69 @@ pub fn q6k_grid(rows: usize) -> (usize, usize) {
     } else {
         (rows / 4, 64)
     }
+}
+
+/// Front 1: Q6_K geometry selection (`UNDERKEEL_Q6K_GEO=NSGxNR|stock|off`).
+/// Default: `2x4` (2 simdgroups x 4 rows = 8 rows/TG, 64 threads) for `rows >= 2048`
+/// divisible by 8 (halves `x` L1/L2 traffic vs stock `4x2`), else stock `msl_q6k`.
+pub fn q6k_geo_for(rows: usize) -> Option<(usize, usize)> {
+    static GEO: std::sync::OnceLock<(bool, Option<(usize, usize)>)> = std::sync::OnceLock::new();
+    let &(explicit, env_g) = GEO.get_or_init(|| {
+        let Ok(v) = std::env::var("UNDERKEEL_Q6K_GEO") else {
+            return (false, None);
+        };
+        if v == "off" || v == "0" || v == "stock" {
+            return (true, None);
+        }
+        let parsed = v.split_once('x').and_then(|(a, b)| {
+            let nsg: usize = a.parse().ok()?;
+            let nr: usize = b.parse().ok()?;
+            ((1..=8).contains(&nsg) && (1..=4).contains(&nr)).then_some((nsg, nr))
+        });
+        (true, parsed)
+    });
+    if let Some(g) = env_g {
+        return Some(g).filter(|&(nsg, nr)| rows % (nsg * nr) == 0);
+    }
+    if explicit || q6k_nsg_override() > 0 {
+        return None;
+    }
+    if rows >= 2048 && rows % 8 == 0 {
+        Some((4, 2))
+    } else {
+        None
+    }
+}
+
+/// Dispatch geometry matching `q6k_geo_for`.
+pub fn q6k_geo_grid(rows: usize) -> (usize, usize) {
+    match q6k_geo_for(rows) {
+        Some((nsg, nr)) => (rows / (nsg * nr), nsg * 32),
+        None => q6k_grid(rows),
+    }
+}
+
+/// Fused dense Q4_K Gate+Up+SiLU geometry (`UNDERKEEL_DENSE_DUAL_GEO=NSGxNR`, default `2x2`).
+pub fn q4k_dual_silu_geo(ff: usize) -> (usize, usize) {
+    static GEO: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    let env_g = *GEO.get_or_init(|| {
+        let v = std::env::var("UNDERKEEL_DENSE_DUAL_GEO").ok()?;
+        let (a, b) = v.split_once('x')?;
+        let nsg: usize = a.parse().ok()?;
+        let nr: usize = b.parse().ok()?;
+        ((1..=8).contains(&nsg) && (1..=4).contains(&nr)).then_some((nsg, nr))
+    });
+    if let Some((nsg, nr)) = env_g {
+        if ff % (nsg * nr) == 0 {
+            return (nsg, nr);
+        }
+    }
+    if ff % 4 == 0 { (2, 2) } else { (1, 1) }
+}
+
+pub fn q4k_dual_silu_grid(ff: usize) -> (usize, usize) {
+    let (nsg, nr) = q4k_dual_silu_geo(ff);
+    (ff.div_ceil(nsg * nr), nsg * 32)
 }
 
 /// Dispatch geometry for `KernelProgram::msl_q6k_batch`.
