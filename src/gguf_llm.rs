@@ -30,8 +30,8 @@ const MAX_SPEC_BATCH: usize = 8;
 /// ROUND9 (copy-only): grouped/batched MoE prefill chunk width and
 /// grouped expert-row arena capacity (worst case T*k assignments +
 /// one pad row per expert, far under this bound).
-const MOE_PREFILL_T: usize = 256;
-const MOE_PREFILL_ROWS: usize = 3072;
+const MOE_PREFILL_T: usize = 512;
+const MOE_PREFILL_ROWS: usize = 5120;
 
 /// PHASE36: in-process override for the prefill-GEMM gate
 /// harness (-1 = env decides, 0 = forced off, 1 = forced on).
@@ -964,6 +964,7 @@ struct MoePlan {
     prouter: Act,
     peid: Act,
     pgroups: Act,
+    ptiles: Act,
     pz: Act,
     hidden_buf: Vec<f32>,
     score_buf: Vec<f32>,
@@ -1227,6 +1228,8 @@ impl GgufLlm {
             act_bytes += align256((MOE_PREFILL_T * 8 * 4) as u64) * 2;
             act_bytes += align256((MOE_PREFILL_T * n_expert * 4) as u64);
             act_bytes += align256((MOE_PREFILL_ROWS * 4) as u64);
+            act_bytes += align256((n_expert.max(128) * 3 * 4) as u64);
+            act_bytes += align256(((n_expert.max(128) + MOE_PREFILL_ROWS / 16) * 4 * 4) as u64);
             act_bytes += align256((MOE_PREFILL_T * 4) as u64);
         }
 
@@ -1454,7 +1457,8 @@ impl GgufLlm {
         let pbscales: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_T * 8 * 4) as u64) } else { 0 };
         let prouter: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_T * n_expert * 4) as u64) } else { 0 };
         let peid: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_ROWS * 4) as u64) } else { 0 };
-        let pgroups: Act = if moe_meta.is_some() { rt.act_alloc((128 * 3 * 4) as u64) } else { 0 };
+        let pgroups: Act = if moe_meta.is_some() { rt.act_alloc((n_expert.max(128) * 3 * 4) as u64) } else { 0 };
+        let ptiles: Act = if moe_meta.is_some() { rt.act_alloc(((n_expert.max(128) + MOE_PREFILL_ROWS / 16) * 4 * 4) as u64) } else { 0 };
         let pz: Act = if moe_meta.is_some() { rt.act_alloc((MOE_PREFILL_T * 4) as u64) } else { 0 };
 
         let mut ops = Vec::with_capacity(cfg.layers * 14 + 4);
@@ -1834,6 +1838,7 @@ impl GgufLlm {
                 prouter,
                 peid,
                 pgroups,
+                ptiles,
                 pz,
                 hidden_buf: vec![0.0; cfg.hidden],
                 score_buf: vec![0.0; meta.n_expert],
@@ -3649,7 +3654,7 @@ impl GgufLlm {
         {
             return false;
         }
-        if !self.moe_fused_ok() || self.kv.kv_fmt != KvFmt::F32 {
+        if !self.moe_fused_ok() {
             return false;
         }
         let plan = self.moe.as_ref().unwrap();
@@ -4515,217 +4520,371 @@ impl GgufLlm {
                 }
                 off
             };
-            for (li, layer) in plan.layers.iter().enumerate() {
+            let enc_submit_a = |runtime: &Runtime, enc: &metal::ComputeCommandEncoderRef, li: usize| {
+                let layer = &plan.layers[li];
                 let seg = &graph.ops[layer.ops_lo..layer.ops_hi];
-                let t0 = std::time::Instant::now();
-                rt.submit_encoder(|runtime, enc| {
-                    if li == 0 {
-                        // Batched embed (encode_embed would be wrong here:
-                        // its shared CPU token slot is read at GPU exec
-                        // time, so N tokens in one buffer all embed the
-                        // last id).
-                        assert!(
-                            runtime.encode_embed_b(enc, tokens, plan.bx),
-                            "MoE batch embed failed"
-                        );
-                    }
-                    for op in seg {
-                        match op {
-                            Op::RmsNorm { x, y, w, n, eps, .. } => {
-                                assert!(
-                                    runtime.encode_rms_b(enc, *x, *y, *w, *n, *eps, t_n),
-                                    "batch rms failed"
-                                );
-                            }
-                            Op::Matvec { w, x, y, inn, out, cap, .. } => {
-                                let yb = if *y == plan.bqkv { plan.pq } else { *y };
-                                // PHASE36: batched GEMM when the env
-                                // opts in AND the batch layout is
-                                // GEMM-shaped (x rows inn-contiguous,
-                                // y rows out-contiguous — true for
-                                // the fused QKV op and the O op;
-                                // split-QKV variants fall back).
-                                let p36_done = p36_gemm && {
-                                    let xs = ((map_off(*x, 1) - map_off(*x, 0)) / 4) as usize;
-                                    let ys = ((map_off(*y, 1) - map_off(*y, 0)) / 4) as usize;
-                                    xs == *inn && ys == *out && runtime.encode_matvec_gemm(
-                                        enc, *w, *x, yb, *inn, *out, *cap, t_n,
-                                    )
-                                };
-                                if p36_done {
-                                    // dispatched above
-                                } else if std::env::var("UNDERKEEL_R9_A_OLD").is_ok() {
-                                    let mut s = 0usize;
-                                    while s < t_n {
-                                        let (consume, rows) = moe_batch_chunk(t_n - s);
-                                        assert!(
-                                            runtime.encode_matvec_b(
-                                                enc,
-                                                *w,
-                                                *x + (s * inn * 4) as u64,
-                                                yb + (s * out * 4) as u64,
-                                                *inn,
-                                                *out,
-                                                *cap,
-                                                rows,
-                                            ),
-                                            "batch matvec failed"
-                                        );
-                                        s += consume;
-                                    }
-                                } else {
-                                    // ROUND9b: one indexed-kernel dispatch
-                                    // for all T rows (slot = token, eid = 0
-                                    // via PZ, x_stride = inn). Same kernel
-                                    // math as the per-token encode_op path.
-                                    match w.fmt {
-                                        Fmt::Q4_K => runtime.encode_q4k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
-                                        Fmt::Q6_K => runtime.encode_q6k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64, false),
-                                        Fmt::Q5_K => runtime.encode_q5k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
-                                        Fmt::Q8_0 => runtime.encode_q8_0_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
-                                        _ => unreachable!("segment matvec fmt escaped the batch classifier"),
-                                    }
-                                }
-                            }
-                            Op::AddBias { v, b, n } => {
-                                assert!(
-                                    runtime.encode_addbias_b(enc, *v, *b, *n, t_n),
-                                    "batch addbias failed"
-                                );
-                            }
-                            Op::StdPrep { q, k: kk, v, layer, nq, nk, fr, heads, kvh, hd, rope_dim, rope_neox, eps } => {
-                                // ROUND10: one batched std_prep_g_b dispatch
-                                // for all T rows (strides derived from the
-                                // offset map); fallback = per-token loop.
-                                let batched = !p38_skip_prep && r10_prep_b && runtime.encode_std_prep_b(
-                                    enc, kv,
-                                    map_off(*q, 0), map_off(*kk, 0), map_off(*v, 0),
-                                    *layer, *nq, *nk, *fr, *heads, *kvh, *hd,
-                                    *rope_dim, *rope_neox, *eps, start_pos, t_n,
-                                    ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
-                                    ((map_off(*kk, 1) - map_off(*kk, 0)) / 4) as usize,
-                                    ((map_off(*v, 1) - map_off(*v, 0)) / 4) as usize,
-                                );
-                                if p38_skip_prep {
-                                    // PHASE38 pricing skip (timing bound only).
-                                } else if !batched {
-                                    for t in 0..t_n {
-                                        let mut o2 = op.clone();
-                                        if let Op::StdPrep { q, k: kk, v, .. } = &mut o2 {
-                                            *q = map_off(*q, t);
-                                            *kk = map_off(*kk, t);
-                                            *v = map_off(*v, t);
-                                        }
-                                        runtime.encode_op(enc, &o2, kv, start_pos + t);
-                                    }
-                                }
-                            }
-                            Op::Attn { q, out, layer, heads, hd, kvh, win, scale, prep, .. } => {
-                                // ROUND10: one batched attn_flash_b dispatch
-                                // for all T rows (only when the op carries
-                                // no fused prep of its own); fallback =
-                                // per-token loop.
-                                let fa2 = !p38_skip_attn && p38_attn && prep.is_none() && t_n >= 32
-                                    && (*hd == 64 || *hd == 128) && runtime.encode_attn_fa2_mma(
-                                    enc, map_off(*q, 0), kv, *layer, map_off(*out, 0),
-                                    *heads, *hd, *kvh, *win, *scale, start_pos, t_n,
-                                    ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
-                                    ((map_off(*out, 1) - map_off(*out, 0)) / 4) as usize,
-                                );
-                                let batched = fa2 || (!p38_skip_attn && r10_attn_b && prep.is_none() && runtime.encode_attn_flash_b(
-                                    enc, map_off(*q, 0), kv, *layer, map_off(*out, 0),
-                                    *heads, *hd, *kvh, *win, *scale, start_pos, t_n,
-                                    ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
-                                    ((map_off(*out, 1) - map_off(*out, 0)) / 4) as usize,
-                                ));
-                                if p38_skip_attn {
-                                    // PHASE38 pricing skip (timing bound only).
-                                } else if !batched {
-                                    for t in 0..t_n {
-                                        let mut o2 = op.clone();
-                                        if let Op::Attn { q, k: kk, v, out, .. } = &mut o2 {
-                                            *q = map_off(*q, t);
-                                            *kk = map_off(*kk, t);
-                                            *v = map_off(*v, t);
-                                            *out = map_off(*out, t);
-                                        }
-                                        runtime.encode_op(enc, &o2, kv, start_pos + t);
-                                    }
-                                }
-                            }
-                            Op::ResNorm { bf, bx, bh, wnext, n, eps } => {
-                                assert!(
-                                    runtime.encode_resnorm_b(enc, *bf, *bx, *bh, *wnext, *n, *eps, t_n),
-                                    "batch resnorm failed"
-                                );
-                            }
-                            _ => unreachable!("segment op escaped the batch classifier"),
-                        }
-                    }
-                    let router = layer.router_w.expect("F32 router");
-                    // ROUND10: 2 dispatches for all T rows replace the 2T
-                    // per-token route dispatches; fallback = per-token loop.
-                    let batched_route = r10_route_b && runtime.encode_moe_route_b(
-                        enc,
-                        router.off,
-                        plan.bh,
-                        plan.prouter,
-                        plan.pbids,
-                        plan.pbscales,
-                        n_expert,
-                        hidden,
-                        k,
-                        norm,
-                        scale,
-                        t_n,
+                if li == 0 {
+                    // Batched embed (encode_embed would be wrong here:
+                    // its shared CPU token slot is read at GPU exec
+                    // time, so N tokens in one buffer all embed the
+                    // last id).
+                    assert!(
+                        runtime.encode_embed_b(enc, tokens, plan.bx),
+                        "MoE batch embed failed"
                     );
-                    if !batched_route {
-                        for t in 0..t_n {
-                            runtime.encode_moe_route(
-                                enc,
-                                router.off,
-                                plan.bh + (t * hidden * 4) as u64,
-                                plan.prouter + (t * n_expert * 4) as u64,
-                                plan.pbids + (t * k * 4) as u64,
-                                plan.pbscales + (t * k * 4) as u64,
-                                n_expert,
-                                hidden,
-                                k,
-                                norm,
-                                scale,
+                }
+                for op in seg {
+                    match op {
+                        Op::RmsNorm { x, y, w, n, eps, .. } => {
+                            assert!(
+                                runtime.encode_rms_b(enc, *x, *y, *w, *n, *eps, t_n),
+                                "batch rms failed"
                             );
                         }
+                        Op::Matvec { w, x, y, inn, out, cap, .. } => {
+                            let yb = if *y == plan.bqkv { plan.pq } else { *y };
+                            let p36_done = p36_gemm && {
+                                let xs = ((map_off(*x, 1) - map_off(*x, 0)) / 4) as usize;
+                                let ys = ((map_off(*y, 1) - map_off(*y, 0)) / 4) as usize;
+                                xs == *inn && ys == *out && runtime.encode_matvec_gemm(
+                                    enc, *w, *x, yb, *inn, *out, *cap, t_n,
+                                )
+                            };
+                            if p36_done {
+                                // dispatched above
+                            } else if std::env::var("UNDERKEEL_R9_A_OLD").is_ok() {
+                                let mut s = 0usize;
+                                while s < t_n {
+                                    let (consume, rows) = moe_batch_chunk(t_n - s);
+                                    assert!(
+                                        runtime.encode_matvec_b(
+                                            enc,
+                                            *w,
+                                            *x + (s * inn * 4) as u64,
+                                            yb + (s * out * 4) as u64,
+                                            *inn,
+                                            *out,
+                                            *cap,
+                                            rows,
+                                        ),
+                                        "batch matvec failed"
+                                    );
+                                    s += consume;
+                                }
+                            } else {
+                                match w.fmt {
+                                    Fmt::Q4_K => runtime.encode_q4k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                    Fmt::Q6_K => runtime.encode_q6k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64, false),
+                                    Fmt::Q5_K => runtime.encode_q5k_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                    Fmt::Q8_0 => runtime.encode_q8_0_indexed(enc, w.off, plan.pz, *x, yb, *out, *inn, t_n, *inn as u64),
+                                    _ => unreachable!("segment matvec fmt escaped the batch classifier"),
+                                }
+                            }
+                        }
+                        Op::AddBias { v, b, n } => {
+                            assert!(
+                                runtime.encode_addbias_b(enc, *v, *b, *n, t_n),
+                                "batch addbias failed"
+                            );
+                        }
+                        Op::StdPrep { q, k: kk, v, layer, nq, nk, fr, heads, kvh, hd, rope_dim, rope_neox, eps } => {
+                            let batched = !p38_skip_prep && r10_prep_b && runtime.encode_std_prep_b(
+                                enc, kv,
+                                map_off(*q, 0), map_off(*kk, 0), map_off(*v, 0),
+                                *layer, *nq, *nk, *fr, *heads, *kvh, *hd,
+                                *rope_dim, *rope_neox, *eps, start_pos, t_n,
+                                ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
+                                ((map_off(*kk, 1) - map_off(*kk, 0)) / 4) as usize,
+                                ((map_off(*v, 1) - map_off(*v, 0)) / 4) as usize,
+                            );
+                            if p38_skip_prep {
+                                // PHASE38 pricing skip (timing bound only).
+                            } else if !batched {
+                                for t in 0..t_n {
+                                    let mut o2 = op.clone();
+                                    if let Op::StdPrep { q, k: kk, v, .. } = &mut o2 {
+                                        *q = map_off(*q, t);
+                                        *kk = map_off(*kk, t);
+                                        *v = map_off(*v, t);
+                                    }
+                                    runtime.encode_op(enc, &o2, kv, start_pos + t);
+                                }
+                            }
+                        }
+                        Op::Attn { q, out, layer, heads, hd, kvh, win, scale, prep, .. } => {
+                            let fa2 = !p38_skip_attn && p38_attn && prep.is_none() && t_n >= 32
+                                && (*hd == 64 || *hd == 128) && runtime.encode_attn_fa2_mma(
+                                enc, map_off(*q, 0), kv, *layer, map_off(*out, 0),
+                                *heads, *hd, *kvh, *win, *scale, start_pos, t_n,
+                                ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
+                                ((map_off(*out, 1) - map_off(*out, 0)) / 4) as usize,
+                            );
+                            let batched = fa2 || (!p38_skip_attn && r10_attn_b && prep.is_none() && runtime.encode_attn_flash_b(
+                                enc, map_off(*q, 0), kv, *layer, map_off(*out, 0),
+                                *heads, *hd, *kvh, *win, *scale, start_pos, t_n,
+                                ((map_off(*q, 1) - map_off(*q, 0)) / 4) as usize,
+                                ((map_off(*out, 1) - map_off(*out, 0)) / 4) as usize,
+                            ));
+                            if p38_skip_attn {
+                                // PHASE38 pricing skip (timing bound only).
+                            } else if !batched {
+                                for t in 0..t_n {
+                                    let mut o2 = op.clone();
+                                    if let Op::Attn { q, k: kk, v, out, .. } = &mut o2 {
+                                        *q = map_off(*q, t);
+                                        *kk = map_off(*kk, t);
+                                        *v = map_off(*v, t);
+                                        *out = map_off(*out, t);
+                                    }
+                                    runtime.encode_op(enc, &o2, kv, start_pos + t);
+                                }
+                            }
+                        }
+                        Op::ResNorm { bf, bx, bh, wnext, n, eps } => {
+                            assert!(
+                                runtime.encode_resnorm_b(enc, *bf, *bx, *bh, *wnext, *n, *eps, t_n),
+                                "batch resnorm failed"
+                            );
+                        }
+                        _ => unreachable!("segment op escaped the batch classifier"),
                     }
-                });
-                if time_t { t_a += t0.elapsed().as_secs_f64(); }
-                let t0 = std::time::Instant::now();
-                // CPU grouping (submit_encoder has waited, ids are final).
-                rt.read_act(plan.pbids, &mut ids_f);
-                groups.clear();
-                let rows_used = moe_group_rows(&ids_f, t_n, k, n_expert, plan.pidx, plan.pslotrow, plan.peid, rt, &mut groups, split_t);
-                if p37_stats {
-                    p37_counts.extend(groups.iter().map(|&(_, _, c)| c));
                 }
-                if r10_grouped || p37_expert_gemm {
-                    // ROUND10: (eid, r0, cnt) descriptors for the grouped-tile kernel.
-                    // PHASE37: the same descriptors drive the grouped MMA dispatch.
+                let router = layer.router_w.expect("F32 router");
+                let batched_route = r10_route_b && runtime.encode_moe_route_b(
+                    enc,
+                    router.off,
+                    plan.bh,
+                    plan.prouter,
+                    plan.pbids,
+                    plan.pbscales,
+                    n_expert,
+                    hidden,
+                    k,
+                    norm,
+                    scale,
+                    t_n,
+                );
+                if !batched_route {
+                    for t in 0..t_n {
+                        runtime.encode_moe_route(
+                            enc,
+                            router.off,
+                            plan.bh + (t * hidden * 4) as u64,
+                            plan.prouter + (t * n_expert * 4) as u64,
+                            plan.pbids + (t * k * 4) as u64,
+                            plan.pbscales + (t * k * 4) as u64,
+                            n_expert,
+                            hidden,
+                            k,
+                            norm,
+                            scale,
+                        );
+                    }
+                }
+            };
+
+            let skip_exp = std::env::var("UNDERKEEL_R9_SKIP_EXPERTS").is_ok();
+            let b_old = std::env::var("UNDERKEEL_R9_B_OLD").is_ok();
+            let b_nodual = std::env::var("UNDERKEEL_R9_B_NODUAL").is_ok();
+            let q4k_small_mma = std::env::var("UNDERKEEL_P39_SMALL_MMA").map(|v| v != "0").unwrap_or(true);
+            let p41_tile32 = p37_expert_gemm
+                && rt.prefill_fp16_mma
+                && hidden % 256 == 0
+                && ff % 256 == 0
+                && !b_old
+                && !b_nodual
+                && std::env::var("UNDERKEEL_P41_TILE32").map(|v| v != "0").unwrap_or(true);
+            let enc_submit_b = |runtime: &Runtime, enc: &metal::ComputeCommandEncoderRef, li: usize,
+                                groups: &[(usize, usize, usize)], rows_used: usize, max_cnt: usize,
+                                n_small: usize, small_rows: usize, max_cnt_small: usize, max_cnt_big: usize,
+                                ntiles: usize| {
+                let layer = &plan.layers[li];
+                runtime.encode_gather_rows(enc, plan.bh, plan.pidx, plan.pgx, rows_used, hidden);
+                if p41_tile32 && ntiles > 0
+                    && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K
+                    && matches!(layer.down.fmt, Fmt::Q4_K | Fmt::Q6_K)
+                {
+                    // Flat-tile FP16-MMA fused Gate+Up+SiLU + flat-tile Down:
+                    // zero f32->f16 transpose pass, zero pgg/pgu/silu DRAM round-trip,
+                    // zero maxw wasted threadgroups.
+                    runtime.encode_moe_q4k_tile32_dual_f16mma(
+                        enc, layer.gate.off, layer.up.off, plan.ptiles,
+                        plan.pgx, plan.pgm, ff, hidden, ntiles,
+                    );
+                    let ok_down = runtime.encode_moe_tile32_f16mma(
+                        enc, layer.down, plan.ptiles, plan.pgm, plan.pgo, hidden, ff, ntiles,
+                    );
+                    debug_assert!(ok_down, "tile32 down declined after fmt check");
+                } else if b_old {
+                    assert!(
+                        !crate::keel::q6k_repack_enabled(),
+                        "UNDERKEEL_Q6K_REPACK is incompatible with UNDERKEEL_R9_B_OLD"
+                    );
+                    for &(e, r0, c) in groups {
+                        if skip_exp { continue; }
+                        let gate = expert_slice(layer.gate, e, ff as u64, hidden as u64);
+                        let up = expert_slice(layer.up, e, ff as u64, hidden as u64);
+                        let down = expert_slice(layer.down, e, hidden as u64, ff as u64);
+                        let mut done = 0usize;
+                        let mut r = r0;
+                        while done < c {
+                            let (consume, rows) = moe_batch_chunk(c - done);
+                            let gx = plan.pgx + (r * hidden * 4) as u64;
+                            let gg = plan.pgg + (r * ff * 4) as u64;
+                            let gu = plan.pgu + (r * ff * 4) as u64;
+                            let gm = plan.pgm + (r * ff * 4) as u64;
+                            let go = plan.pgo + (r * hidden * 4) as u64;
+                            assert!(runtime.encode_matvec_b(enc, gate, gx, gg, hidden, ff, 0.0, rows), "expert gate failed");
+                            assert!(runtime.encode_matvec_b(enc, up, gx, gu, hidden, ff, 0.0, rows), "expert up failed");
+                            assert!(runtime.encode_silu_b(enc, gg, gu, gm, ff, rows), "expert silu failed");
+                            assert!(runtime.encode_matvec_b(enc, down, gm, go, ff, hidden, 0.0, rows), "expert down failed");
+                            r += rows;
+                            done += consume;
+                        }
+                    }
+                } else {
+                    let hyb = p39_hybrid && p37_expert_gemm && n_small > 0
+                        && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K;
+                    let p37_gu = if hyb {
+                        let n_big = groups.len() - n_small;
+                        n_big == 0 || runtime.encode_expert_grouped_gemm_pair(
+                            enc, layer.gate, layer.up, plan.pgroups + (n_small * 12) as u64,
+                            plan.pgx, plan.pgg, plan.pgu, ff, hidden, n_big, rows_used, max_cnt_big,
+                        )
+                    } else {
+                        p37_expert_gemm
+                            && runtime.encode_expert_grouped_gemm_pair(
+                                enc, layer.gate, layer.up, plan.pgroups,
+                                plan.pgx, plan.pgg, plan.pgu, ff, hidden, groups.len(), rows_used, max_cnt,
+                            )
+                    };
+                    if p37_gu {
+                        if hyb {
+                            if rows_used > small_rows {
+                                runtime.encode_moe_silu(
+                                    enc,
+                                    plan.pgg + (small_rows * ff * 4) as u64,
+                                    plan.pgu + (small_rows * ff * 4) as u64,
+                                    plan.pgm + (small_rows * ff * 4) as u64,
+                                    ff,
+                                    rows_used - small_rows,
+                                );
+                            }
+                            if q4k_small_mma && hidden % 256 == 0 && max_cnt_small > 0 {
+                                runtime.encode_q4k_grouped_dual_f32(
+                                    enc, layer.gate.off, layer.up.off, plan.pgroups,
+                                    plan.pgx, plan.pgm, ff, hidden, n_small, max_cnt_small,
+                                );
+                            } else {
+                                runtime.encode_q4k_dual_b(enc, layer.gate.off, layer.up.off, plan.peid, plan.pgx, plan.pgm, ff, hidden, small_rows, hidden as u64);
+                            }
+                        } else {
+                            runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
+                        }
+                    } else if r10_grouped && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K {
+                        if q4k_small_mma && hidden % 256 == 0 && max_cnt > 0 {
+                            runtime.encode_q4k_grouped_dual_f32(
+                                enc, layer.gate.off, layer.up.off, plan.pgroups,
+                                plan.pgx, plan.pgm, ff, hidden, groups.len(), max_cnt,
+                            );
+                        } else {
+                            runtime.encode_q4k_grouped(enc, layer.gate.off, plan.pgroups, plan.pgx, plan.pgg, ff, hidden, groups.len());
+                            runtime.encode_q4k_grouped(enc, layer.up.off, plan.pgroups, plan.pgx, plan.pgu, ff, hidden, groups.len());
+                            runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
+                        }
+                    } else if b_nodual {
+                        runtime.encode_q4k_indexed(enc, layer.gate.off, plan.peid, plan.pgx, plan.pgg, ff, hidden, rows_used, hidden as u64);
+                        runtime.encode_q4k_indexed(enc, layer.up.off, plan.peid, plan.pgx, plan.pgu, ff, hidden, rows_used, hidden as u64);
+                        runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
+                    } else {
+                        runtime.encode_q4k_dual_b(enc, layer.gate.off, layer.up.off, plan.peid, plan.pgx, plan.pgm, ff, hidden, rows_used, hidden as u64);
+                    }
+                    let p37_down = if hyb {
+                        let n_big = groups.len() - n_small;
+                        p37_gu && (n_big == 0 || runtime.encode_expert_grouped_gemm(
+                            enc, layer.down, plan.pgroups + (n_small * 12) as u64,
+                            plan.pgm, plan.pgo, hidden, ff, 0.0, n_big, rows_used, max_cnt_big,
+                        ))
+                    } else {
+                        p37_gu && runtime.encode_expert_grouped_gemm(
+                            enc, layer.down, plan.pgroups,
+                            plan.pgm, plan.pgo, hidden, ff, 0.0, groups.len(), rows_used, max_cnt,
+                        )
+                    };
+                    if p37_gu && hyb {
+                        match layer.down.fmt {
+                            Fmt::Q4_K if q4k_small_mma && ff % 256 == 0 && max_cnt_small > 0 => {
+                                runtime.encode_q4k_grouped_f32(
+                                    enc, layer.down.off, plan.pgroups,
+                                    plan.pgm, plan.pgo, hidden, ff, n_small, max_cnt_small,
+                                );
+                            }
+                            Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, small_rows, ff as u64),
+                            Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, small_rows, ff as u64, crate::keel::q6k_repack_enabled()),
+                            _ => unreachable!("down fmt escaped moe_fused_ok"),
+                        }
+                        if !p37_down && rows_used > small_rows {
+                            match layer.down.fmt {
+                                Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid + (small_rows * 4) as u64, plan.pgm + (small_rows * ff * 4) as u64, plan.pgo + (small_rows * hidden * 4) as u64, hidden, ff, rows_used - small_rows, ff as u64),
+                                Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid + (small_rows * 4) as u64, plan.pgm + (small_rows * ff * 4) as u64, plan.pgo + (small_rows * hidden * 4) as u64, hidden, ff, rows_used - small_rows, ff as u64, crate::keel::q6k_repack_enabled()),
+                                _ => unreachable!("down fmt escaped moe_fused_ok"),
+                            }
+                        }
+                    } else if !p37_down {
+                        match layer.down.fmt {
+                            Fmt::Q4_K if q4k_small_mma && ff % 256 == 0 && max_cnt > 0 => {
+                                runtime.encode_q4k_grouped_f32(
+                                    enc, layer.down.off, plan.pgroups,
+                                    plan.pgm, plan.pgo, hidden, ff, groups.len(), max_cnt,
+                                );
+                            }
+                            Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64),
+                            Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64, crate::keel::q6k_repack_enabled()),
+                            _ => unreachable!("down fmt escaped moe_fused_ok"),
+                        }
+                    }
+                }
+                runtime.encode_bcombine(enc, plan.pgo, plan.pslotrow, plan.pbscales, plan.bo, hidden, k, t_n);
+                assert!(
+                    runtime.encode_resnorm_b(enc, plan.bo, plan.bx, plan.bh, layer.next_norm, hidden, eps, t_n),
+                    "batch expert resnorm failed"
+                );
+            };
+
+            let route_and_group = |rt: &Runtime, ids_f: &mut Vec<f32>, groups: &mut Vec<(usize, usize, usize)>|
+                -> (usize, usize, usize, usize, usize, usize, usize)
+            {
+                rt.read_act(plan.pbids, ids_f);
+                groups.clear();
+                let eff_split = if p41_tile32 { 0 } else { split_t };
+                let rows_used = moe_group_rows(ids_f, t_n, k, n_expert, plan.pidx, plan.pslotrow, plan.peid, rt, groups, eff_split);
+                let mut ntiles = 0usize;
+                if p41_tile32 {
+                    let mut tf: Vec<f32> = Vec::with_capacity(groups.len() * 8);
+                    for &(e, r0, c) in groups.iter() {
+                        let mut m0 = 0usize;
+                        while m0 < c {
+                            tf.push(f32::from_bits(e as u32));
+                            tf.push(f32::from_bits(r0 as u32));
+                            tf.push(f32::from_bits(c as u32));
+                            tf.push(f32::from_bits(m0 as u32));
+                            ntiles += 1;
+                            m0 += 32;
+                        }
+                    }
+                    rt.write_act(plan.ptiles, &tf);
+                } else if r10_grouped || p37_expert_gemm {
                     let mut gf: Vec<f32> = Vec::with_capacity(groups.len() * 3);
-                    for &(e, r0, c) in &groups {
+                    for &(e, r0, c) in groups.iter() {
                         gf.push(f32::from_bits(e as u32));
                         gf.push(f32::from_bits(r0 as u32));
                         gf.push(f32::from_bits(c as u32));
                     }
                     rt.write_act(plan.pgroups, &gf);
                 }
-                if time_t { t_g += t0.elapsed().as_secs_f64(); }
-                let t0 = std::time::Instant::now();
                 let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
-                // PHASE39: the small groups are the prefix of the
-                // (possibly reordered) groups vec; small_rows is
-                // the first big group's start (rows are packed
-                // small-first when split_t > 0).
-                let n_small = if split_t > 0 {
-                    groups.iter().take_while(|&&(_, _, c)| c < split_t).count()
+                let n_small = if eff_split > 0 {
+                    groups.iter().take_while(|&&(_, _, c)| c < eff_split).count()
                 } else {
                     0
                 };
@@ -4736,16 +4895,66 @@ impl GgufLlm {
                 } else {
                     rows_used
                 };
-                let max_cnt_big = groups[n_small..]
-                    .iter()
-                    .map(|&(_, _, c)| c)
-                    .max()
-                    .unwrap_or(0);
+                let max_cnt_small = groups[..n_small].iter().map(|&(_, _, c)| c).max().unwrap_or(0);
+                let max_cnt_big = groups[n_small..].iter().map(|&(_, _, c)| c).max().unwrap_or(0);
+                (rows_used, max_cnt, n_small, small_rows, max_cnt_small, max_cnt_big, ntiles)
+            };
+
+            let n_layers = plan.layers.len();
+            if n_layers > 0 {
+                let merge_ba = !time_t && std::env::var("UNDERKEEL_R9_UNMERGE").is_err();
+                let t0 = std::time::Instant::now();
+                rt.submit_encoder(|runtime, enc| enc_submit_a(runtime, enc, 0));
+                if time_t { t_a += t0.elapsed().as_secs_f64(); }
+
+                let t0 = std::time::Instant::now();
+                let mut cur_grp = route_and_group(rt, &mut ids_f, &mut groups);
+                if p37_stats { p37_counts.extend(groups.iter().map(|&(_, _, c)| c)); }
+                if time_t { t_g += t0.elapsed().as_secs_f64(); }
+
+                for li in 1..n_layers {
+                    let (rows_used, max_cnt, n_small, small_rows, max_cnt_small, max_cnt_big, ntiles) = cur_grp;
+                    if p40_stats && p37_expert_gemm {
+                        let big = &groups[n_small..];
+                        p40_grp += big.len();
+                        let (mut per, mut per32) = (0usize, 0usize);
+                        for &(_, _, c) in big {
+                            p40_real += c;
+                            per += 64 * c.div_ceil(64);
+                            per32 += 32 * c.div_ceil(32);
+                        }
+                        p40_tileper += per;
+                        p40_tileper32 += per32;
+                        p40_tilemax += big.len() * 64 * max_cnt_big.div_ceil(64);
+                    }
+                    if merge_ba {
+                        // Merged Submit B(li-1) + Submit A(li) in ONE command buffer:
+                        // cuts blocking GPU drains in half (97 -> 49 per chunk).
+                        rt.submit_encoder(|runtime, enc| {
+                            enc_submit_b(runtime, enc, li - 1, &groups, rows_used, max_cnt, n_small, small_rows, max_cnt_small, max_cnt_big, ntiles);
+                            enc_submit_a(runtime, enc, li);
+                        });
+                    } else {
+                        let t0 = std::time::Instant::now();
+                        rt.submit_encoder(|runtime, enc| {
+                            enc_submit_b(runtime, enc, li - 1, &groups, rows_used, max_cnt, n_small, small_rows, max_cnt_small, max_cnt_big, ntiles);
+                        });
+                        if time_t { t_b += t0.elapsed().as_secs_f64(); }
+                        let t0 = std::time::Instant::now();
+                        rt.submit_encoder(|runtime, enc| enc_submit_a(runtime, enc, li));
+                        if time_t { t_a += t0.elapsed().as_secs_f64(); }
+                    }
+                    let t0 = std::time::Instant::now();
+                    cur_grp = route_and_group(rt, &mut ids_f, &mut groups);
+                    if p37_stats { p37_counts.extend(groups.iter().map(|&(_, _, c)| c)); }
+                    if time_t { t_g += t0.elapsed().as_secs_f64(); }
+                }
+
+                let (rows_used, max_cnt, n_small, small_rows, max_cnt_small, max_cnt_big, ntiles) = cur_grp;
                 if p40_stats && p37_expert_gemm {
                     let big = &groups[n_small..];
                     p40_grp += big.len();
-                    let mut per = 0usize;
-                    let mut per32 = 0usize;
+                    let (mut per, mut per32) = (0usize, 0usize);
                     for &(_, _, c) in big {
                         p40_real += c;
                         per += 64 * c.div_ceil(64);
@@ -4755,123 +4964,30 @@ impl GgufLlm {
                     p40_tileper32 += per32;
                     p40_tilemax += big.len() * 64 * max_cnt_big.div_ceil(64);
                 }
-                let skip_exp = std::env::var("UNDERKEEL_R9_SKIP_EXPERTS").is_ok();
+                let t0 = std::time::Instant::now();
                 rt.submit_encoder(|runtime, enc| {
-                    runtime.encode_gather_rows(enc, plan.bh, plan.pidx, plan.pgx, rows_used, hidden);
-                    if std::env::var("UNDERKEEL_R9_B_OLD").is_ok() {
-                        // ROUND14: B_OLD's batch pipes read the stock
-                        // layout; never combine with the load-time repack.
-                        assert!(
-                            !crate::keel::q6k_repack_enabled(),
-                            "UNDERKEEL_Q6K_REPACK is incompatible with UNDERKEEL_R9_B_OLD"
-                        );
-                        for &(e, r0, c) in &groups {
-                            if skip_exp { continue; }
-                            let gate = expert_slice(layer.gate, e, ff as u64, hidden as u64);
-                            let up = expert_slice(layer.up, e, ff as u64, hidden as u64);
-                            let down = expert_slice(layer.down, e, hidden as u64, ff as u64);
-                            let mut done = 0usize;
-                            let mut r = r0;
-                            while done < c {
-                                let (consume, rows) = moe_batch_chunk(c - done);
-                                let gx = plan.pgx + (r * hidden * 4) as u64;
-                                let gg = plan.pgg + (r * ff * 4) as u64;
-                                let gu = plan.pgu + (r * ff * 4) as u64;
-                                let gm = plan.pgm + (r * ff * 4) as u64;
-                                let go = plan.pgo + (r * hidden * 4) as u64;
-                                assert!(runtime.encode_matvec_b(enc, gate, gx, gg, hidden, ff, 0.0, rows), "expert gate failed");
-                                assert!(runtime.encode_matvec_b(enc, up, gx, gu, hidden, ff, 0.0, rows), "expert up failed");
-                                assert!(runtime.encode_silu_b(enc, gg, gu, gm, ff, rows), "expert silu failed");
-                                assert!(runtime.encode_matvec_b(enc, down, gm, go, ff, hidden, 0.0, rows), "expert down failed");
-                                r += rows;
-                                done += consume;
-                            }
+                    enc_submit_b(runtime, enc, n_layers - 1, &groups, rows_used, max_cnt, n_small, small_rows, max_cnt_small, max_cnt_big, ntiles);
+                    if want_pred {
+                        runtime.moe_argmax_fresh.set(false);
+                        let mut lm = plan.lm.clone();
+                        if let Op::Matvec { x, .. } = &mut lm {
+                            *x = plan.bh + ((t_n - 1) * hidden * 4) as u64;
                         }
-                    } else {
-                        // PHASE37: grouped expert GEMM — gate and up as
-                        // grouped DIRECT_B MMA dispatches over the
-                        // expert buckets, stock silu, then the down
-                        // projection in the same grouped form. Any
-                        // stage that declines (format/shape/scratch)
-                        // falls back to the indexed stage below for
-                        // the whole projection set.
-                        // PHASE39: hybrid split — the grouped GEMM
-                        // covers the big buckets only (descriptors
-                        // offset by n_small); small buckets take
-                        // the indexed stage below.
-                        let hyb = p39_hybrid && p37_expert_gemm && n_small > 0
-                            && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K;
-                        let p37_gu = if hyb {
-                            runtime.encode_expert_grouped_gemm_pair(enc, layer.gate, layer.up, plan.pgroups + (n_small * 12) as u64, plan.pgx, plan.pgg, plan.pgu, ff, hidden, groups.len() - n_small, rows_used, max_cnt_big)
-                        } else {
-                            p37_expert_gemm
-                                && runtime.encode_expert_grouped_gemm_pair(enc, layer.gate, layer.up, plan.pgroups, plan.pgx, plan.pgg, plan.pgu, ff, hidden, groups.len(), rows_used, max_cnt)
-                        };
-                        if p37_gu {
-                            if hyb {
-                                // Big rows [small_rows, rows_used):
-                                // stock silu over that range only.
-                                runtime.encode_moe_silu(enc, plan.pgg + (small_rows * ff * 4) as u64, plan.pgu + (small_rows * ff * 4) as u64, plan.pgm + (small_rows * ff * 4) as u64, ff, rows_used - small_rows);
-                                // Small rows [0, small_rows): fused
-                                // indexed gate+up+SiLU (ROUND9c dual
-                                // kernel, the pre-Phase-37 stage).
-                                runtime.encode_q4k_dual_b(enc, layer.gate.off, layer.up.off, plan.peid, plan.pgx, plan.pgm, ff, hidden, small_rows, hidden as u64);
-                            } else {
-                                runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
-                            }
-                        } else if r10_grouped && layer.gate.fmt == Fmt::Q4_K && layer.up.fmt == Fmt::Q4_K {
-                            // ROUND10: grouped-tile gate and up (weight
-                            // blocks dequantized once per 4 same-expert
-                            // rows), then the stock silu combine.
-                            runtime.encode_q4k_grouped(enc, layer.gate.off, plan.pgroups, plan.pgx, plan.pgg, ff, hidden, groups.len());
-                            runtime.encode_q4k_grouped(enc, layer.up.off, plan.pgroups, plan.pgx, plan.pgu, ff, hidden, groups.len());
-                            runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
-                        } else if std::env::var("UNDERKEEL_R9_B_NODUAL").is_ok() {
-                            runtime.encode_q4k_indexed(enc, layer.gate.off, plan.peid, plan.pgx, plan.pgg, ff, hidden, rows_used, hidden as u64);
-                            runtime.encode_q4k_indexed(enc, layer.up.off, plan.peid, plan.pgx, plan.pgu, ff, hidden, rows_used, hidden as u64);
-                            runtime.encode_moe_silu(enc, plan.pgg, plan.pgu, plan.pgm, ff, rows_used);
-                        } else {
-                            // ROUND9c: fused gate+up+SiLU in ONE indexed
-                            // dispatch (dual kernel, strided x).
-                            runtime.encode_q4k_dual_b(enc, layer.gate.off, layer.up.off, plan.peid, plan.pgx, plan.pgm, ff, hidden, rows_used, hidden as u64);
-                        }
-                        let p37_down = if hyb {
-                            p37_gu && runtime.encode_expert_grouped_gemm(enc, layer.down, plan.pgroups + (n_small * 12) as u64, plan.pgm, plan.pgo, hidden, ff, 0.0, groups.len() - n_small, rows_used, max_cnt_big)
-                        } else {
-                            p37_gu && runtime.encode_expert_grouped_gemm(enc, layer.down, plan.pgroups, plan.pgm, plan.pgo, hidden, ff, 0.0, groups.len(), rows_used, max_cnt)
-                        };
-                        if p37_gu && hyb {
-                            // PHASE39: small rows always take the
-                            // indexed down in hybrid mode; if the
-                            // grouped down declined for the big
-                            // rows, they take it too (range-shifted).
-                            match layer.down.fmt {
-                                Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, small_rows, ff as u64),
-                                Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, small_rows, ff as u64, crate::keel::q6k_repack_enabled()),
-                                _ => unreachable!("down fmt escaped moe_fused_ok"),
-                            }
-                            if !p37_down {
-                                match layer.down.fmt {
-                                    Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid + (small_rows * 4) as u64, plan.pgm + (small_rows * ff * 4) as u64, plan.pgo + (small_rows * hidden * 4) as u64, hidden, ff, rows_used - small_rows, ff as u64),
-                                    Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid + (small_rows * 4) as u64, plan.pgm + (small_rows * ff * 4) as u64, plan.pgo + (small_rows * hidden * 4) as u64, hidden, ff, rows_used - small_rows, ff as u64, crate::keel::q6k_repack_enabled()),
-                                    _ => unreachable!("down fmt escaped moe_fused_ok"),
-                                }
-                            }
-                        } else if !p37_down {
-                            match layer.down.fmt {
-                                Fmt::Q4_K => runtime.encode_q4k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64),
-                                Fmt::Q6_K => runtime.encode_q6k_indexed(enc, layer.down.off, plan.peid, plan.pgm, plan.pgo, hidden, ff, rows_used, ff as u64, crate::keel::q6k_repack_enabled()),
-                                _ => unreachable!("down fmt escaped moe_fused_ok"),
-                            }
+                        runtime.encode_op(enc, &lm, kv, start_pos + t_n - 1);
+                        if runtime.encode_argmax_logits(enc, graph.logits, graph.vocab) {
+                            runtime.moe_argmax_fresh.set(true);
                         }
                     }
-                    runtime.encode_bcombine(enc, plan.pgo, plan.pslotrow, plan.pbscales, plan.bo, hidden, k, t_n);
-                    assert!(
-                        runtime.encode_resnorm_b(enc, plan.bo, plan.bx, plan.bh, layer.next_norm, hidden, eps, t_n),
-                        "batch expert resnorm failed"
-                    );
                 });
                 if time_t { t_b += t0.elapsed().as_secs_f64(); }
+                if want_pred {
+                    if rt.moe_argmax_fresh.get() {
+                        rt.moe_argmax_fresh.set(false);
+                        pred = Some(rt.argmax_result());
+                    } else {
+                        lm_logits = rt.act_slice(graph.logits, graph.vocab).to_vec();
+                    }
+                }
             }
             if dbg_t {
                 eprintln!("[r9] chunk t={t_n} submitA={:.1}ms group={:.1}ms submitB={:.1}ms", t_a * 1e3, t_g * 1e3, t_b * 1e3);
@@ -4905,25 +5021,6 @@ impl GgufLlm {
                     assignments as f64 / sorted.len() as f64, q(50), q(90), q(99), sorted[sorted.len() - 1],
                     b1.0, b1.1, b2.0, b2.1, b4.0, b4.1, b8.0, b8.1, b16.0, b16.1, b32.0, b32.1,
                 );
-            }
-            if want_pred {
-                rt.submit_encoder(|runtime, enc| {
-                    runtime.moe_argmax_fresh.set(false);
-                    let mut lm = plan.lm.clone();
-                    if let Op::Matvec { x, .. } = &mut lm {
-                        *x = plan.bh + ((t_n - 1) * hidden * 4) as u64;
-                    }
-                    runtime.encode_op(enc, &lm, kv, start_pos + t_n - 1);
-                    if runtime.encode_argmax_logits(enc, graph.logits, graph.vocab) {
-                        runtime.moe_argmax_fresh.set(true);
-                    }
-                });
-                if rt.moe_argmax_fresh.get() {
-                    rt.moe_argmax_fresh.set(false);
-                    pred = Some(rt.argmax_result());
-                } else {
-                    lm_logits = rt.act_slice(graph.logits, graph.vocab).to_vec();
-                }
             }
         }
         if let Some(p) = pred {

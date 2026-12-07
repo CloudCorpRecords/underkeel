@@ -54,6 +54,7 @@ struct Telemetry {
     port: u16,
     loaded_model: Option<String>,
     loaded_path: Option<String>,
+    execution_path: Option<String>,
     arch: Option<String>,
     quant: Option<String>,
     weight_bytes: u64,
@@ -75,6 +76,7 @@ impl Telemetry {
     fn sync_from_engine(&mut self, eng: &UnderkeelEngine, ngram_k: Option<usize>) {
         self.loaded_model = Some(eng.model_name.clone());
         self.loaded_path = Some(eng.model_path.to_string_lossy().to_string());
+        self.execution_path = Some(eng.execution_path().to_string());
         self.arch = Some(eng.arch.clone());
         self.quant = Some(eng.quant());
         self.weight_bytes = eng.weight_bytes;
@@ -89,6 +91,7 @@ impl Telemetry {
     fn clear_engine(&mut self) {
         self.loaded_model = None;
         self.loaded_path = None;
+        self.execution_path = None;
         self.arch = None;
         self.quant = None;
         self.weight_bytes = 0;
@@ -145,6 +148,7 @@ impl Telemetry {
             "ollama_base": format!("{base}/api"),
             "loaded_model": self.loaded_model,
             "loaded_path": self.loaded_path,
+            "execution_path": self.execution_path,
             "arch": self.arch,
             "quant": self.quant,
             "weight_bytes": self.weight_bytes,
@@ -183,7 +187,12 @@ fn kv_fmt_str(f: KvFmt) -> &'static str {
     }
 }
 
-fn model_to_json(m: &LocalModel, loaded_name: Option<&str>, loaded_path: Option<&str>) -> Value {
+fn model_to_json(
+    m: &LocalModel,
+    loaded_name: Option<&str>,
+    loaded_path: Option<&str>,
+    execution_path: Option<&str>,
+) -> Value {
     let p_str = m.path.to_string_lossy().to_string();
     let is_loaded = loaded_name
         .map(|ln| ln.eq_ignore_ascii_case(&m.name))
@@ -198,6 +207,7 @@ fn model_to_json(m: &LocalModel, loaded_name: Option<&str>, loaded_path: Option<
         "quant": m.quant,
         "ctx_len": m.ctx_len,
         "loaded": is_loaded,
+        "execution_path": if is_loaded { execution_path } else { None },
     })
 }
 
@@ -600,14 +610,14 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
             write_json(&mut stream, "200 OK", &body);
         }
         ("GET", "/api/models") => {
-            let (loaded_name, loaded_path) = shared
+            let (loaded_name, loaded_path, exec_path) = shared
                 .telemetry
                 .lock()
-                .map(|t| (t.loaded_model.clone(), t.loaded_path.clone()))
-                .unwrap_or((None, None));
+                .map(|t| (t.loaded_model.clone(), t.loaded_path.clone(), t.execution_path.clone()))
+                .unwrap_or((None, None, None));
             let models: Vec<Value> = list_local_models()
                 .iter()
-                .map(|m| model_to_json(m, loaded_name.as_deref(), loaded_path.as_deref()))
+                .map(|m| model_to_json(m, loaded_name.as_deref(), loaded_path.as_deref(), exec_path.as_deref()))
                 .collect();
             write_json(&mut stream, "200 OK", &json!({ "models": models }));
         }
@@ -692,12 +702,12 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
             };
             match import_local_gguf(&expanded, copy_file) {
                 Ok(m) => {
-                    let (ln, lp) = shared
+                    let (ln, lp, ep) = shared
                         .telemetry
                         .lock()
-                        .map(|t| (t.loaded_model.clone(), t.loaded_path.clone()))
-                        .unwrap_or((None, None));
-                    let mj = model_to_json(&m, ln.as_deref(), lp.as_deref());
+                        .map(|t| (t.loaded_model.clone(), t.loaded_path.clone(), t.execution_path.clone()))
+                        .unwrap_or((None, None, None));
+                    let mj = model_to_json(&m, ln.as_deref(), lp.as_deref(), ep.as_deref());
                     log_request(&shared, method, path, 200, t_req, &m.name, 0, 0.0);
                     write_json(&mut stream, "200 OK", &json!({ "ok": true, "model": mj }));
                 }
@@ -751,7 +761,7 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                 Ok(saved_path) => {
                     let locals = list_local_models();
                     let found = locals.iter().find(|m| m.path == saved_path);
-                    let mj = found.map(|m| model_to_json(m, None, None));
+                    let mj = found.map(|m| model_to_json(m, None, None, None));
                     let fin = json!({
                         "status": "complete",
                         "spec": spec,
@@ -1601,6 +1611,7 @@ pub fn run_server(
         port,
         loaded_model: None,
         loaded_path: None,
+        execution_path: None,
         arch: None,
         quant: None,
         weight_bytes: 0,

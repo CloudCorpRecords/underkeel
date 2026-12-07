@@ -43,14 +43,26 @@ use crate::qwen4::Qwen4Config;
 // ---------------------------------------------------------------------------
 
 fn matvec(w: &[f32], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
+    use rayon::prelude::*;
     let mut y = vec![0f32; out_dim];
-    for o in 0..out_dim {
-        let row = &w[o * in_dim..(o + 1) * in_dim];
-        let mut acc = 0f32;
-        for i in 0..in_dim {
-            acc += row[i] * x[i];
+    if out_dim >= 256 && in_dim >= 256 {
+        y.par_iter_mut().enumerate().for_each(|(o, slot)| {
+            let row = &w[o * in_dim..(o + 1) * in_dim];
+            let mut acc = 0f32;
+            for i in 0..in_dim {
+                acc += row[i] * x[i];
+            }
+            *slot = acc;
+        });
+    } else {
+        for o in 0..out_dim {
+            let row = &w[o * in_dim..(o + 1) * in_dim];
+            let mut acc = 0f32;
+            for i in 0..in_dim {
+                acc += row[i] * x[i];
+            }
+            y[o] = acc;
         }
-        y[o] = acc;
     }
     y
 }
@@ -1003,57 +1015,88 @@ impl Qwen4Model {
         let mut cap_g = if capture { vec![0f32; nv] } else { Vec::new() };
         let mut cap_beta = if capture { vec![0f32; nv] } else { Vec::new() };
         let mut y = vec![0f32; vd];
-        for hv in 0..nv {
-            // K-head pairing is TILED, not grouped: v-head hv reads k-head
-            // hv % nk. This is the ggml gated_delta_net op indexing
-            // (iq1 = iv1 % neq1 in ggml_compute_forward_gated_delta_net) and
-            // the real Qwen4 weights are laid out for it. The grouped
-            // hv / (nv / nk) pairing (repeat-interleave) was the coherence
-            // bug: it silently passed the synthetic fixture because the
-            // numpy reference shared the same assumption.
-            let kh = hv % nk;
-            let q = &conv[kh * d..(kh + 1) * d];
-            let k = &conv[kd + kh * d..kd + (kh + 1) * d];
-            let v = &conv[2 * kd + hv * d..2 * kd + (hv + 1) * d];
-            // L2 norms (eps inside the sqrt of the sum of squares)
-            let qn = {
-                let inv = 1.0 / (q.iter().map(|x| x * x).sum::<f32>() + cfg.eps).sqrt();
-                q.iter().map(|x| x * inv).collect::<Vec<f32>>()
-            };
-            let kn = {
-                let inv = 1.0 / (k.iter().map(|x| x * x).sum::<f32>() + cfg.eps).sqrt();
-                k.iter().map(|x| x * inv).collect::<Vec<f32>>()
-            };
-            let g = (softplus(ba[nv + hv] + dw.dt_bias[hv]) * dw.ssm_a[hv]).exp();
-            let beta = sigmoid(ba[hv]);
-            if capture {
+        if capture {
+            for hv in 0..nv {
+                let kh = hv % nk;
+                let q = &conv[kh * d..(kh + 1) * d];
+                let k = &conv[kd + kh * d..kd + (kh + 1) * d];
+                let v = &conv[2 * kd + hv * d..2 * kd + (hv + 1) * d];
+                let qn = {
+                    let inv = 1.0 / (q.iter().map(|x| x * x).sum::<f32>() + cfg.eps).sqrt();
+                    q.iter().map(|x| x * inv).collect::<Vec<f32>>()
+                };
+                let kn = {
+                    let inv = 1.0 / (k.iter().map(|x| x * x).sum::<f32>() + cfg.eps).sqrt();
+                    k.iter().map(|x| x * inv).collect::<Vec<f32>>()
+                };
+                let g = (softplus(ba[nv + hv] + dw.dt_bias[hv]) * dw.ssm_a[hv]).exp();
+                let beta = sigmoid(ba[hv]);
                 cap_qn[kh * d..(kh + 1) * d].copy_from_slice(&qn);
                 cap_kn[kh * d..(kh + 1) * d].copy_from_slice(&kn);
                 cap_g[hv] = g;
                 cap_beta[hv] = beta;
-            }
-            let base = hv * d * d;
-            // S *= g; delta = (v - S k) * beta; S += delta (x) k; y = S q / sqrt(d)
-            for dv in 0..d {
-                let mut dot = 0f32;
-                for dk in 0..d {
-                    let idx = base + dv * d + dk;
-                    state[idx] *= g;
-                    dot += state[idx] * kn[dk];
+                let base = hv * d * d;
+                for dv in 0..d {
+                    let mut dot = 0f32;
+                    for dk in 0..d {
+                        let idx = base + dv * d + dk;
+                        state[idx] *= g;
+                        dot += state[idx] * kn[dk];
+                    }
+                    let delta = (v[dv] - dot) * beta;
+                    for dk in 0..d {
+                        state[base + dv * d + dk] += kn[dk] * delta;
+                    }
                 }
-                let delta = (v[dv] - dot) * beta;
-                for dk in 0..d {
-                    state[base + dv * d + dk] += kn[dk] * delta;
+                let scale = 1.0 / (d as f32).sqrt();
+                for dv in 0..d {
+                    let mut acc = 0f32;
+                    for dk in 0..d {
+                        acc += state[base + dv * d + dk] * qn[dk];
+                    }
+                    y[hv * d + dv] = acc * scale;
                 }
             }
+        } else {
+            use rayon::prelude::*;
+            let eps = cfg.eps;
             let scale = 1.0 / (d as f32).sqrt();
-            for dv in 0..d {
-                let mut acc = 0f32;
-                for dk in 0..d {
-                    acc += state[base + dv * d + dk] * qn[dk];
-                }
-                y[hv * d + dv] = acc * scale;
-            }
+            state
+                .par_chunks_mut(d * d)
+                .zip(y.par_chunks_mut(d))
+                .enumerate()
+                .for_each(|(hv, (st_h, y_h))| {
+                    let kh = hv % nk;
+                    let q = &conv[kh * d..(kh + 1) * d];
+                    let k = &conv[kd + kh * d..kd + (kh + 1) * d];
+                    let v = &conv[2 * kd + hv * d..2 * kd + (hv + 1) * d];
+                    let qinv = 1.0 / (q.iter().map(|x| x * x).sum::<f32>() + eps).sqrt();
+                    let kinv = 1.0 / (k.iter().map(|x| x * x).sum::<f32>() + eps).sqrt();
+                    let qn: Vec<f32> = q.iter().map(|x| x * qinv).collect();
+                    let kn: Vec<f32> = k.iter().map(|x| x * kinv).collect();
+                    let g = (softplus(ba[nv + hv] + dw.dt_bias[hv]) * dw.ssm_a[hv]).exp();
+                    let beta = sigmoid(ba[hv]);
+                    for dv in 0..d {
+                        let row = &mut st_h[dv * d..(dv + 1) * d];
+                        let mut dot = 0f32;
+                        for dk in 0..d {
+                            row[dk] *= g;
+                            dot += row[dk] * kn[dk];
+                        }
+                        let delta = (v[dv] - dot) * beta;
+                        for dk in 0..d {
+                            row[dk] += kn[dk] * delta;
+                        }
+                    }
+                    for dv in 0..d {
+                        let row = &st_h[dv * d..(dv + 1) * d];
+                        let mut acc = 0f32;
+                        for dk in 0..d {
+                            acc += row[dk] * qn[dk];
+                        }
+                        y_h[dv] = acc * scale;
+                    }
+                });
         }
         let (cap_hist_out, cap_state_out) = if capture {
             (conv_hist.clone(), state.clone())
@@ -1259,23 +1302,53 @@ impl Qwen4Model {
         let cap = self.moe_trace_hook.is_some();
         let (mut cap_sel, mut cap_w): (Vec<usize>, Vec<f32>) = (Vec::new(), Vec::new());
         let mut out = vec![0f32; h];
-        for &e in sel {
-            let wgt = probs[e] / wsum;
-            if cap {
-                cap_sel.push(e);
-                cap_w.push(wgt);
-            }
-            // One expert slice at a time, dequantized from the host
-            // mapping and dropped after use (ExpertStack).
-            let gate = mw.gate_exps.expert(&self.host, e)?;
-            let g = matvec(&gate, cur, eff, h);
-            let up = mw.up_exps.expert(&self.host, e)?;
-            let u = matvec(&up, cur, eff, h);
-            let act: Vec<f32> = g.iter().zip(u.iter()).map(|(gv, uv)| silu(*gv) * uv).collect();
-            let down = mw.down_exps.expert(&self.host, e)?;
-            let d = matvec(&down, &act, h, eff);
-            for i in 0..h {
-                out[i] += wgt * d[i];
+        {
+            use rayon::prelude::*;
+            let g_bytes = self.host.tensor_bytes(&mw.gate_exps.t).map_err(|e| e.to_string())?;
+            let u_bytes = self.host.tensor_bytes(&mw.up_exps.t).map_err(|e| e.to_string())?;
+            let d_bytes = self.host.tensor_bytes(&mw.down_exps.t).map_err(|e| e.to_string())?;
+            let g_rb = crate::gguf::dtype_byte_len(mw.gate_exps.t.dtype, h as u64).unwrap() * mw.gate_exps.rows_per_expert;
+            let u_rb = crate::gguf::dtype_byte_len(mw.up_exps.t.dtype, h as u64).unwrap() * mw.up_exps.rows_per_expert;
+            let d_rb = crate::gguf::dtype_byte_len(mw.down_exps.t.dtype, eff as u64).unwrap() * mw.down_exps.rows_per_expert;
+            let exp_outs: Result<Vec<(usize, f32, Vec<f32>)>, String> = sel
+                .par_iter()
+                .map(|&e| {
+                    let wgt = probs[e] / wsum;
+                    let gate = dequant_bytes_rows(&g_bytes[e * g_rb..(e + 1) * g_rb], mw.gate_exps.t.dtype, h, &mw.gate_exps.t.name)?;
+                    let mut g = vec![0f32; eff];
+                    for o in 0..eff {
+                        let row = &gate[o * h..(o + 1) * h];
+                        let mut acc = 0f32;
+                        for i in 0..h { acc += row[i] * cur[i]; }
+                        g[o] = acc;
+                    }
+                    let up = dequant_bytes_rows(&u_bytes[e * u_rb..(e + 1) * u_rb], mw.up_exps.t.dtype, h, &mw.up_exps.t.name)?;
+                    let mut act = vec![0f32; eff];
+                    for o in 0..eff {
+                        let row = &up[o * h..(o + 1) * h];
+                        let mut acc = 0f32;
+                        for i in 0..h { acc += row[i] * cur[i]; }
+                        act[o] = silu(g[o]) * acc;
+                    }
+                    let down = dequant_bytes_rows(&d_bytes[e * d_rb..(e + 1) * d_rb], mw.down_exps.t.dtype, eff, &mw.down_exps.t.name)?;
+                    let mut d = vec![0f32; h];
+                    for o in 0..h {
+                        let row = &down[o * eff..(o + 1) * eff];
+                        let mut acc = 0f32;
+                        for i in 0..eff { acc += row[i] * act[i]; }
+                        d[o] = acc;
+                    }
+                    Ok((e, wgt, d))
+                })
+                .collect();
+            for (e, wgt, d) in exp_outs? {
+                if cap {
+                    cap_sel.push(e);
+                    cap_w.push(wgt);
+                }
+                for i in 0..h {
+                    out[i] += wgt * d[i];
+                }
             }
         }
         // shared expert with its own scalar sigmoid gate

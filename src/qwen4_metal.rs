@@ -1006,10 +1006,26 @@ fn proj_b(
     // exists in the ladder again ONLY so the KL gate and the
     // pp512 formal can price it on the real file; see
     // fp16_proj_on().
+    if w.fmt == Fmt::F32 && rows >= 2 {
+        rt.encode_f32_gemm_b(enc, w.off, x, y, rows, out, inn);
+        return;
+    }
+    if w.fmt == Fmt::BF16 && rows >= 2 && std::env::var("UNDERKEEL_Q4_BF16_MMA").map_or(true, |v| v != "0") {
+        rt.encode_bf16_gemm_b(enc, w.off, x, y, rows, out, inn);
+        return;
+    }
     if fp16_proj_on() && rows >= 9 {
         if rt.encode_matvec_gemm(enc, w, x, y, inn, out, 0.0, rows) {
             return;
         }
+    }
+    if w.fmt == Fmt::Q8_0
+        && rows >= 9
+        && inn % 32 == 0
+        && std::env::var("UNDERKEEL_Q4_Q8_F32MMA").map_or(true, |v| v != "0")
+    {
+        rt.encode_q8_0_gemm_f32_b(enc, w.off, x, y, rows, out, inn);
+        return;
     }
     if wres3_proj_on() && rows >= 9 {
         if rt.encode_matvec_gemm_wres3(enc, &w, x, y, inn, out, 0.0, rows) {
@@ -1071,21 +1087,20 @@ fn mix_b(
     eps: f32,
     t: usize,
 ) {
-    for s in 0..hc {
-        rt.encode_op(
-            enc,
-            &Op::RmsNorm {
-                x: b.res + (s * t * h * 4) as u64,
-                y: b.xn + (s * t * h * 4) as u64,
-                w: Some(gamma_slice(&w.norm, s * h)),
-                rows: t,
-                n: h,
-                eps,
-            },
-            kv,
-            pos,
-        );
-    }
+    rt.encode_op(
+        enc,
+        &Op::GroupedRmsNorm {
+            x: b.res,
+            y: b.xn,
+            w: w.norm,
+            streams: hc as u32,
+            rows: t as u32,
+            n: h as u32,
+            eps,
+        },
+        kv,
+        pos,
+    );
     rt.encode_op(
         enc,
         &Op::StreamTransposePm { x: b.xn, y: b.xnpm, hidden: h as u32, streams: hc as u32, rows: t as u32 },
@@ -1342,7 +1357,7 @@ struct SparseMirror {
 /// Stage 10: the batched-prefill scratch row bound. The batch
 /// scratch is allocated (and load-accounted) at this many rows;
 /// a chunk runs at most this many positions.
-const BATCH_T: usize = 128;
+const BATCH_T: usize = 512;
 
 /// Stage 7: chunk cap for the batched prefill path (positions per
 /// chunk), from UNDERKEEL_Q4_PREFILL_T, clamped to the scratch
@@ -1528,6 +1543,7 @@ struct BatchScratch {
     pslotrow: Act,
     peid: Act,
     pgroups: Act,
+    pids: Act,
     pbscales: Act,
     moe: Act,
     sgsc: Act,
@@ -1623,6 +1639,7 @@ struct ChunkCtx {
     sff: usize,
     n_expert: usize,
     topk: usize,
+    renorm_floor: f32,
     emb_w: usize,
     ple_kern: usize,
     ple_dil: usize,
@@ -1678,34 +1695,30 @@ fn enc_chunk_a(
             pos,
         );
         proj_b(rt, enc, kv, pos, ple.value, b.pemb, b.pval, b.plo, emb_w, h, t);
-        for s in 0..hc {
-            rt.encode_op(
-                enc,
-                &Op::RmsNorm { x: b.pkey + (s * t * h * 4) as u64, y: b.pkeyn + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_key, s * h)), rows: t, n: h, eps },
-                kv,
-                pos,
-            );
-            rt.encode_op(
-                enc,
-                &Op::RmsNorm { x: b.res + (s * t * h * 4) as u64, y: b.pquery + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_query, s * h)), rows: t, n: h, eps },
-                kv,
-                pos,
-            );
-        }
+        rt.encode_op(
+            enc,
+            &Op::GroupedRmsNorm { x: b.pkey, y: b.pkeyn, w: ple.norm_key, streams: hc as u32, rows: t_u, n: h as u32, eps },
+            kv,
+            pos,
+        );
+        rt.encode_op(
+            enc,
+            &Op::GroupedRmsNorm { x: b.res, y: b.pquery, w: ple.norm_query, streams: hc as u32, rows: t_u, n: h as u32, eps },
+            kv,
+            pos,
+        );
         rt.encode_op(
             enc,
             &Op::PleGateB { key: b.pkeyn, query: b.pquery, value: b.pval, gated: b.pgated, hidden: h as u32, streams: hc as u32, rows: t_u },
             kv,
             pos,
         );
-        for s in 0..hc {
-            rt.encode_op(
-                enc,
-                &Op::RmsNorm { x: b.pgated + (s * t * h * 4) as u64, y: b.pnormed + (s * t * h * 4) as u64, w: Some(gamma_slice(&ple.norm_conv, s * h)), rows: t, n: h, eps },
-                kv,
-                pos,
-            );
-        }
+        rt.encode_op(
+            enc,
+            &Op::GroupedRmsNorm { x: b.pgated, y: b.pnormed, w: ple.norm_conv, streams: hc as u32, rows: t_u, n: h as u32, eps },
+            kv,
+            pos,
+        );
         rt.encode_op(
             enc,
             &Op::PleConvB {
@@ -1782,24 +1795,10 @@ fn enc_chunk_a(
                 kv,
                 pos,
             );
-            if let Some((k_proj, q_proj, q_norm)) = &att.indexer {
+            if let Some((k_proj, _q_proj, _q_norm)) = &att.indexer {
+                // Batched prefill runs strictly in the dense regime (pos < budget_pos);
+                // only k_proj is needed to populate the sparse mirror for later positions.
                 proj_b(rt, enc, kv, pos, *k_proj, b.cur, b.raw, b.plo, h, idx_dim, t);
-                proj_b(rt, enc, kv, pos, *q_proj, b.cur, b.qi, b.plo, h, idx_heads * idx_dim, t);
-                rt.encode_op(
-                    enc,
-                    &Op::NormRopeB {
-                        x: b.qi,
-                        w: *q_norm,
-                        fr,
-                        heads: idx_heads as u32,
-                        n: idx_dim as u32,
-                        rope_dim: rope_dim as u32,
-                        eps,
-                        rows: t_u,
-                    },
-                    kv,
-                    pos,
-                );
             }
             rt.encode_op(
                 enc,
@@ -1823,6 +1822,12 @@ fn enc_chunk_a(
     combine_b(rt, enc, kv, pos, &b, &hc_attn, b.bout, h, hc, t);
     mix_b(rt, enc, kv, pos, &b, &hc_ffn, h, hc, lr, eps, t);
     proj_b(rt, enc, kv, pos, moe.router, b.cur, b.router, b.plo, h, n_expert, t);
+    if n_expert <= 256 && ctx.topk <= 16 {
+        rt.encode_q4x_route_topk_b(enc, b.router, b.pids, b.pbscales, t, n_expert, ctx.topk, ctx.renorm_floor);
+    }
+    if ctx.sff > 0 {
+        rt.encode_shared_gate_b(enc, b.cur, moe.gate_inp_dev.off, b.sgsc, h, t);
+    }
 }
 
 /// Stage 10: segment B of one batched prefill chunk (the
@@ -1972,6 +1977,18 @@ fn enc_chunk_b(
         );
         debug_assert!(down_ok, "split down projection declined after the gate probe passed");
         rt.encode_op(enc, &Op::Add { x: b.go, a: b.glo, n: rows_used * h }, kv, pos);
+    } else if gate_exps.fmt == Fmt::Q4_K
+        && up_exps.fmt == Fmt::Q4_K
+        && h % 256 == 0
+        && n_groups > 0
+        && max_cnt > 0
+        && std::env::var("UNDERKEEL_Q4_EXPERT_GRP").map_or(true, |v| v != "0")
+    {
+        // Exact FP32 fused Gate+Up+SiLU grouped Q4_K MMA (BM_tok=16, BN_out=32, BK=32):
+        // hardware simdgroup_float8x8, zero FP16 truncation, single X tile load, no gg/gu roundtrip.
+        rt.encode_q4k_grouped_dual_f32(
+            enc, gate_exps.off, up_exps.off, b.pgroups, b.gx, b.gm, eff, h, n_groups, max_cnt,
+        );
     } else if gate_exps.fmt == Fmt::Q4_K && up_exps.fmt == Fmt::Q4_K {
         rt.encode_q4k_dual_b(enc, gate_exps.off, up_exps.off, b.peid, b.gx, b.gm, eff, h, rows_used, h as u64);
     } else {
@@ -1981,6 +1998,14 @@ fn enc_chunk_b(
     }
     if !fp16_ok && !wres3_ok && !wres_ok && !split_ok {
     match down_exps.fmt {
+        Fmt::Q4_K
+            if eff % 256 == 0
+                && n_groups > 0
+                && max_cnt > 0
+                && std::env::var("UNDERKEEL_Q4_EXPERT_GRP").map_or(true, |v| v != "0") =>
+        {
+            rt.encode_q4k_grouped_f32(enc, down_exps.off, b.pgroups, b.gm, b.go, h, eff, n_groups, max_cnt);
+        }
         Fmt::Q4_K => {
             rt.encode_q4k_indexed(enc, down_exps.off, b.peid, b.gm, b.go, h, eff, rows_used, eff as u64);
         }
@@ -2001,8 +2026,7 @@ fn enc_chunk_b(
         proj_b(rt, enc, kv, pos, up_sh, b.cur, b.su, b.plo, h, sff, t);
         rt.encode_op(enc, &Op::SiluMul { g: b.sg, u: b.su, o: b.sm, n: t * sff }, kv, pos);
         proj_b(rt, enc, kv, pos, down_sh, b.sm, b.sout, b.plo, sff, h, t);
-        rt.encode_op(enc, &Op::ScaleRows { x: b.sout, f: b.sgsc, n: h, rows: t }, kv, pos);
-        rt.encode_op(enc, &Op::Fma { x: b.moe, f: b.sout, n: t * h, s: 1.0 }, kv, pos);
+        rt.encode_op(enc, &Op::FmaScaled { x: b.moe, f: b.sout, s: b.sgsc, n: h, rows: t }, kv, pos);
     }
     combine_b(rt, enc, kv, pos, &b, &hc_ffn, b.moe, h, hc, t);
 }
@@ -2655,9 +2679,15 @@ impl Qwen4MetalModel {
     /// inject in `s_inj` when the module scatters).
     fn push_mix(&self, ops: &mut Vec<Op>, w: &HcDevice) {
         let (h, hc, lr, eps) = (self.cfg.hidden, self.cfg.hc_count, self.cfg.hc_low_rank, self.cfg.eps);
-        for s in 0..hc {
-            ops.push(rn(self.s_res + (s * h * 4) as u64, self.s_xn + (s * h * 4) as u64, gamma_slice(&w.norm, s * h), h, eps));
-        }
+        ops.push(Op::GroupedRmsNorm {
+            x: self.s_res,
+            y: self.s_xn,
+            w: w.norm,
+            streams: hc as u32,
+            rows: 1,
+            n: h as u32,
+            eps,
+        });
         match w.down_inject {
             Some(di) => {
                 ops.push(mv(di, self.s_xn, self.s_li, h * hc, lr + hc));
@@ -2741,14 +2771,10 @@ impl Qwen4MetalModel {
             let emb_w = hc_desc_wide_emb(cfg);
             ops.push(mv(ple.key, self.s_pemb, self.s_pkey, emb_w, h * hc));
             ops.push(mv(ple.value, self.s_pemb, self.s_pval, emb_w, h));
-            for s in 0..hc {
-                ops.push(rn(self.s_pkey + (s * h * 4) as u64, self.s_pkeyn + (s * h * 4) as u64, gamma_slice(&ple.norm_key, s * h), h, eps));
-                ops.push(rn(self.s_res + (s * h * 4) as u64, self.s_pquery + (s * h * 4) as u64, gamma_slice(&ple.norm_query, s * h), h, eps));
-            }
+            ops.push(Op::GroupedRmsNorm { x: self.s_pkey, y: self.s_pkeyn, w: ple.norm_key, streams: hc as u32, rows: 1, n: h as u32, eps });
+            ops.push(Op::GroupedRmsNorm { x: self.s_res, y: self.s_pquery, w: ple.norm_query, streams: hc as u32, rows: 1, n: h as u32, eps });
             ops.push(Op::PleGate { key: self.s_pkeyn, query: self.s_pquery, value: self.s_pval, gated: self.s_pgated, hidden: h as u32, streams: hc as u32 });
-            for s in 0..hc {
-                ops.push(rn(self.s_pgated + (s * h * 4) as u64, self.s_pnormed + (s * h * 4) as u64, gamma_slice(&ple.norm_conv, s * h), h, eps));
-            }
+            ops.push(Op::GroupedRmsNorm { x: self.s_pgated, y: self.s_pnormed, w: ple.norm_conv, streams: hc as u32, rows: 1, n: h as u32, eps });
             ops.push(Op::PleConv {
                 normed: self.s_pnormed,
                 gated: self.s_pgated,
@@ -2816,19 +2842,21 @@ impl Qwen4MetalModel {
                 });
                 let mut deferred = false;
                 if let Some(ix) = &att.indexer {
-                    ops.push(mv(ix.k_proj, self.s_cur, raw, h, cfg.indexer_head_dim));
-                    ops.push(mv(ix.q_proj, self.s_cur, self.s_qi, h, cfg.indexer_heads * cfg.indexer_head_dim));
-                    ops.push(Op::NormRope {
-                        x: self.s_qi,
-                        w: ix.q_norm,
-                        fr: self.fr_ref,
-                        heads: cfg.indexer_heads as u32,
-                        n: cfg.indexer_head_dim as u32,
-                        rope_dim: cfg.rope_dim as u32,
-                        eps,
-                    });
                     let nb = (self.pos + 1) / att.ratio;
                     deferred = nb > att.budget;
+                    ops.push(mv(ix.k_proj, self.s_cur, raw, h, cfg.indexer_head_dim));
+                    if deferred {
+                        ops.push(mv(ix.q_proj, self.s_cur, self.s_qi, h, cfg.indexer_heads * cfg.indexer_head_dim));
+                        ops.push(Op::NormRope {
+                            x: self.s_qi,
+                            w: ix.q_norm,
+                            fr: self.fr_ref,
+                            heads: cfg.indexer_heads as u32,
+                            n: cfg.indexer_head_dim as u32,
+                            rope_dim: cfg.rope_dim as u32,
+                            eps,
+                        });
+                    }
                 }
                 if deferred {
                     return true;
@@ -2959,8 +2987,7 @@ impl Qwen4MetalModel {
             ops.push(mv(moe.up_sh, self.s_cur, self.s_ue, h, sff));
             ops.push(Op::SiluMul { g: self.s_ge, u: self.s_ue, o: self.s_acte, n: sff });
             ops.push(mv(moe.down_sh, self.s_acte, self.s_de, sff, h));
-            ops.push(Op::ScaleRows { x: self.s_de, f: self.s_rsg, n: h, rows: 1 });
-            ops.push(Op::Fma { x: self.s_moe, f: self.s_de, n: h, s: 1.0 });
+            ops.push(Op::FmaScaled { x: self.s_moe, f: self.s_de, s: self.s_rsg, n: h, rows: 1 });
         }
         self.push_combine(ops, &layer.hc_ffn, self.s_moe);
     }
@@ -2969,9 +2996,15 @@ impl Qwen4MetalModel {
         // The head HC module is terminal: mix only, no combine.
         let (h, hc, lr, eps) = (self.cfg.hidden, self.cfg.hc_count, self.cfg.hc_low_rank, self.cfg.eps);
         let w = &self.head_hc;
-        for s in 0..hc {
-            ops.push(rn(self.s_res + (s * h * 4) as u64, self.s_xn + (s * h * 4) as u64, gamma_slice(&w.norm, s * h), h, eps));
-        }
+        ops.push(Op::GroupedRmsNorm {
+            x: self.s_res,
+            y: self.s_xn,
+            w: w.norm,
+            streams: hc as u32,
+            rows: 1,
+            n: h as u32,
+            eps,
+        });
         match w.down_inject {
             Some(di) => {
                 ops.push(mv(di, self.s_xn, self.s_li, h * hc, lr + hc));
@@ -3054,6 +3087,47 @@ impl Qwen4MetalModel {
             self.pos = pos + 1;
             return Ok(&self.logits_buf);
         }
+        if self.fused_decode {
+            // Fused decode in the pruned sparse regime (pos > budget*ratio):
+            // keep device-side routing + grouped MoE across all layers and
+            // sync ONLY at the deferred sparse-attention layers (11 submits
+            // instead of 51).
+            if let Some(pe) = &ple_emb {
+                self.rt.write_act(self.s_pemb, pe);
+            }
+            let mut ops: Vec<Op> = Vec::new();
+            ops.push(Op::StreamEmbedX {
+                emb: self.s_emb,
+                res: self.s_res,
+                hidden: self.cfg.hidden as u32,
+                streams: self.cfg.hc_count as u32,
+            });
+            let mut non_def_raws: Vec<(usize, Act)> = Vec::new();
+            for il in 0..n_layers {
+                let raw = self.raw_slots.get(&il).copied().unwrap_or(self.s_raw);
+                let deferred = self.push_a(&mut ops, il, raw);
+                if deferred {
+                    self.submit(&ops)?;
+                    ops.clear();
+                    self.update_mirror_from(il, raw)?;
+                    let keep = self.compute_keep(il)?;
+                    let keep_f: Vec<f32> = keep.iter().map(|&p| p as f32).collect();
+                    self.rt.write_act(self.s_idx, &keep_f);
+                    self.push_attn_tail(&mut ops, il, Some(keep.len() as u32));
+                } else if let Some(&slot) = self.raw_slots.get(&il) {
+                    non_def_raws.push((il, slot));
+                }
+                self.push_b_fused(&mut ops, il);
+            }
+            self.push_head(&mut ops);
+            self.submit(&ops)?;
+            for (il, act) in non_def_raws {
+                self.update_mirror_from(il, act)?;
+            }
+            self.logits_buf = self.rt.act_slice(self.s_logits, self.cfg.vocab).to_vec();
+            self.pos = pos + 1;
+            return Ok(&self.logits_buf);
+        }
         let mut ops: Vec<Op> = Vec::new();
         ops.push(Op::StreamEmbedX {
             emb: self.s_emb,
@@ -3120,6 +3194,74 @@ impl Qwen4MetalModel {
     /// batched attention kernel's position bound); the tail, and
     /// any short remainder, goes through the per-token graph, so
     /// the composition is correct at every length by construction.
+    /// Greedy single-token step using GPU two-stage argmax: avoids copying
+    /// the full `vocab` (e.g. 248K floats = ~1 MB) logits vector back to host
+    /// and scanning it on CPU. Falls back to `forward_token` + CPU argmax if
+    /// the GPU argmax pipeline is unavailable.
+    pub fn forward_token_argmax(&mut self, tok: u32) -> Result<u32, String> {
+        if self.fused_decode && !self.any_deferred(self.pos) && q4_zf() & 4 == 0 {
+            if self.pos >= self.kv_cap {
+                return Err(format!(
+                    "qwen4exp metal: KV capacity {} reached at position {} (stage-6 graph cap)",
+                    self.kv_cap, self.pos
+                ));
+            }
+            let pos = self.pos;
+            self.tokens.push(tok);
+            let emb = self.gather_rows(&self.embd_info.clone(), &[tok as usize])?;
+            self.rt.write_act(self.s_emb, &emb);
+            if let (Some(info), Some(_)) = (&self.ple_info, self.ple_layer) {
+                let rows: Vec<usize> = crate::qwen4_fwd::Qwen4Model::ple_rows_for(
+                    &self.cfg,
+                    self.ple_eos,
+                    &self.tokens,
+                )
+                .iter()
+                .map(|&r| r as usize)
+                .collect();
+                let pe = self.gather_rows(&info.clone(), &rows)?;
+                self.rt.write_act(self.s_pemb, &pe);
+            }
+            let n_layers = self.layers.len();
+            let mut ops: Vec<Op> = Vec::with_capacity(n_layers * 24 + 16);
+            ops.push(Op::StreamEmbedX {
+                emb: self.s_emb,
+                res: self.s_res,
+                hidden: self.cfg.hidden as u32,
+                streams: self.cfg.hc_count as u32,
+            });
+            for il in 0..n_layers {
+                let raw = self.raw_slots.get(&il).copied().unwrap_or(self.s_raw);
+                let deferred = self.push_a(&mut ops, il, raw);
+                debug_assert!(!deferred, "fused path admitted a deferred layer");
+                self.push_b_fused(&mut ops, il);
+            }
+            self.push_head(&mut ops);
+            let s_logits = self.s_logits;
+            let vocab = self.cfg.vocab;
+            let mut argmax_ok = false;
+            self.submit_b(|rt, enc, kv, pos| {
+                for op in &ops {
+                    rt.encode_op(enc, op, kv, pos);
+                }
+                argmax_ok = rt.encode_argmax_logits(enc, s_logits, vocab);
+            })?;
+            let raws: Vec<(usize, Act)> =
+                self.raw_slots.iter().map(|(&il, &a)| (il, a)).collect();
+            for (il, act) in raws {
+                self.update_mirror_from(il, act)?;
+            }
+            self.pos = pos + 1;
+            if argmax_ok {
+                return Ok(self.rt.argmax_result());
+            }
+            let logits = self.rt.act_slice(self.s_logits, self.cfg.vocab);
+            return Ok(crate::sampler::argmax(logits));
+        }
+        let logits = self.forward_token(tok)?;
+        Ok(crate::sampler::argmax(logits))
+    }
+
     pub fn prefill(&mut self, toks: &[u32]) -> Result<(), String> {
         let mut done = 0usize;
         while done < toks.len() {
@@ -3258,6 +3400,7 @@ impl Qwen4MetalModel {
             pslotrow: a(t * topk),
             peid: a(rows_cap),
             pgroups: a(n_expert * 3),
+            pids: a(t * topk),
             pbscales: a(t * topk),
             moe: a(t * h),
             sgsc: a(t),
@@ -3274,11 +3417,12 @@ impl Qwen4MetalModel {
             pgated: a(hc * t * h),
             pnormed: a(hc * t * h),
         };
+        rt.write_act(batch.inj0, &vec![0.0f32; t * hc]);
         self.batch = Some(batch);
-        // Transpose scratch for the GEMM ladder: the grouped
-        // expert stage's bound (the GgufLlm plan's own sizing)
-        // covers every segment projection at the chunk cap too.
-        self.rt.ensure_x_ht((h * 3072 * 2) as u64);
+        // Transpose scratch for the GEMM ladder: sized to hold the
+        // chunk's grouped rows padded to 64.
+        let xht_rows = (rows_cap + 63) & !63;
+        self.rt.ensure_x_ht((h.max(eff) * xht_rows.max(3072) * 2) as u64);
     }
 
     /// Fold a chunk's raw indexer rows into a sparse layer's host
@@ -3319,52 +3463,50 @@ impl Qwen4MetalModel {
     /// inline block, verbatim): exact Keel epilogues per row,
     /// selection and grouping written to the batch scratch the
     /// segment-B encode consumes.
-    fn route_rows(&mut self, moe: &MoeDevice, b: &BatchScratch, t: usize) -> Result<RouteOut, String> {
+    fn route_rows(&mut self, _moe: &MoeDevice, b: &BatchScratch, t: usize) -> Result<RouteOut, String> {
         let n_expert = self.cfg.expert_count;
-        let h = self.cfg.hidden;
         let topk = self.moe_desc.top_k;
-let router = self.rt.act_slice(b.router, t * n_expert).to_vec();
-let cur = self.rt.act_slice(b.cur, t * h).to_vec();
-let mut ids_f = vec![0f32; t * topk];
-let mut scales_f = vec![0f32; t * topk];
-let mut sg_f = vec![0f32; t];
-for j in 0..t {
-    let logits = &router[j * n_expert..(j + 1) * n_expert];
-    let probs = keel::softmax_all(logits).map_err(|e| e.to_string())?;
-    let (sel, weights) = keel::topk_renorm(&probs, topk, self.moe_desc.renorm_floor)
-        .map_err(|e| e.to_string())?;
-    for (s, (&e, &w)) in sel.iter().zip(weights.iter()).enumerate() {
-        ids_f[j * topk + s] = f32::from_bits(e as u32);
-        scales_f[j * topk + s] = w;
-    }
-    sg_f[j] = keel::shared_gate_epilogue(&moe.gate_inp_host, &cur[j * h..(j + 1) * h])
-        .map_err(|e| e.to_string())?;
-}
-self.rt.write_act(b.sgsc, &sg_f);
-self.rt.write_act(b.pbscales, &scales_f);
-let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(n_expert);
-let rows_used = crate::gguf_llm::moe_group_rows(
-    &ids_f, t, topk, n_expert, b.pidx, b.pslotrow, b.peid, &self.rt, &mut groups, 0,
-);
-assert!(
-    rows_used <= b.rows_cap,
-    "qwen4exp metal: grouped rows {rows_used} exceed the batch scratch bound {}",
-    b.rows_cap
-);
-if std::env::var("Q4_DIAG_ROWS").is_ok() {
-    println!("ROWS t {t} topk {topk} rows_used {rows_used} alloc_cap {}", b.rows_cap);
-}
-let mut gf = Vec::with_capacity(groups.len() * 3);
-for &(e, r0, c) in &groups {
-    gf.push(f32::from_bits(e as u32));
-    gf.push(f32::from_bits(r0 as u32));
-    gf.push(f32::from_bits(c as u32));
-}
-self.rt.write_act(b.pgroups, &gf);
-let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
-let n_groups = groups.len();
-let (gate_exps, up_exps, down_exps) = (moe.gate_exps, moe.up_exps, moe.down_exps);
-let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
+        let ids_f = if n_expert <= 256 && topk <= 16 {
+            // Router softmax + top-k + renorm already ran on GPU into b.pids and b.pbscales.
+            self.rt.act_slice(b.pids, t * topk).to_vec()
+        } else {
+            let router = self.rt.act_slice(b.router, t * n_expert).to_vec();
+            let mut ids_f = vec![0f32; t * topk];
+            let mut scales_f = vec![0f32; t * topk];
+            for j in 0..t {
+                let logits = &router[j * n_expert..(j + 1) * n_expert];
+                let probs = keel::softmax_all(logits).map_err(|e| e.to_string())?;
+                let (sel, weights) = keel::topk_renorm(&probs, topk, self.moe_desc.renorm_floor)
+                    .map_err(|e| e.to_string())?;
+                for (s, (&e, &w)) in sel.iter().zip(weights.iter()).enumerate() {
+                    ids_f[j * topk + s] = f32::from_bits(e as u32);
+                    scales_f[j * topk + s] = w;
+                }
+            }
+            self.rt.write_act(b.pbscales, &scales_f);
+            ids_f
+        };
+        let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(n_expert);
+        let rows_used = crate::gguf_llm::moe_group_rows(
+            &ids_f, t, topk, n_expert, b.pidx, b.pslotrow, b.peid, &self.rt, &mut groups, 0,
+        );
+        assert!(
+            rows_used <= b.rows_cap,
+            "qwen4exp metal: grouped rows {rows_used} exceed the batch scratch bound {}",
+            b.rows_cap
+        );
+        if std::env::var("Q4_DIAG_ROWS").is_ok() {
+            println!("ROWS t {t} topk {topk} rows_used {rows_used} alloc_cap {}", b.rows_cap);
+        }
+        let mut gf = Vec::with_capacity(groups.len() * 3);
+        for &(e, r0, c) in &groups {
+            gf.push(f32::from_bits(e as u32));
+            gf.push(f32::from_bits(r0 as u32));
+            gf.push(f32::from_bits(c as u32));
+        }
+        self.rt.write_act(b.pgroups, &gf);
+        let max_cnt = groups.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
+        let n_groups = groups.len();
         Ok(RouteOut { groups, rows_used, max_cnt, n_groups })
     }
 
@@ -3404,6 +3546,9 @@ let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
         let tiled = matches!(self.delta_desc.pairing, keel::DeltaPairing::Tiled);
         let t_u = t as u32;
 
+        let prof = std::env::var("Q4_PREFILL_PROFILE").map_or(false, |v| v != "0");
+        let t_prof0 = std::time::Instant::now();
+        let (mut dt_a, mut dt_b, mut dt_m, mut dt_route) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         // The token stream first: PLE rows for position p are
         // gathered from tokens[..=p], as in decode.
         for &tk in chunk {
@@ -3432,8 +3577,10 @@ let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
             _ => None,
         };
 
+        let dt_emb = t_prof0.elapsed().as_secs_f64();
         let ctx = ChunkCtx {
             h, hc, lr, eps, nh, nkv, hd, dd, nk, nv, conv_dim, vdim, eff, sff, n_expert, topk,
+            renorm_floor: self.moe_desc.renorm_floor,
             emb_w, ple_kern, ple_dil, ssm_kern, rope_dim, idx_dim, idx_heads, fr, sigmoid_gate,
             tiled,
         };
@@ -3452,6 +3599,7 @@ let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
                 self.rt.write_act(b.pemb, pe);
             }
         }
+        let ts = std::time::Instant::now();
         self.submit_b(|rt, enc, kv, pos| {
             rt.encode_op(
                 enc,
@@ -3461,11 +3609,14 @@ let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
             );
             enc_chunk_a(rt, enc, kv, pos, &ctx, &cls[0], &b, t);
         })?;
+        dt_a += ts.elapsed().as_secs_f64();
         if q4_diag_stream() {
             diag_stream(&self.rt, &b, t, h * hc, h, n_expert, "A00");
         }
         self.fold_mirror_rows(0, start, t)?;
+        let tr = std::time::Instant::now();
         let mut route = self.route_rows(&cls[0].moe, &b, t)?;
+        dt_route += tr.elapsed().as_secs_f64();
         for il in 1..n_layers {
             if self.ple_layer == Some(il) {
                 if let Some(pe) = &ple_emb {
@@ -3474,31 +3625,47 @@ let (gate_sh, up_sh, down_sh) = (moe.gate_sh, moe.up_sh, moe.down_sh);
             }
             let (prev, cur) = (&cls[il - 1], &cls[il]);
             let r = &route;
-            if q4_diag_unmerge() {
+            if q4_diag_unmerge() || prof {
+                let ts = std::time::Instant::now();
                 self.submit_b(|rt, enc, kv, pos| {
                     enc_chunk_b(rt, enc, kv, pos, &ctx, prev, &b, t, r);
                 })?;
+                dt_b += ts.elapsed().as_secs_f64();
                 if q4_diag_stream() {
                     diag_stream(&self.rt, &b, t, h * hc, h, n_expert, &format!("B{:02}", il - 1));
                 }
+                let ts = std::time::Instant::now();
                 self.submit_b(|rt, enc, kv, pos| {
                     enc_chunk_a(rt, enc, kv, pos, &ctx, cur, &b, t);
                 })?;
+                dt_a += ts.elapsed().as_secs_f64();
             } else {
+                let ts = std::time::Instant::now();
                 self.submit_b(|rt, enc, kv, pos| {
                     enc_chunk_b(rt, enc, kv, pos, &ctx, prev, &b, t, r);
                     enc_chunk_a(rt, enc, kv, pos, &ctx, cur, &b, t);
                 })?;
+                dt_m += ts.elapsed().as_secs_f64();
             }
             if q4_diag_stream() {
                 diag_stream(&self.rt, &b, t, h * hc, h, n_expert, &format!("M{:02}", il));
             }
             self.fold_mirror_rows(il, start, t)?;
+            let tr = std::time::Instant::now();
             route = self.route_rows(&cur.moe, &b, t)?;
+            dt_route += tr.elapsed().as_secs_f64();
         }
+        let ts = std::time::Instant::now();
         self.submit_b(|rt, enc, kv, pos| {
             enc_chunk_b(rt, enc, kv, pos, &ctx, &cls[n_layers - 1], &b, t, &route);
         })?;
+        dt_b += ts.elapsed().as_secs_f64();
+        if prof {
+            eprintln!(
+                "[q4-prof] chunk t={t} emb/ple={:.1}ms segA={:.1}ms segB={:.1}ms merged={:.1}ms route_cpu={:.1}ms",
+                dt_emb * 1e3, dt_a * 1e3, dt_b * 1e3, dt_m * 1e3, dt_route * 1e3
+            );
+        }
         if q4_diag_stream() {
             diag_stream(&self.rt, &b, t, h * hc, h, n_expert, "END");
         }
@@ -3585,7 +3752,7 @@ fn batch_slot_floats(cfg: &Qwen4Config, topk: usize) -> usize {
         + t * 2 * qdim + t * qdim + t * qdim + t * kvdim + t * kvdim + t * qdim
         + t * idx_dim + t * idx_q + t * n_expert
         + rows_cap * h + rows_cap * eff + rows_cap * eff + rows_cap * eff + rows_cap * h
-        + rows_cap + t * topk + rows_cap + n_expert * 3 + t * topk
+        + rows_cap + t * topk + rows_cap + n_expert * 3 + t * topk + t * topk
         + t * h + t + t * sff + t * sff + t * sff + t * h
         + t * emb_w + t * wide + hc * t * h + hc * t * h + hc * t * h + t * h + hc * t * h + hc * t * h
         + rows_cap * h + t * wide
@@ -4808,32 +4975,107 @@ mod tests {
         assert_eq!(tokens, ids[start..total], "dump tokens match the corpus stream");
         let mut metal = Qwen4MetalModel::load(std::path::Path::new(&path), total + 128)
             .expect("metal model loads Q4_K_M");
-        metal.prefill(&ids[..start]).expect("batched prefill to the window");
-        assert!(metal.prefill_chunks > 0, "the batched path must actually run");
+        if std::env::var("Q4_G2L_SEQ").map_or(false, |v| v != "0") {
+            for &tk in &ids[..start] {
+                metal.forward_token(tk).expect("seq forward");
+            }
+        } else {
+            metal.prefill(&ids[..start]).expect("batched prefill to the window");
+            assert!(metal.prefill_chunks > 0, "the batched path must actually run");
+        }
         let mut max_diff = 0f64;
         let mut mean_diff = 0f64;
+        let mut kl_sum = 0f64;
+        let mut kl_max = 0f64;
         let mut agree = 0usize;
+        let verbose = std::env::var("Q4_G2L_VERBOSE").map_or(false, |v| v != "0");
         for (j, &tok) in tokens.iter().enumerate() {
+            let p_cur = start + j;
+            let def = metal.any_deferred(p_cur);
             let got = metal.forward_token(tok).expect("metal forward").to_vec();
             let w = &want[j];
-            assert_eq!(got.len(), w.len(), "position {}: vocab width", start + j);
+            assert_eq!(got.len(), w.len(), "position {}: vocab width", p_cur);
             let mut md = 0f32;
+            let mut mean_j = 0f64;
             for (x, y) in got.iter().zip(w.iter()) {
                 let d = (x - y).abs();
                 md = md.max(d);
+                mean_j += d as f64;
                 mean_diff += d as f64;
             }
+            let (kl, ag_kl, _) = crate::eval::kl_divergence_logits(w, &got);
+            kl_sum += kl;
+            kl_max = kl_max.max(kl);
             max_diff = max_diff.max(md as f64);
-            if crate::sampler::argmax(&got) == crate::sampler::argmax(w) {
+            let ag = crate::sampler::argmax(&got) == crate::sampler::argmax(w);
+            let _ = ag_kl;
+            if ag {
                 agree += 1;
+            }
+            if verbose {
+                println!(
+                    "  pos={p_cur} def={def} md={md:.4e} mean={:.4e} kl={kl:.4e} agree={ag}",
+                    mean_j / vocab as f64
+                );
             }
         }
         mean_diff /= (scored * vocab) as f64;
+        let mean_kl = kl_sum / scored as f64;
         println!(
-            "G2-long Q4_K_M: positions {start}..{total} argmax agree {agree}/{scored} max logit diff {max_diff:.4e} mean logit diff {mean_diff:.4e}"
+            "G2-long Q4_K_M: positions {start}..{total} argmax agree {agree}/{scored} max logit diff {max_diff:.4e} mean logit diff {mean_diff:.4e} mean KL {mean_kl:.4e} max KL {kl_max:.4e}"
         );
         assert_eq!(agree, scored, "argmax must agree at every long-context position");
         assert!(max_diff < 5e-2, "max logit diff {max_diff} over the 5e-2 G2 bar");
+    }
+
+    #[test]
+    #[ignore]
+    fn metal_g2_long_bisect() {
+        let path = g2_path();
+        if std::env::var("Q4_DIAG_POS").is_ok() {
+            let target: usize = std::env::var("Q4_DIAG_POS").unwrap().parse().unwrap();
+            let ids = g2l_ids(target + 2, &path);
+            let mut metal = Qwen4MetalModel::load(std::path::Path::new(&path), target + 128)
+                .expect("metal load");
+            metal.prefill(&ids[..target]).expect("prefill to target");
+            let _ = metal.forward_token(ids[target]).expect("target step");
+            return;
+        }
+        let n_steps: usize = std::env::var("Q4_BISECT_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
+        let ids = g2l_ids(n_steps, &path);
+        let t0 = std::time::Instant::now();
+        let mut cpu = crate::qwen4_fwd::Qwen4Model::load(std::path::Path::new(&path))
+            .expect("cpu load");
+        let mut metal = Qwen4MetalModel::load(std::path::Path::new(&path), n_steps + 128)
+            .expect("metal load");
+        println!("loaded both in {:.2}s", t0.elapsed().as_secs_f64());
+        for (i, &tok) in ids.iter().enumerate() {
+            let ts = std::time::Instant::now();
+            let c = cpu.forward_token(tok).expect("cpu").to_vec();
+            let tc = ts.elapsed().as_secs_f64();
+            let m = metal.forward_token(tok).expect("metal").to_vec();
+            let mut md = 0f32;
+            let mut sum = 0f64;
+            for (a, b) in c.iter().zip(m.iter()) {
+                let d = (a - b).abs();
+                md = md.max(d);
+                sum += d as f64;
+            }
+            if i % 32 == 0 || md > 1e-3 {
+                println!(
+                    "bisect pos={i:4} tok={tok:6} md={md:.4e} mean={:.4e} agree={} cpu={tc:.2}s",
+                    sum / c.len() as f64,
+                    crate::sampler::argmax(&c) == crate::sampler::argmax(&m)
+                );
+            }
+            if md > 5e-2 {
+                println!("FIRST DIVERGENCE > 5e-2 at pos={i}");
+                break;
+            }
+        }
     }
 
     #[test]

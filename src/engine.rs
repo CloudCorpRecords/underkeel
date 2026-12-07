@@ -99,6 +99,14 @@ impl Qwen4Backend {
         }
     }
 
+    fn forward_token_argmax(&mut self, tok: u32) -> Result<u32, String> {
+        match self {
+            Qwen4Backend::Cpu(m) => Ok(crate::sampler::argmax(m.forward_token(tok)?)),
+            #[cfg(target_os = "macos")]
+            Qwen4Backend::Metal(m) => m.forward_token_argmax(tok),
+        }
+    }
+
     /// Advance a prompt slice without producing logits. The CPU
     /// driver feeds token by token; the Metal path uses its
     /// batched prefill (which itself falls back to per-token
@@ -129,6 +137,21 @@ pub struct UnderkeelEngine {
 }
 
 impl UnderkeelEngine {
+    /// Truthful execution path for the currently loaded model:
+    /// - `"keel"` when executing on the Keel GPU kernel layer (Standard GgufLlm, Gemma4, or Qwen4 Metal)
+    /// - `"cpu"` when executing on the CPU f32 fallback driver (e.g. Qwen4 without UNDERKEEL_QWEN4_METAL=1)
+    pub fn execution_path(&self) -> &'static str {
+        match &self.backend {
+            Backend::Standard(_) => "keel",
+            Backend::Gemma4 { .. } => "keel",
+            Backend::Qwen4 { model, .. } => match model {
+                Qwen4Backend::Cpu(_) => "cpu",
+                #[cfg(target_os = "macos")]
+                Qwen4Backend::Metal(_) => "keel",
+            },
+        }
+    }
+
     pub fn load<P: AsRef<Path>>(path: P, model_name: &str, max_ctx: usize) -> std::io::Result<Self> {
         Self::load_with_kv(path, model_name, max_ctx, KvFmt::from_env())
     }
@@ -665,23 +688,32 @@ impl UnderkeelEngine {
                 let mut json_fsm = if opts.json_mode { Some(crate::sampler::JsonConstraint::new()) } else { None };
 
                 while !feed_failed && gen_count < opts.max_tokens {
-                    let logits = match model.forward_token(cur) {
-                        Ok(l) => l.to_vec(),
-                        Err(_) => break,
-                    };
-                    cached_tokens.push(cur);
-                    let pred = if let (Some(vb), Some(ref mut fsm)) = (json_vocab.as_ref(), &mut json_fsm) {
-                        let id = sampler.sample_with_filter(&logits, &history, |cand| {
-                            vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
-                        });
-                        if let Some(bytes) = vb.get(id as usize) {
-                            fsm.advance(bytes);
-                        }
+                    let pred = if greedy && json_fsm.is_none() {
+                        let id = match model.forward_token_argmax(cur) {
+                            Ok(id) => id,
+                            Err(_) => break,
+                        };
+                        cached_tokens.push(cur);
                         id
-                    } else if greedy {
-                        crate::sampler::argmax(&logits)
                     } else {
-                        sampler.sample(&logits, &history)
+                        let logits = match model.forward_token(cur) {
+                            Ok(l) => l.to_vec(),
+                            Err(_) => break,
+                        };
+                        cached_tokens.push(cur);
+                        if let (Some(vb), Some(ref mut fsm)) = (json_vocab.as_ref(), &mut json_fsm) {
+                            let id = sampler.sample_with_filter(&logits, &history, |cand| {
+                                vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
+                            });
+                            if let Some(bytes) = vb.get(id as usize) {
+                                fsm.advance(bytes);
+                            }
+                            id
+                        } else if greedy {
+                            crate::sampler::argmax(&logits)
+                        } else {
+                            sampler.sample(&logits, &history)
+                        }
                     };
                     if stop_ids.contains(&pred) {
                         finish_reason = "stop".to_string();
