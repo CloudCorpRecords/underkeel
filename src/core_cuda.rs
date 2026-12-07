@@ -609,6 +609,16 @@ impl Runtime {
     /// pattern as the prewarm stubs above).
     pub fn set_fa_decode(&mut self, _on: bool) {}
 
+    /// FA version on the CUDA path is always 0 (off): flash-decode
+    /// is a Metal-side attention config, set_fa_decode above is a
+    /// no-op here, and no FA version is ever active. Returning the
+    /// honest 0 keeps shared callers correct (the fagate harness
+    /// skips its FA>=4-only q8_0 config on CUDA) instead of claiming
+    /// a capability this runtime does not have.
+    pub fn fa_version(&self) -> u32 {
+        0
+    }
+
     pub fn ops_supported(&self, ops: &[Op]) -> bool {
         for op in ops {
             let ok = match op {
@@ -3624,6 +3634,29 @@ impl Runtime {
         all_logits: bool,
     ) -> Option<Vec<u32>> {
         self.encode_batch_greedy_ex(g, kv, start_pos, tokens, all_logits, 0, 0)
+    }
+
+    /// Batched prefill without predictions (shared with the Metal
+    /// runtime): the CUDA path has no batched no-pred encode yet, so
+    /// fall back to the existing per-token encode over the slice and
+    /// discard the predictions. The KV result is identical to the
+    /// non-batched prefill path (the caller in gguf_llm uses the
+    /// same per-token encode when batching is off); a native CUDA
+    /// batched prefill is a separate project. Returns false if any
+    /// token's encode fails.
+    pub fn encode_batch_prefill_nopred(
+        &mut self,
+        g: &Graph,
+        kv: &KvState,
+        start_pos: usize,
+        tokens: &[u32],
+    ) -> bool {
+        for (j, &tok) in tokens.iter().enumerate() {
+            if self.encode_token_gpu_embed_argmax(g, kv, start_pos + j, tok).is_none() {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn encode_batch_greedy_ex(
