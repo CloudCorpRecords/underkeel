@@ -21,6 +21,7 @@ pub mod engine;
 pub mod eval;
 pub mod gemma;
 pub mod gguf;
+pub mod gguf_cpu;
 pub mod gguf_llm;
 pub mod qwen4;
 pub mod qwen4_fwd;

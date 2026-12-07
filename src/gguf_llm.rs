@@ -815,7 +815,7 @@ fn is_neox_arch(arch: &str) -> bool {
     )
 }
 
-fn parse_config(hdr: &TypedHeader) -> LlmConfig {
+pub(crate) fn parse_config(hdr: &TypedHeader) -> LlmConfig {
     let arch = hdr
         .get("general.architecture")
         .and_then(|v| v.as_str())
@@ -1233,7 +1233,18 @@ impl GgufLlm {
             act_bytes += align256((MOE_PREFILL_T * 4) as u64);
         }
 
-        let mut rt = Runtime::new().expect("Metal CORE runtime init failed");
+        // The core GPU runtime (Metal on macOS, CUDA elsewhere) is
+        // constructed here, NOT unconditionally: on a machine with
+        // no usable GPU it cannot exist, and the load must say so
+        // instead of panicking under a Metal message on a Linux box.
+        // The engine routes GPU-less loads to the CPU backend
+        // (crate::gguf_cpu) before ever reaching this constructor.
+        let mut rt = Runtime::new().ok_or_else(|| {
+            std::io::Error::other(
+                "no GPU runtime available (Metal on macOS, CUDA elsewhere); \
+                 GPU-less loads belong to the CPU backend (crate::gguf_cpu)",
+            )
+        })?;
         rt.begin_model(weight_bytes, act_bytes)
             .map_err(std::io::Error::other)?;
 

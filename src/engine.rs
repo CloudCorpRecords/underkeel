@@ -50,6 +50,14 @@ pub struct StreamReport {
 
 enum Backend {
     Standard(GgufLlm),
+    /// Dense GGUF models on the CPU forward driver
+    /// (crate::gguf_cpu): the route for machines where the core
+    /// GPU runtime (Metal / CUDA) cannot be constructed, and for
+    /// UNDERKEEL_CPU=1 anywhere.
+    Cpu {
+        model: crate::gguf_cpu::CpuLlm,
+        cached_tokens: Vec<u32>,
+    },
     Gemma4 {
         model: GemmaModel,
         cache: GemmaCache,
@@ -125,6 +133,37 @@ impl Qwen4Backend {
     }
 }
 
+/// Whether the core GPU runtime (Metal on macOS, CUDA elsewhere)
+/// can be constructed on this machine. Probed through the shared
+/// runtime singleton, the same availability signal the Gemma core
+/// path relies on. UNDERKEEL_CPU=1 forces the CPU route anywhere
+/// (also how the CPU driver is exercised on GPU machines).
+fn gpu_runtime_available() -> bool {
+    if std::env::var("UNDERKEEL_CPU").map(|v| v != "0" && v != "off").unwrap_or(false) {
+        return false;
+    }
+    crate::core::runtime()
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+}
+
+/// Prepare a GemmaCache for the model's CPU forward to take over:
+/// the CPU forward APPENDS each token's K/V to the per-layer Vecs,
+/// so they must end exactly at `cache.len` (the core path, which
+/// index-writes its own GPU KV, never had to maintain that). Called
+/// only at a legal handoff: no live core KV state exists, or the
+/// core already copied its KV back and marked the state dead (in
+/// which case the Vecs are already the right length and this is a
+/// no-op).
+fn gemma_cpu_cache_sync(model: &GemmaModel, cache: &mut GemmaCache) {
+    for l in 0..model.cfg.layers {
+        let d = model.cfg.kv_heads[l] * model.cfg.layer_head_dim(l);
+        cache.k[l].truncate(cache.len * d);
+        cache.v[l].truncate(cache.len * d);
+    }
+}
+
 pub struct UnderkeelEngine {
     pub model_name: String,
     pub model_path: PathBuf,
@@ -143,6 +182,7 @@ impl UnderkeelEngine {
     pub fn execution_path(&self) -> &'static str {
         match &self.backend {
             Backend::Standard(_) => "keel",
+            Backend::Cpu { .. } => "cpu",
             Backend::Gemma4 { .. } => "keel",
             Backend::Qwen4 { model, .. } => match model {
                 Qwen4Backend::Cpu(_) => "cpu",
@@ -298,12 +338,25 @@ impl UnderkeelEngine {
                 wb,
                 gfmt,
             )
-        } else {
+        } else if gpu_runtime_available() {
             let mut llm = GgufLlm::load_with_kv(p, max_ctx, kv_fmt)?;
             llm.prefix_cache = true;
             let wb = llm.cfg.weight_bytes;
             let fmt = llm.kv_fmt();
             (Backend::Standard(llm), wb, fmt)
+        } else {
+            // No core GPU runtime on this machine (Steam Deck,
+            // GPU-less Linux, Windows without NVIDIA): the dense
+            // CPU forward driver takes the file instead of the load
+            // dying in Runtime::new(). MoE files are refused by the
+            // driver with a named error.
+            let cpu = crate::gguf_cpu::CpuLlm::load(p, max_ctx)?;
+            let wb = cpu.cfg.weight_bytes;
+            (
+                Backend::Cpu { model: cpu, cached_tokens: Vec::new() },
+                wb,
+                KvFmt::F32,
+            )
         };
 
         Ok(Self {
@@ -321,6 +374,7 @@ impl UnderkeelEngine {
     pub fn as_standard_mut(&mut self) -> Option<&mut GgufLlm> {
         match &mut self.backend {
             Backend::Standard(llm) => Some(llm),
+            Backend::Cpu { .. } => None,
             Backend::Gemma4 { .. } => None,
             Backend::Qwen4 { .. } => None,
         }
@@ -335,6 +389,7 @@ impl UnderkeelEngine {
     pub fn kv_shifts(&self) -> usize {
         match &self.backend {
             Backend::Standard(llm) => llm.kv_shifts,
+            Backend::Cpu { .. } => 0,
             Backend::Gemma4 { .. } => 0,
             Backend::Qwen4 { .. } => 0,
         }
@@ -343,6 +398,7 @@ impl UnderkeelEngine {
     pub fn kv_pos(&self) -> usize {
         match &self.backend {
             Backend::Standard(llm) => llm.pos,
+            Backend::Cpu { model, .. } => model.pos,
             Backend::Gemma4 { cache, .. } => cache.len,
             Backend::Qwen4 { model, .. } => model.pos(),
         }
@@ -351,6 +407,7 @@ impl UnderkeelEngine {
     pub fn last_prefix_hits(&self) -> usize {
         match &self.backend {
             Backend::Standard(llm) => llm.last_prefix_hits,
+            Backend::Cpu { .. } => 0,
             Backend::Gemma4 { .. } => 0,
             Backend::Qwen4 { .. } => 0,
         }
@@ -376,6 +433,10 @@ impl UnderkeelEngine {
     pub fn reset(&mut self) {
         match &mut self.backend {
             Backend::Standard(llm) => llm.reset(),
+            Backend::Cpu { model, cached_tokens } => {
+                model.reset();
+                cached_tokens.clear();
+            }
             Backend::Gemma4 { cache, cached_tokens, .. } => {
                 cache.len = 0;
                 cached_tokens.clear();
@@ -538,6 +599,92 @@ impl UnderkeelEngine {
                     kv_shifts: llm.kv_shifts.saturating_sub(shifts_before),
                 }
             }
+            Backend::Cpu { model, cached_tokens } => {
+                let prefix = &prompt_ids[..prompt_ids.len().saturating_sub(1)];
+                let lcp = cached_tokens
+                    .iter()
+                    .zip(prefix.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                cached_tokens.truncate(lcp);
+                model.rewind(lcp);
+
+                let t0 = std::time::Instant::now();
+                for &t in &prefix[lcp..] {
+                    model.forward_logits(t);
+                    cached_tokens.push(t);
+                }
+                let prefill_s = t0.elapsed().as_secs_f64();
+
+                let t1 = std::time::Instant::now();
+                let mut cur = *prompt_ids.last().unwrap_or(&2);
+                let mut history = prompt_ids.to_vec();
+                let mut gen_count = 0usize;
+                let mut sampler = Sampler::new(opts.sampling.clone());
+                let greedy = opts.sampling.is_greedy();
+                let json_vocab = if opts.json_mode { Some(self.tokenizer.decoded_vocab_bytes()) } else { None };
+                let mut json_fsm = if opts.json_mode { Some(crate::sampler::JsonConstraint::new()) } else { None };
+
+                while gen_count < opts.max_tokens {
+                    let pred = if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
+                        let logits = model.forward_logits(cur);
+                        let id = sampler.sample_with_filter(logits, &history, |cand| {
+                            vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
+                        });
+                        if let Some(bytes) = vb.get(id as usize) {
+                            fsm.advance(bytes);
+                        }
+                        id
+                    } else if greedy {
+                        crate::sampler::argmax(model.forward_logits(cur))
+                    } else {
+                        sampler.sample(model.forward_logits(cur), &history)
+                    };
+                    cached_tokens.push(cur);
+                    if stop_ids.contains(&pred) {
+                        finish_reason = "stop".to_string();
+                        break;
+                    }
+                    gen_count += 1;
+                    history.push(pred);
+                    cur = pred;
+                    let piece = decoder.push(&self.tokenizer, pred, true);
+                    if !piece.is_empty() {
+                        full_text.push_str(&piece);
+                        if !opts.stop_strings.is_empty()
+                            && opts.stop_strings.iter().any(|s| !s.is_empty() && full_text.ends_with(s))
+                        {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                        if !on_text(&piece) {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                    }
+                    if json_fsm.as_ref().map(|f| f.is_done()).unwrap_or(false) {
+                        finish_reason = "stop".to_string();
+                        break;
+                    }
+                }
+                let tail = decoder.flush();
+                if !tail.is_empty() {
+                    full_text.push_str(&tail);
+                    let _ = on_text(&tail);
+                }
+                let decode_s = t1.elapsed().as_secs_f64();
+                StreamReport {
+                    prompt_tokens: prompt_ids.len(),
+                    generated_tokens: gen_count,
+                    prefix_hits: lcp,
+                    prefill_s,
+                    decode_s,
+                    text: full_text,
+                    finish_reason,
+                    compacted: false,
+                    kv_shifts: 0,
+                }
+            }
             Backend::Gemma4 { model, cache, cached_tokens } => {
                 let prefix = &prompt_ids[..prompt_ids.len().saturating_sub(1)];
                 let lcp = cached_tokens
@@ -552,9 +699,20 @@ impl UnderkeelEngine {
                 // Batched prefill for remaining prefix tokens (k <= 64 via FP16-MMA!)
                 let rem_prefix = &prefix[lcp..];
                 let mut idx = 0usize;
+                // CPU takeover latch: set when the core path declines
+                // AND the model's own CPU forward may legally own
+                // this cache (no live core KV state: the runtime is
+                // absent, as on a GPU-less machine, or the core
+                // handed its KV back and marked the state dead).
+                // Once latched, the rest of this call stays on CPU;
+                // the core never re-engages over CPU-populated KV.
+                // Before this fallback existed, a GPU-less machine
+                // got gen=0 here: every core call declined and the
+                // decode loop broke on its first token.
+                let mut cpu_only = false;
                 while idx < rem_prefix.len() {
                     let rem = rem_prefix.len() - idx;
-                    if rem >= 2 {
+                    if !cpu_only && rem >= 2 {
                         let k = rem.min(64);
                         if gemma::forward_core_batch_greedy(model, &rem_prefix[idx..idx + k], false, cache).is_some() {
                             cached_tokens.extend_from_slice(&rem_prefix[idx..idx + k]);
@@ -562,7 +720,23 @@ impl UnderkeelEngine {
                             continue;
                         }
                     }
-                    let _ = gemma::forward_core(model, rem_prefix[idx], cache);
+                    if !cpu_only {
+                        if gemma::forward_core(model, rem_prefix[idx], cache).is_some() {
+                            cached_tokens.push(rem_prefix[idx]);
+                            idx += 1;
+                            continue;
+                        }
+                        if cache.core.as_ref().is_some_and(|kv| !kv.dead) {
+                            // A live core state declined without
+                            // handing its KV back: the CPU forward
+                            // cannot see that KV, so prefill stops
+                            // here rather than corrupting the cache.
+                            break;
+                        }
+                        cpu_only = true;
+                        gemma_cpu_cache_sync(model, cache);
+                    }
+                    let _ = model.forward(rem_prefix[idx], cache);
                     cached_tokens.push(rem_prefix[idx]);
                     idx += 1;
                 }
@@ -578,26 +752,67 @@ impl UnderkeelEngine {
                 let mut json_fsm = if opts.json_mode { Some(crate::sampler::JsonConstraint::new()) } else { None };
 
                 while gen_count < opts.max_tokens {
-                    let pred = if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
-                        let Some(logits) = gemma::forward_core(model, cur, cache) else {
-                            break;
-                        };
-                        let id = sampler.sample_with_filter(&logits, &history, |cand| {
-                            vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
-                        });
-                        if let Some(bytes) = vb.get(id as usize) {
-                            fsm.advance(bytes);
+                    let pred = if cpu_only {
+                        if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
+                            let logits = model.forward(cur, cache);
+                            let id = sampler.sample_with_filter(&logits, &history, |cand| {
+                                vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
+                            });
+                            if let Some(bytes) = vb.get(id as usize) {
+                                fsm.advance(bytes);
+                            }
+                            id
+                        } else if greedy {
+                            model.forward_greedy(cur, cache)
+                        } else {
+                            let logits = model.forward(cur, cache);
+                            sampler.sample(&logits, &history)
                         }
-                        id
+                    } else if let (Some(vb), Some(ref mut fsm)) = (json_vocab, &mut json_fsm) {
+                        match gemma::forward_core(model, cur, cache) {
+                            Some(logits) => {
+                                let id = sampler.sample_with_filter(&logits, &history, |cand| {
+                                    vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
+                                });
+                                if let Some(bytes) = vb.get(id as usize) {
+                                    fsm.advance(bytes);
+                                }
+                                id
+                            }
+                            None => {
+                                if cache.core.as_ref().is_some_and(|kv| !kv.dead) {
+                                    break;
+                                }
+                                cpu_only = true;
+                                gemma_cpu_cache_sync(model, cache);
+                                let logits = model.forward(cur, cache);
+                                let id = sampler.sample_with_filter(&logits, &history, |cand| {
+                                    vb.get(cand as usize).map(|b| fsm.can_accept(b)).unwrap_or(false)
+                                });
+                                if let Some(bytes) = vb.get(id as usize) {
+                                    fsm.advance(bytes);
+                                }
+                                id
+                            }
+                        }
                     } else if greedy {
                         if let Some(id) = gemma::forward_core_greedy(model, cur, cache) {
                             id
                         } else if let Some(logits) = gemma::forward_core(model, cur, cache) {
                             crate::sampler::argmax(&logits)
+                        } else if cache.core.as_ref().map_or(true, |kv| kv.dead) {
+                            cpu_only = true;
+                            gemma_cpu_cache_sync(model, cache);
+                            model.forward_greedy(cur, cache)
                         } else {
                             break;
                         }
                     } else if let Some(logits) = gemma::forward_core(model, cur, cache) {
+                        sampler.sample(&logits, &history)
+                    } else if cache.core.as_ref().map_or(true, |kv| kv.dead) {
+                        cpu_only = true;
+                        gemma_cpu_cache_sync(model, cache);
+                        let logits = model.forward(cur, cache);
                         sampler.sample(&logits, &history)
                     } else {
                         break;
@@ -1829,7 +2044,7 @@ impl UnderkeelEngine {
                 }
                 (st.prefill_s, st.decode_s, st.tokens.len())
             }
-            Backend::Gemma4 { .. } | Backend::Qwen4 { .. } => {
+            Backend::Cpu { .. } | Backend::Gemma4 { .. } | Backend::Qwen4 { .. } => {
                 let opts = GenerateOptions {
                     max_tokens: gen,
                     sampling: SamplingParams::greedy(),
