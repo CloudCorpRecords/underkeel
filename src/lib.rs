@@ -19,6 +19,8 @@ mod cuda_ptx_gemm_f16_256;
 pub mod cuda_ptx_opt;
 pub mod engine;
 pub mod eval;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod gemma;
 pub mod gguf;
 pub mod gguf_cpu;

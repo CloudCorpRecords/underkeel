@@ -11,10 +11,15 @@ categories = ["command-line-utilities", "science"]
 name = "underkeel"
 path = "src/main.rs"
 
+[features]
+gpu = ["dep:wgpu", "dep:pollster"]
+
 [dependencies]
 rayon = "1.10"
 serde_json = "1.0"
 libc = "0.2"
+wgpu = { version = "27", optional = true }
+pollster = { version = "0.4", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = "0.29"
