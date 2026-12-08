@@ -3224,7 +3224,17 @@ impl GpuMatvec {
         if heads == 0 || kvh == 0 || heads % kvh != 0 { return None; }
         self.attn_kv_ensure(a.layer, a.cache_id, kv_dim)?;
         {
-            let kv = self.attn_kv.get(&a.layer)?;
+            let kv = self.attn_kv.get_mut(&a.layer)?;
+            // Rewind (serve prefix-cache reuse, engine reset): the
+            // same owner restarts at an earlier position while the
+            // ring still holds its longer previous sequence. A token
+            // reads positions 0..=pos only, and each position is
+            // appended before it is read, so truncating the fill
+            // count to pos is exact. A gap (pos past the fill count)
+            // would read unwritten positions: refuse it.
+            if kv.filled > pos {
+                kv.filled = pos;
+            }
             if pos != 0 && kv.filled != pos { return None; }
         }
         self.ensure_tensor(qk, qraw, qinn, qout, 0);
@@ -3465,7 +3475,17 @@ impl GpuMatvec {
         if heads == 0 || kvh == 0 || heads % kvh != 0 { return None; }
         self.attn_kv_ensure(a.layer, a.cache_id, kv_dim)?;
         {
-            let kv = self.attn_kv.get(&a.layer)?;
+            let kv = self.attn_kv.get_mut(&a.layer)?;
+            // Rewind (serve prefix-cache reuse, engine reset): the
+            // same owner restarts at an earlier position while the
+            // ring still holds its longer previous sequence. A token
+            // reads positions 0..=pos only, and each position is
+            // appended before it is read, so truncating the fill
+            // count to pos is exact. A gap (pos past the fill count)
+            // would read unwritten positions: refuse it.
+            if kv.filled > pos {
+                kv.filled = pos;
+            }
             if pos != 0 && kv.filled != pos { return None; }
         }
         self.ensure_tensor(qk, qraw, qinn, qout, 0);
