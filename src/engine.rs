@@ -180,11 +180,22 @@ impl UnderkeelEngine {
     /// Truthful execution path for the currently loaded model:
     /// - `"keel"` when executing on the Keel GPU kernel layer (Standard GgufLlm, Gemma4, or Qwen4 Metal)
     /// - `"cpu"` when executing on the CPU f32 fallback driver (e.g. Qwen4 without UNDERKEEL_QWEN4_METAL=1)
+    /// - `"vulkan"` when the Gemma4 backend is configured to serve through the
+    ///   wgpu/Vulkan offload (UNDERKEEL_GPU=1, `gpu` feature); per-call CPU
+    ///   fallback still applies inside that path, as it does under `"keel"`.
     pub fn execution_path(&self) -> &'static str {
         match &self.backend {
             Backend::Standard(_) => "keel",
             Backend::Cpu { .. } => "cpu",
-            Backend::Gemma4 { .. } => "keel",
+            Backend::Gemma4 { .. } => {
+                #[cfg(feature = "gpu")]
+                {
+                    if crate::gpu::enabled() {
+                        return "vulkan";
+                    }
+                }
+                "keel"
+            }
             Backend::Qwen4 { model, .. } => match model {
                 Qwen4Backend::Cpu(_) => "cpu",
                 #[cfg(target_os = "macos")]
@@ -450,6 +461,12 @@ impl UnderkeelEngine {
             }
             Backend::Gemma4 { cache, cached_tokens, .. } => {
                 cache.len = 0;
+                // Round 6 hygiene (bug b): a cache that migrated its
+                // GPU-resident KV back to CPU (attn_state == 2) must be
+                // eligible for the GPU attention chain again after a
+                // reset; leaving the state at 2 poisoned every later
+                // generation in the process (all-CPU attention).
+                cache.attn_state = 0;
                 cached_tokens.clear();
             }
             Backend::Qwen4 { model, cached_tokens } => {
@@ -862,6 +879,19 @@ impl UnderkeelEngine {
                     let _ = on_text(&tail);
                 }
                 let decode_s = t1.elapsed().as_secs_f64();
+                if std::env::var_os("GEMMA_STATS").is_some() {
+                    let (n, tot, mv, at) = crate::gemma::forward_stats();
+                    if n > 0 {
+                        eprintln!(
+                            "[stats] forwards={} total={:.1}ms/fwd matvec={:.1}ms/fwd attn={:.1}ms/fwd other={:.1}ms/fwd",
+                            n,
+                            tot / n as f64,
+                            mv / n as f64,
+                            at / n as f64,
+                            (tot - mv - at) / n as f64
+                        );
+                    }
+                }
                 StreamReport {
                     prompt_tokens: prompt_ids.len(),
                     generated_tokens: gen_count,

@@ -457,6 +457,18 @@ impl GemmaModel {
                 }
             }
         }
+        #[cfg(feature = "gpu")]
+        if crate::gpu::enabled() {
+            if dtype == 2 {
+                if let Some(y) = crate::gpu::matvec_q4_0(name, raw, inn, out, x) {
+                    return y;
+                }
+            } else if dtype == 14 {
+                if let Some(y) = crate::gpu::matvec_q6_k(name, raw, inn, out, x) {
+                    return y;
+                }
+            }
+        }
         let mut y = vec![0f32; out];
         match dtype {
             2 => { // Q4_0
@@ -514,7 +526,59 @@ impl GemmaModel {
                 }
             }
         }
+        #[cfg(feature = "gpu")]
+        {
+            if crate::gpu::enabled() {
+                let mut reqs: Vec<(&str, &[u8], usize, usize, u32)> = Vec::with_capacity(names.len());
+                let mut ok = true;
+                for n in names {
+                    let (raw, dtype, inn, out) = self.raw(n);
+                    let kind = match dtype {
+                        2 => 0u32,
+                        14 => 1u32,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                    if inn != x.len() {
+                        ok = false;
+                        break;
+                    }
+                    reqs.push((*n, raw, inn, out, kind));
+                }
+                if ok {
+                    if let Some(ys) = crate::gpu::matvec_batch(&reqs, x) {
+                        return ys;
+                    }
+                }
+            }
+        }
         names.iter().map(|n| self.matvec_impl(n, x)).collect()
+    }
+
+    /// Greedy lm_head via GPU argmax (Deck Round 5, opt-in
+    /// UNDERKEEL_GPU_ARGMAX=1): the head matvec runs as usual, but
+    /// the logits stay on the GPU and only the winning index comes
+    /// back — no 1 MB readback, no CPU softcap, no CPU scan. Exact
+    /// for greedy (the softcap is monotonic; the GPU reduction
+    /// compares the same f32 logits). None declines to the
+    /// full-logits path.
+    #[cfg(feature = "gpu")]
+    pub fn head_argmax(&self, xn: &[f32]) -> Option<u32> {
+        if !crate::gpu::enabled() || !crate::gpu::argmax_enabled() {
+            return None;
+        }
+        let (raw, dtype, inn, out) = self.raw("token_embd.weight");
+        if dtype != 14 || xn.len() != inn {
+            return None;
+        }
+        let t = std::time::Instant::now();
+        let r = crate::gpu::matvec_q6_k_argmax("token_embd.weight", raw, inn, out, xn);
+        if r.is_some() {
+            matvec_add(t.elapsed().as_secs_f64() * 1e3);
+        }
+        r
     }
 
     /// One embedding row (token_embd is Q6_K, tied with the lm_head).
@@ -4388,6 +4452,12 @@ pub struct GemmaCache {
     pub len: usize,
     /// Dynamic GPU KV capacity (unlocked >2048 via Split-K FlashDecoding + attn_flash_b).
     pub max_ctx: usize,
+    /// Step 10 (Deck): attention-chain ownership: 0 = CPU cache is
+    /// authoritative, 1 = GPU-resident KV (gpu::matvec_attn) owns
+    /// this cache's K/V, 2 = migrated back / chain disabled.
+    pub attn_state: u8,
+    /// Unique id for this cache instance (GPU KV ownership key).
+    pub attn_id: u64,
     /// GPU-resident KV state (SPEED phase 3): Some while the Metal
     /// resident path owns this cache's forward steps. The CPU k/v Vecs
     /// stay empty until a capacity migration copies the GPU cache back.
@@ -4398,6 +4468,8 @@ pub struct GemmaCache {
     /// ownership/migration contract as `gpu`.
     pub core: Option<crate::core::KvState>,
 }
+
+static NEXT_ATTN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl GemmaCache {
     pub fn new(layers: usize) -> GemmaCache {
@@ -4410,6 +4482,8 @@ impl GemmaCache {
             v: vec![Vec::new(); layers],
             len: 0,
             max_ctx: max_ctx.max(256),
+            attn_state: 0,
+            attn_id: NEXT_ATTN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             #[cfg(target_os = "macos")]
             gpu: None,
             core: None,
@@ -4639,6 +4713,15 @@ impl GemmaModel {
                 }
             }
         }
+        #[cfg(all(not(target_os = "macos"), feature = "gpu"))]
+        if crate::gpu::argmax_enabled() {
+            let (l, id) = self.forward_impl(token, cache, true);
+            if let Some(id) = id {
+                return id;
+            }
+            return l.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .map(|(i, _)| i as u32).unwrap_or(0);
+        }
         let logits = self.forward(token, cache);
         logits
             .iter()
@@ -4648,8 +4731,111 @@ impl GemmaModel {
             .unwrap_or(0)
     }
 
+    /// Round 6 (Deck): GPU-resident layer loop. When the whole token
+    /// is eligible for both GPU chains and the toggles are at their
+    /// verified defaults, run every layer as ONE GPU submit with the
+    /// rms_norms / residual adds / los scale folded in
+    /// (gpu::resident_*), keeping the residual stream on the GPU and
+    /// reading it back once at the end. Returns the final residual
+    /// stream. Returns None BEFORE any GPU work if any layer is
+    /// ineligible (the caller then runs the per-layer loop); a failure
+    /// after the first layer has submitted panics, mirroring the
+    /// attention chain's mid-token rule (earlier layers' KV for this
+    /// token exists only on the GPU).
+    #[cfg(feature = "gpu")]
+    fn forward_resident(&self, x: &[f32], cache: &mut GemmaCache, pos: usize, tg: &Toggles) -> Option<Vec<f32>> {
+        let cfg = &self.cfg;
+        let hidden = x.len();
+        if hidden != cfg.hidden || !crate::gpu::q4_i8() {
+            return None;
+        }
+        if tg.post_mode != "in" || tg.los_mode != "end" || tg.act_mode != "geglu" {
+            return None;
+        }
+        // Pre-flight every layer before any GPU work.
+        for l in 0..cfg.layers {
+            let lw = &self.layers_w[l];
+            let hd = cfg.layer_head_dim(l);
+            let freqs: &[f32] = if cfg.is_swa(l) { &self.swa_freqs } else { &self.gfreqs };
+            if lw.q_norm.len() != hd || lw.k_norm.len() != hd || freqs.len() != hd / 2 {
+                return None;
+            }
+            let (_, gdt, ginn, gout) = self.raw(lw.gate_name.as_str());
+            let (_, udt, uinn, uout) = self.raw(lw.up_name.as_str());
+            let (_, ddt, dinn, _) = self.raw(lw.down_name.as_str());
+            if gdt != 2 || udt != 2 || ddt != 2 {
+                return None;
+            }
+            if ginn != hidden || uinn != hidden || gout != uout || dinn != gout || gout % 32 != 0 {
+                return None;
+            }
+        }
+        crate::gpu::resident_begin(x)?;
+        for l in 0..cfg.layers {
+            let lw = &self.layers_w[l];
+            let hd = cfg.layer_head_dim(l);
+            let kvh = cfg.kv_heads[l];
+            let (qraw, _, qinn, qout) = self.raw(lw.q_name.as_str());
+            let (kraw, _, kinn, kout) = self.raw(lw.k_name.as_str());
+            let (oraw, _, oinn, oout) = self.raw(lw.o_name.as_str());
+            let vreq = if cfg.is_swa(l) {
+                let (vraw, _, vinn, vout) = self.raw(lw.v_name.as_str());
+                Some((lw.v_name.as_str(), vraw, vinn, vout))
+            } else {
+                None
+            };
+            let (graw, _, ginn, gout) = self.raw(lw.gate_name.as_str());
+            let (uraw, _, uinn, uout) = self.raw(lw.up_name.as_str());
+            let (draw, _, dinn, dout) = self.raw(lw.down_name.as_str());
+            let attn_post_w: &[f32] = if tg.norm_swap { &lw.post_ffw_norm } else { &lw.post_attn_norm };
+            let ffw_post_w: &[f32] = if tg.norm_swap { &lw.post_attn_norm } else { &lw.post_ffw_norm };
+            let args = crate::gpu::AttnArgs {
+                cache_id: cache.attn_id,
+                layer: l,
+                heads: cfg.heads,
+                kvh,
+                hd,
+                pos,
+                win: if cfg.is_swa(l) { cfg.sliding_window as i32 } else { -1 },
+                eps: cfg.rms_eps,
+                swa: cfg.is_swa(l),
+            };
+            let freqs: &[f32] = if cfg.is_swa(l) { &self.swa_freqs } else { &self.gfreqs };
+            let ok = crate::gpu::resident_layer(
+                &args,
+                (lw.q_name.as_str(), qraw, qinn, qout),
+                (lw.k_name.as_str(), kraw, kinn, kout),
+                vreq,
+                (lw.o_name.as_str(), oraw, oinn, oout),
+                &lw.q_norm,
+                &lw.k_norm,
+                freqs,
+                (lw.gate_name.as_str(), graw, ginn, gout),
+                (lw.up_name.as_str(), uraw, uinn, uout),
+                (lw.down_name.as_str(), draw, dinn, dout),
+                (&format!("gemma.l{l}.attn_norm"), &lw.attn_norm),
+                (&format!("gemma.l{l}.post_attn"), attn_post_w),
+                (&format!("gemma.l{l}.ffn_norm"), &lw.ffn_norm),
+                (&format!("gemma.l{l}.post_ffw"), ffw_post_w),
+                lw.los,
+            );
+            if ok.is_none() {
+                panic!("resident layer failed mid-token at layer {l}");
+            }
+            cache.attn_state = 1;
+        }
+        crate::gpu::resident_end(hidden)
+    }
+
     /// One decode step: feed `token` at position `pos` (== cache.len), return logits.
     pub fn forward(&self, token: u32, cache: &mut GemmaCache) -> Vec<f32> {
+        self.forward_impl(token, cache, false).0
+    }
+
+    /// forward() body; with `greedy_head` set, a successful GPU
+    /// argmax head returns (empty logits, Some(id)) right after the
+    /// final norm, skipping the logits readback + softcap.
+    fn forward_impl(&self, token: u32, cache: &mut GemmaCache, greedy_head: bool) -> (Vec<f32>, Option<u32>) {
         let __t0 = std::time::Instant::now();
         // SPEED phase 3: GPU-resident layer step (one command buffer per
         // token, activations + KV cache on GPU). Engages only under
@@ -4663,12 +4849,12 @@ impl GemmaModel {
             if core_enabled() {
                 if let Some(out) = forward_core(self, token, cache) {
                     fwd_add(__t0.elapsed().as_secs_f64() * 1e3);
-                    return out;
+                    return (out, None);
                 }
             }
             if let Some(out) = metal_q4::forward_gpu(self, token, cache) {
                 fwd_add(__t0.elapsed().as_secs_f64() * 1e3);
-                return out;
+                return (out, None);
             }
         }
         let cfg = &self.cfg;
@@ -4679,6 +4865,99 @@ impl GemmaModel {
         let scale_emb = if tg.emb_off { 1.0 } else { self.embed_scale };
         let mut x: Vec<f32> = self.embed_row(token).iter().map(|v| v * scale_emb).collect();
         if trace && pos == 0 { eprintln!("TRACE L0 x_emb[0..6]={:?} rms={:.4}", &x[..6], rms_of(&x)); }
+        // Step 10 (Deck): attention-chain fusion eligibility for the
+        // WHOLE token, decided before any layer runs (gpu::matvec_attn).
+        // If any layer is ineligible the token stays on the CPU path;
+        // if a GPU-owned cache outgrew the resident cap its KV is
+        // migrated back to the CPU Vecs once, here, before use.
+        let mut attn_fuse = false;
+        #[cfg(feature = "gpu")]
+        {
+            if cache.attn_state != 2 && crate::gpu::attn_fuse_enabled() && !tg.trace
+                && tg.qk_mode != "off" && tg.rope_mode == "neox" && tg.vk_mode == "raw"
+                && !tg.vnorm_off && tg.attn_abs.is_none() && tg.attn_mult.is_none()
+                && tg.acap.is_none() && tg.post_mode != "pre"
+            {
+                if cache.attn_state == 1 && pos >= crate::gpu::ATTN_CAP {
+                    let mut ok = true;
+                    for l in 0..cfg.layers {
+                        match crate::gpu::attn_kv_dump(cache.attn_id, l) {
+                            Some((kk, vv)) => {
+                                cache.k[l] = kk;
+                                cache.v[l] = vv;
+                            }
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        cache.attn_state = 2;
+                    } else {
+                        panic!("attn KV migration failed at pos {pos}");
+                    }
+                } else if pos < crate::gpu::ATTN_CAP {
+                    attn_fuse = true;
+                    for l in 0..cfg.layers {
+                        let lw = &self.layers_w[l];
+                        let hd = cfg.layer_head_dim(l);
+                        if hd != 256 && hd != 512 {
+                            attn_fuse = false;
+                            break;
+                        }
+                        let (_, qdt, _, _) = self.raw(lw.q_name.as_str());
+                        let (_, kdt, _, _) = self.raw(lw.k_name.as_str());
+                        let (_, odt, oinn, _) = self.raw(lw.o_name.as_str());
+                        if qdt != 2 || kdt != 2 || odt != 2 || oinn != cfg.heads * hd {
+                            attn_fuse = false;
+                            break;
+                        }
+                        if cfg.is_swa(l) {
+                            let (_, vdt, _, _) = self.raw(lw.v_name.as_str());
+                            if vdt != 2 {
+                                attn_fuse = false;
+                                break;
+                            }
+                        }
+                    }
+                    if attn_fuse && cache.attn_state == 0 && pos > 0 {
+                        // Adopt a CPU-built cache (e.g. after prefill):
+                        // upload its KV once; the chain owns it after.
+                        let mut ok = true;
+                        for l in 0..cfg.layers {
+                            let kvd = cfg.kv_heads[l] * cfg.layer_head_dim(l);
+                            if cache.k[l].len() != pos * kvd || cache.v[l].len() != pos * kvd {
+                                ok = false;
+                                break;
+                            }
+                            if !crate::gpu::attn_kv_adopt(cache.attn_id, l, kvd, pos, &cache.k[l], &cache.v[l]) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            cache.attn_state = 1;
+                        } else {
+                            cache.attn_state = 2;
+                            attn_fuse = false;
+                        }
+                    }
+                }
+            }
+        }
+        // Round 6: GPU-resident layer loop (opt-in
+        // UNDERKEEL_GPU_RESIDENT=1). When the whole token is chain-
+        // eligible, run all layers with the residual stream resident
+        // on the GPU; the per-layer loop below is the fallback.
+        let mut resident_x: Option<Vec<f32>> = None;
+        #[cfg(feature = "gpu")]
+        if attn_fuse && crate::gpu::resident_enabled() {
+            resident_x = self.forward_resident(&x, cache, pos, &tg);
+        }
+        if let Some(xr) = resident_x {
+            x = xr;
+        } else {
         for l in 0..cfg.layers {
             let lw = &self.layers_w[l];
             let los = lw.los;
@@ -4696,6 +4975,70 @@ impl GemmaModel {
             // q/k (and v on SWA layers) share the input h: one batched
             // dispatch under Metal. v's values do not depend on the QK-norm /
             // RoPE applied below, so computing it here changes nothing.
+            let post_mode = tg.post_mode.as_str();
+            let attn_post_w: &[f32] = if tg.norm_swap { &lw.post_ffw_norm } else { &lw.post_attn_norm };
+            let ffw_post_w: &[f32] = if tg.norm_swap { &lw.post_attn_norm } else { &lw.post_ffw_norm };
+            // Step 10: fused attention chain — QKV matvecs, GPU
+            // qk-norm/RoPE/V-norm, GPU-resident KV, GPU attention and
+            // the o projection in ONE submit (gpu::matvec_attn). On a
+            // layer-0 rejection the token falls back to the CPU
+            // attention below and the chain is disabled for this cache;
+            // a later-layer failure cannot fall back (earlier layers'
+            // KV for this token exists only on the GPU) and panics
+            // rather than corrupting the cache silently.
+            let mut a_chain: Option<Vec<f32>> = None;
+            #[cfg(feature = "gpu")]
+            {
+                if attn_fuse {
+                    let (qraw2, _, qinn2, qout2) = self.raw(lw.q_name.as_str());
+                    let (kraw2, _, kinn2, kout2) = self.raw(lw.k_name.as_str());
+                    let (oraw2, _, oinn2, oout2) = self.raw(lw.o_name.as_str());
+                    let vreq = if cfg.is_swa(l) {
+                        let (vraw2, _, vinn2, vout2) = self.raw(lw.v_name.as_str());
+                        Some((lw.v_name.as_str(), vraw2, vinn2, vout2))
+                    } else {
+                        None
+                    };
+                    let args = crate::gpu::AttnArgs {
+                        cache_id: cache.attn_id,
+                        layer: l,
+                        heads: cfg.heads,
+                        kvh,
+                        hd,
+                        pos,
+                        win: if cfg.is_swa(l) { cfg.sliding_window as i32 } else { -1 },
+                        eps: cfg.rms_eps,
+                        swa: cfg.is_swa(l),
+                    };
+                    let freqs2: &[f32] = if cfg.is_swa(l) { &self.swa_freqs } else { &self.gfreqs };
+                    a_chain = crate::gpu::matvec_attn(
+                        &args,
+                        (lw.q_name.as_str(), qraw2, qinn2, qout2),
+                        (lw.k_name.as_str(), kraw2, kinn2, kout2),
+                        vreq,
+                        (lw.o_name.as_str(), oraw2, oinn2, oout2),
+                        &h,
+                        &lw.q_norm,
+                        &lw.k_norm,
+                        freqs2,
+                    );
+                    if a_chain.is_some() {
+                        cache.attn_state = 1;
+                    } else if l == 0 {
+                        attn_fuse = false;
+                        cache.attn_state = 2;
+                    } else {
+                        panic!("attn chain failed mid-token at layer {l}");
+                    }
+                }
+            }
+            let a = if let Some(o_raw) = a_chain {
+                if post_mode == "after" || post_mode == "pre" {
+                    o_raw
+                } else {
+                    rms_norm(&o_raw, attn_post_w, cfg.rms_eps)
+                }
+            } else {
             let mut q; let kraw; let mut vraw: Option<Vec<f32>> = None;
             if cfg.is_swa(l) {
                 let mut it = self.matvec_multi(&[lw.q_name.as_str(), lw.k_name.as_str(), lw.v_name.as_str()], &h).into_iter();
@@ -4807,15 +5150,14 @@ impl GemmaModel {
             // TEMP DEBUG: GEMMA_POSTNORM=pre norms the branch output BEFORE
             // the output projection; =after applies the post-norm to
             // (x + branch). GEMMA_NORMSWAP=1 swaps the two post-norm tensors.
-            let post_mode = tg.post_mode.as_str();
-            let attn_post_w: &[f32] = if tg.norm_swap { &lw.post_ffw_norm } else { &lw.post_attn_norm };
-            let ffw_post_w: &[f32] = if tg.norm_swap { &lw.post_attn_norm } else { &lw.post_ffw_norm };
             let attn_out = if post_mode == "pre" {
                 rms_norm(&attn_out, attn_post_w, cfg.rms_eps)
             } else { attn_out };
             let a = self.matvec(&lw.o_name, &attn_out);
             let a = if post_mode == "after" || post_mode == "pre" { a } else {
                 rms_norm(&a, attn_post_w, cfg.rms_eps)
+            };
+            a
             };
             if trace && l == 0 && pos == 0 { eprintln!("TRACE L0 a_postnorm[0..6]={:?}", &a[..6]); }
             if trace { eprintln!("TRACE L{l} swa={} rms_x_in={:.3} rms_attn={:.3} los={:.4}", cfg.is_swa(l), rms_of(&x), rms_of(&a), los); }
@@ -4828,22 +5170,49 @@ impl GemmaModel {
             else { for i in 0..cfg.hidden { x[i] += a[i]; } }
             // ---- FFN ----
             let h2 = rms_norm(&x, &lw.ffn_norm, cfg.rms_eps);
-            // gate/up share the input h2: one batched dispatch under Metal.
-            let mut git = self.matvec_multi(&[lw.gate_name.as_str(), lw.up_name.as_str()], &h2).into_iter();
-            let gate = git.next().unwrap();
-            let up = git.next().unwrap();
-            // TEMP DEBUG: GEMMA_ACT selects the FFN activation pairing.
-            let act_mode = tg.act_mode.as_str();
-            let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| match act_mode {
-                "swiglu" => (*g / (1.0 + (-*g).exp())) * u,       // silu(gate) * up
-                "gelu_up" => gelu_tanh(*u) * g,                    // gelu(up) * gate
-                "gelu_erf" => gelu_erf(*g) * u,                    // exact-erf GeGLU
-                _ => gelu_tanh(*g) * u,                            // geglu (original)
-            }).collect();
-            let act = if post_mode == "pre" {
-                rms_norm(&act, ffw_post_w, cfg.rms_eps)
-            } else { act };
-            let f = self.matvec(&lw.down_name, &act);
+            // Deck Step 9: whole-FFN submit fusion (opt-in
+            // UNDERKEEL_GPU_FUSE_TOKEN=1, default toggles only): gate/up,
+            // the geglu activation (+Q8 quantize) and down run as ONE
+            // GPU submit; only the down output is read back. Any
+            // mismatch falls through to the per-op path below.
+            let mut fused_f: Option<Vec<f32>> = None;
+            #[cfg(feature = "gpu")]
+            {
+                if crate::gpu::fuse_enabled() && tg.act_mode == "geglu" && post_mode == "in" && !trace {
+                    let (graw, gdt, ginn, gout) = self.raw(lw.gate_name.as_str());
+                    let (uraw, udt, uinn, uout) = self.raw(lw.up_name.as_str());
+                    let (draw, ddt, dinn, dout) = self.raw(lw.down_name.as_str());
+                    if gdt == 2 && udt == 2 && ddt == 2 && ginn == h2.len() && uinn == h2.len() && gout == uout && dinn == gout {
+                        fused_f = crate::gpu::matvec_ffn(
+                            (lw.gate_name.as_str(), graw, ginn, gout),
+                            (lw.up_name.as_str(), uraw, uinn, uout),
+                            (lw.down_name.as_str(), draw, dinn, dout),
+                            &h2);
+                    }
+                }
+            }
+            let act: Vec<f32>;
+            let f = if let Some(ff) = fused_f {
+                act = Vec::new();
+                ff
+            } else {
+                // gate/up share the input h2: one batched dispatch under Metal.
+                let mut git = self.matvec_multi(&[lw.gate_name.as_str(), lw.up_name.as_str()], &h2).into_iter();
+                let gate = git.next().unwrap();
+                let up = git.next().unwrap();
+                // TEMP DEBUG: GEMMA_ACT selects the FFN activation pairing.
+                let act_mode = tg.act_mode.as_str();
+                let a: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| match act_mode {
+                    "swiglu" => (*g / (1.0 + (-*g).exp())) * u,       // silu(gate) * up
+                    "gelu_up" => gelu_tanh(*u) * g,                    // gelu(up) * gate
+                    "gelu_erf" => gelu_erf(*g) * u,                    // exact-erf GeGLU
+                    _ => gelu_tanh(*g) * u,                            // geglu (original)
+                }).collect();
+                act = if post_mode == "pre" {
+                    rms_norm(&a, ffw_post_w, cfg.rms_eps)
+                } else { a };
+                self.matvec(&lw.down_name, &act)
+            };
             let f = if post_mode == "after" || post_mode == "pre" { f } else {
                 rms_norm(&f, ffw_post_w, cfg.rms_eps)
             };
@@ -4866,9 +5235,17 @@ impl GemmaModel {
                 if los_mode == "end" { for i in 0..cfg.hidden { x[i] *= los; } }
             }
         }
+        }
         cache.len += 1;
         // ---- head (tied embeddings) + final softcap ----
         let xn = rms_norm(&x, &self.output_norm_w, cfg.rms_eps);
+        if greedy_head {
+            #[cfg(feature = "gpu")]
+            if let Some(id) = self.head_argmax(&xn) {
+                fwd_add(__t0.elapsed().as_secs_f64() * 1e3);
+                return (Vec::new(), Some(id));
+            }
+        }
         let logits = self.matvec("token_embd.weight", &xn);
         if trace {
             let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -4878,7 +5255,7 @@ impl GemmaModel {
         }
         let out: Vec<f32> = logits.iter().map(|v| softcap(*v, cfg.final_softcap)).collect();
         fwd_add(__t0.elapsed().as_secs_f64() * 1e3);
-        out
+        (out, None)
     }
 
     /// Greedy-generate `n` tokens after prefill of `prompt`; returns generated ids.
@@ -4968,6 +5345,89 @@ mod tests {
         // block 0 bytes: [0x88, 0, 0, ...]: el0 = 0, el16 = 0, all other 30 elements = -8 -> sum -240
         // block 1: 32 elements * 2.0 = 64 -> total -176
         assert_eq!(got, -176.0);
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn bench_gpu_matvec_timing() {
+        let inn = 3840usize;
+        let out = 15360usize;
+        let row = inn / 32 * 18;
+        let mut raw = vec![0u8; row * out];
+        let mut seed = 0xdeadbeefu32;
+        for v in raw.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (seed >> 24) as u8;
+        }
+        for r in 0..out {
+            for b in 0..inn / 32 {
+                raw[r * row + b * 18] = 0x00;
+                raw[r * row + b * 18 + 1] = 0x3c;
+            }
+        }
+        let mut x = vec![0f32; inn];
+        for i in 0..inn {
+            x[i] = (((i * 7919) % 200) as f32 / 100.0) - 1.0;
+        }
+        // correctness vs CPU fast path on a slice of rows
+        let y_gpu = crate::gpu::matvec_q4_0("bench-tensor", &raw, inn, out, &x).expect("gpu matvec");
+        for r in [0usize, 123, 9999, 15359] {
+            let want = matvec_q4_0_row(&raw[r * row..(r + 1) * row], &x);
+            let rel = (y_gpu[r] - want).abs() / want.abs().max(1.0);
+            assert!(rel < 0.02, "row {r}: gpu {} vs cpu {want} rel {rel}", y_gpu[r]);
+        }
+        eprintln!("GPU correctness ok");
+        let gbs = (row * out) as f64 / 1e9;
+        let t = std::time::Instant::now();
+        let iters = 20;
+        for _ in 0..iters {
+            let _ = crate::gpu::matvec_q4_0("bench-tensor", &raw, inn, out, &x).expect("gpu matvec");
+        }
+        let dt = t.elapsed().as_secs_f64() / iters as f64;
+        eprintln!("TIMING gpu: {:.2} ms/matvec = {:.2} GB/s", dt * 1e3, gbs / dt);
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn bench_gpu_matvec_q6k_timing() {
+        let inn = 3840usize;
+        let out = 15360usize;
+        let row = inn / 256 * 210;
+        let mut raw = vec![0u8; row * out];
+        let mut seed = 0xcafef00du32;
+        for v in raw.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (seed >> 24) as u8;
+        }
+        for r in 0..out {
+            for b in 0..inn / 256 {
+                raw[r * row + b * 210 + 208] = 0x00;
+                raw[r * row + b * 210 + 209] = 0x3c;
+            }
+        }
+        let mut x = vec![0f32; inn];
+        for i in 0..inn {
+            x[i] = (((i * 7919) % 200) as f32 / 100.0) - 1.0;
+        }
+        let y_gpu = crate::gpu::matvec_q6_k("bench-tensor-q6k", &raw, inn, out, &x).expect("gpu q6k matvec");
+        for r in [0usize, 123, 9999, 15359] {
+            // Oracle: dequant + dot (main has no fused matvec_q6_k_row;
+            // same adaptation as the gpu.rs diag-test oracle in A1).
+            let mut w = vec![0f32; inn];
+            dequant_q6_k_row(&raw[r * row..(r + 1) * row], &mut w);
+            let want: f32 = w.iter().zip(&x).map(|(a, b)| a * b).sum();
+            let rel = (y_gpu[r] - want).abs() / want.abs().max(1.0);
+            assert!(rel < 0.02, "q6k row {r}: gpu {} vs cpu {want} rel {rel}", y_gpu[r]);
+        }
+        eprintln!("GPU Q6_K correctness ok");
+        let gbs = (row * out) as f64 / 1e9;
+        let t = std::time::Instant::now();
+        let iters = 20;
+        for _ in 0..iters {
+            let _ = crate::gpu::matvec_q6_k("bench-tensor-q6k", &raw, inn, out, &x).expect("gpu q6k matvec");
+        }
+        let dt = t.elapsed().as_secs_f64() / iters as f64;
+        eprintln!("TIMING gpu q6k: {:.2} ms/matvec = {:.2} GB/s", dt * 1e3, gbs / dt);
     }
 
     #[test]
