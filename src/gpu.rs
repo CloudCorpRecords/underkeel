@@ -1962,6 +1962,31 @@ pub fn resident_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_RESIDENT").map(|v| v != "0").unwrap_or(true))
 }
 
+/// True when the shared GpuMatvec device has been created in
+/// this process — i.e. the engine's own GPU path has claimed the
+/// GPU. Never initializes it. The megakernel session consults
+/// this before building: one GPU weight tenant per process (see
+/// engine.rs try_mega_gemma4 and §15 of the Deck Vulkan port
+/// plan for the two-tenant device loss this prevents).
+pub fn device_claimed() -> bool {
+    GPU.get().is_some()
+}
+
+pub fn megakernel_enabled() -> bool {
+    // Track B4 (Deck): the persistent megakernel as an engine serve
+    // path for the Gemma family (src/megakernel.rs). Eligible
+    // requests (greedy, geometry-matching, within the 256-position
+    // ring) run the whole token in 5 dispatches instead of the
+    // resident path's 49 submits. Default ON since the B4 gate
+    // pass (2026-12-07, §15 of the Deck Vulkan port plan: serve
+    // coherence exact, deterministic, 3-request + rewind proof,
+    // 220-token inter-path agreement, decode 4.76 vs resident
+    // 3.98 tok/s on the same request).
+    // UNDERKEEL_GPU_MEGAKERNEL=0 opts out.
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_MEGAKERNEL").map(|v| v != "0").unwrap_or(true))
+}
+
 pub fn r7_timing() -> bool {
     // Deck Round 7 stall-hunt instrumentation: per-token phase timing
     // for the resident path, printed from resident_end. Opt-in only:

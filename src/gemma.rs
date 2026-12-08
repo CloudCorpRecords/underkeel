@@ -581,6 +581,12 @@ impl GemmaModel {
         r
     }
 
+    /// The embedding scale applied to embed_row output in forward
+    /// (sqrt(hidden) unless a debug toggle overrides it there).
+    pub fn embed_scale(&self) -> f32 {
+        self.embed_scale
+    }
+
     /// One embedding row (token_embd is Q6_K, tied with the lm_head).
     pub fn embed_row(&self, token: u32) -> Vec<f32> {
         let (raw, dtype, inn, _) = self.raw("token_embd.weight");
@@ -4454,7 +4460,10 @@ pub struct GemmaCache {
     pub max_ctx: usize,
     /// Step 10 (Deck): attention-chain ownership: 0 = CPU cache is
     /// authoritative, 1 = GPU-resident KV (gpu::matvec_attn) owns
-    /// this cache's K/V, 2 = migrated back / chain disabled.
+    /// this cache's K/V, 2 = migrated back / chain disabled,
+    /// 3 = the megakernel session (Track B4) owns this cache's K/V
+    /// in its own STATE rings; other paths must reset before use
+    /// (engine.rs owns that protocol).
     pub attn_state: u8,
     /// Unique id for this cache instance (GPU KV ownership key).
     pub attn_id: u64,
@@ -4467,6 +4476,12 @@ pub struct GemmaCache {
     /// runtime-core path owns this cache's forward steps. Same
     /// ownership/migration contract as `gpu`.
     pub core: Option<crate::core::KvState>,
+    /// Track B4: the persistent-megakernel session (Deck Vulkan),
+    /// built lazily on the first eligible request. Some while the
+    /// session's GPU state exists; `attn_state == 3` is what marks
+    /// its KV as authoritative for this cache.
+    #[cfg(feature = "gpu")]
+    pub mega: Option<crate::megakernel::MegaSession>,
 }
 
 static NEXT_ATTN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -4487,6 +4502,8 @@ impl GemmaCache {
             #[cfg(target_os = "macos")]
             gpu: None,
             core: None,
+            #[cfg(feature = "gpu")]
+            mega: None,
         }
     }
 }

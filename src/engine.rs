@@ -164,6 +164,97 @@ fn gemma_cpu_cache_sync(model: &GemmaModel, cache: &mut GemmaCache) {
     }
 }
 
+/// Track B4: one greedy generation served by the megakernel
+/// session (src/megakernel.rs). Mirrors the Backend::Cpu branch's
+/// bookkeeping exactly: the session history plays the role of
+/// cached_tokens — the request prefix (prompt minus its last
+/// token) is rewound to the longest common prefix with the
+/// session history, the remainder is fed as prefill, and decode
+/// feeds each current token and streams the argmax prediction.
+/// Returns (report, prefix_hits), or None if any feed fails (the
+/// session has invalidated itself; the caller resets and falls
+/// back). Greedy only — the caller has already checked
+/// eligibility (greedy, no json mode, no ngram, context within
+/// the ring cap).
+#[cfg(feature = "gpu")]
+fn mega_generate<F>(
+    session: &mut crate::megakernel::MegaSession,
+    model: &GemmaModel,
+    tok: &Tokenizer,
+    prompt_ids: &[u32],
+    opts: &GenerateOptions,
+    stop_ids: &[u32],
+    on_text: &mut F,
+) -> Option<(StreamReport, usize)>
+where
+    F: FnMut(&str) -> bool,
+{
+    let prefix = &prompt_ids[..prompt_ids.len().saturating_sub(1)];
+    let lcp = session
+        .history
+        .iter()
+        .zip(prefix.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    session.rewind(lcp);
+
+    let t0 = std::time::Instant::now();
+    for &t in &prefix[lcp..] {
+        session.feed(model, t)?;
+    }
+    let prefill_s = t0.elapsed().as_secs_f64();
+
+    let t1 = std::time::Instant::now();
+    let mut cur = *prompt_ids.last().unwrap_or(&2);
+    let mut decoder = StreamDecoder::default();
+    let mut full_text = String::new();
+    let mut finish_reason = "length".to_string();
+    let mut gen_count = 0usize;
+    while gen_count < opts.max_tokens {
+        let pred = session.feed(model, cur)?;
+        if stop_ids.contains(&pred) {
+            finish_reason = "stop".to_string();
+            break;
+        }
+        gen_count += 1;
+        cur = pred;
+        let piece = decoder.push(tok, pred, true);
+        if !piece.is_empty() {
+            full_text.push_str(&piece);
+            if !opts.stop_strings.is_empty()
+                && opts.stop_strings.iter().any(|s| !s.is_empty() && full_text.ends_with(s))
+            {
+                finish_reason = "stop".to_string();
+                break;
+            }
+            if !on_text(&piece) {
+                finish_reason = "stop".to_string();
+                break;
+            }
+        }
+    }
+    let tail = decoder.flush();
+    if !tail.is_empty() {
+        full_text.push_str(&tail);
+        let _ = on_text(&tail);
+    }
+    let decode_s = t1.elapsed().as_secs_f64();
+    Some((
+        StreamReport {
+            prompt_tokens: prompt_ids.len(),
+            generated_tokens: gen_count,
+            prefix_hits: lcp,
+            prefill_s,
+            decode_s,
+            text: full_text,
+            finish_reason,
+            compacted: false,
+            kv_shifts: 0,
+        },
+        lcp,
+    ))
+}
+
 pub struct UnderkeelEngine {
     pub model_name: String,
     pub model_path: PathBuf,
@@ -468,6 +559,13 @@ impl UnderkeelEngine {
                 // generation in the process (all-CPU attention).
                 cache.attn_state = 0;
                 cached_tokens.clear();
+                // Track B4: a reset also drops the megakernel
+                // session's history (its buffers survive; the next
+                // eligible request re-feeds from position 0).
+                #[cfg(feature = "gpu")]
+                if let Some(s) = cache.mega.as_mut() {
+                    s.invalidate();
+                }
             }
             Backend::Qwen4 { model, cached_tokens } => {
                 model.reset();
@@ -554,6 +652,130 @@ impl UnderkeelEngine {
         rep
     }
 
+    /// Track B4 megakernel serve path (Gemma4 backend only; see
+    /// src/megakernel.rs for the session design). Returns
+    /// Some(report) when the request was fully served by the loop
+    /// session. Returns None — with the cache left in exactly the
+    /// state the normal dispatch expects — when the backend is not
+    /// Gemma4, the knob is off, the request is ineligible, the
+    /// session cannot be built, or a feed fails mid-request (the
+    /// session invalidates itself on any feed failure; the cache is
+    /// then reset to empty and the normal dispatch re-runs the
+    /// request from scratch, so a failure can cost a re-run but can
+    /// never corrupt state; if pieces were already streamed, the
+    /// re-run streams them again; the failed session is dropped
+    /// first, so the fallback path gets the GPU to itself).
+    ///
+    /// Ownership: while the loop owns the cache's K/V
+    /// (attn_state == 3), no other path can read it (the rings live
+    /// in the loop's STATE image). A non-eligible request therefore
+    /// first resets the cache to empty and DROPS the session — the
+    /// same full-reset discipline the Qwen4 branch uses for
+    /// non-rewindable state, plus buffer release: this APU fits
+    /// only one ~7 GB GPU weight tenant, so the loop and the
+    /// engine's GPU path never hold weights at the same time. If
+    /// the engine path claims the device first (or after a drop),
+    /// the loop never builds in this process.
+    #[cfg(feature = "gpu")]
+    fn try_mega_gemma4<F>(
+        &mut self,
+        prompt_ids: &[u32],
+        opts: &GenerateOptions,
+        stop_ids: &[u32],
+        on_text: &mut F,
+    ) -> Option<StreamReport>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let Backend::Gemma4 { model, cache, cached_tokens } = &mut self.backend else {
+            return None;
+        };
+        let eligible = crate::gpu::megakernel_enabled()
+            && opts.sampling.is_greedy()
+            && !opts.json_mode
+            && opts.ngram_k.is_none()
+            && prompt_ids.len() + opts.max_tokens <= crate::megakernel::CAP
+            && crate::megakernel::geometry_ok(model);
+        if cache.attn_state == 3 && !eligible {
+            cache.len = 0;
+            cache.attn_state = 0;
+            cached_tokens.clear();
+            // Drop the session outright, not just its history:
+            // its ~7 GB of device buffers must be released BEFORE
+            // the fallback path uploads its own weight copy. On
+            // this APU, two live GPU weight tenants exhaust
+            // RADV's command-submission memory and the second
+            // upload device-loses (observed live, §15 of the Deck
+            // Vulkan port plan). The next eligible request
+            // rebuilds the session — unless the fallback path has
+            // claimed the device by then (see the build gate
+            // below), in which case this process stays on the
+            // engine path for good.
+            cache.mega = None;
+            self.last_prefix_hits = 0;
+        }
+        if !eligible {
+            return None;
+        }
+        if cache.mega.is_none() {
+            // One GPU tenant per process: if the engine's own GPU
+            // path already claimed the device, the loop never
+            // builds here — its second ~7 GB weight copy is what
+            // device-loses (see above).
+            if crate::gpu::device_claimed() {
+                return None;
+            }
+            cache.mega = crate::megakernel::MegaSession::build(model);
+            if crate::gpu::debug() {
+                eprintln!("[mega] session build -> {}", cache.mega.is_some());
+            }
+            if cache.mega.is_none() {
+                return None;
+            }
+        }
+        let mut session = cache.mega.take().unwrap();
+        let outcome = mega_generate(
+            &mut session,
+            model,
+            &self.tokenizer,
+            prompt_ids,
+            opts,
+            stop_ids,
+            on_text,
+        );
+        match outcome {
+            Some((rep, lcp)) => {
+                if crate::gpu::debug() {
+                    eprintln!(
+                        "[mega] served via megakernel: prompt={} gen={} prefix_hits={}",
+                        prompt_ids.len(),
+                        rep.generated_tokens,
+                        lcp
+                    );
+                }
+                cache.len = session.history.len();
+                *cached_tokens = session.history.clone();
+                cache.attn_state = 3;
+                cache.mega = Some(session);
+                self.last_prefix_hits = lcp;
+                Some(rep)
+            }
+            None => {
+                // Drop the session: a failed session is never
+                // reused, and its buffers must not crowd the
+                // fallback path's GPU work (see the ownership
+                // reset above).
+                drop(session);
+                cache.mega = None;
+                cache.len = 0;
+                cache.attn_state = 0;
+                cached_tokens.clear();
+                self.last_prefix_hits = 0;
+                None
+            }
+        }
+    }
+
     pub fn generate_stream<F>(&mut self, prompt: &str, opts: &GenerateOptions, on_text: F) -> StreamReport
     where
         F: FnMut(&str) -> bool,
@@ -572,6 +794,17 @@ impl UnderkeelEngine {
         F: FnMut(&str) -> bool,
     {
         let stop_ids = self.tokenizer.stop_ids.clone();
+        // Track B4: megakernel serve path (Gemma4 backend only).
+        // Eligible requests are served entirely by the loop
+        // session; everything else falls through to the dispatch
+        // below (try_mega_gemma4 applies the mega-ownership reset
+        // first when the cache is mega-owned).
+        #[cfg(feature = "gpu")]
+        {
+            if let Some(rep) = self.try_mega_gemma4(prompt_ids, opts, &stop_ids, &mut on_text) {
+                return rep;
+            }
+        }
         let mut decoder = StreamDecoder::default();
         let mut full_text = String::new();
         let mut finish_reason = "length".to_string();

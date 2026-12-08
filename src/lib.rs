@@ -21,6 +21,8 @@ pub mod engine;
 pub mod eval;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "gpu")]
+pub mod megakernel;
 pub mod gemma;
 pub mod gguf;
 pub mod gguf_cpu;
