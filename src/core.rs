@@ -16949,7 +16949,12 @@ impl Runtime {
                             tree_mask_hi: (tree_mask >> 32) as u32,
                             _pad: 0,
                         };
-                        let mma_pipe = if tree_mask == 0 && k >= 32 && self.prefill_fp16_mma {
+                        // PREFILLFIX 2026-12-08: the FA2 MMA attention kernels corrupt their
+                        // output when the attended span (start_pos + k) reaches 48 positions
+                        // (verified empirically: clean at 47, garbage at 48 and above, greedy
+                        // decoding, phi4:mini hd=128). Keep them only for the proven-clean
+                        // region and let larger spans fall through to the QT flash kernel.
+                        let mma_pipe = if tree_mask == 0 && k >= 32 && start_pos + k < 48 && self.prefill_fp16_mma {
                             match *hd {
                                 128 => p_attn_mma_128,
                                 64 => p_attn_mma_64,
