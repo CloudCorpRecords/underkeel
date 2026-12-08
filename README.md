@@ -1,7 +1,7 @@
 # Underkeel
 
-**A single-binary local LLM inference engine — one ~2 MB native executable that runs
-stock GGUF models on Apple Silicon (Metal), NVIDIA (CUDA), and (in progress) Vulkan —
+**A single-binary local LLM inference engine — one ~3 MB native executable that runs
+stock GGUF models on Apple Silicon (Metal), NVIDIA (CUDA), and Vulkan (Steam Deck) —
 with an OpenAI + Ollama compatible server built in.**
 
 Underkeel is powered by **Keel**, its internal kernel layer: a Rust-embedded kernel
@@ -9,14 +9,15 @@ compiler that specializes quantized matvec/GEMM schedules per shape and quant fo
 No Python, no C++ runtime, no Electron. The same stock GGUF file runs on every engine
 build; nothing about the model file is ever modified for a benchmark.
 
-> **Status (2026-12-04): active development.** The tagged release **v0.3.0** carries
-> verified binaries for macOS (arm64), Windows (CUDA x64), and Linux (x64) — each
+> **Status (2026-12-08): active development.** The tagged release **v0.4.2** carries
+> verified binaries for macOS (arm64), Windows (CUDA x64), and Linux (x64), each
 > proven by fresh download and checksum. `main` is the one converged tree: the Metal
 > line, the cross-platform fixes, and the gpt-oss fast path as the default. The
 > Windows/CUDA line was merged into `main` on 2026-12-05 (the `cuda/razer-line`
-> rebase fold-in); there is no separate CUDA branch anymore. Everything
-> below is dated and per-device; where a number is verified on a branch that has
-> not merged yet, it says so.
+> rebase fold-in); there is no separate CUDA branch anymore. The Steam Deck
+> Vulkan path is committed on the `linux/deck-vulkan-a1` branch and is the live
+> build on our Deck (see Platforms). Everything below is dated and per-device;
+> where a number is verified on a branch that has not merged yet, it says so.
 
 ---
 
@@ -37,7 +38,8 @@ size as wins — a number we can't reproduce doesn't ship.
 
 The top measured MoE decode number on this machine is ours — by +0.29 over
 llama.cpp (a cleared bar, not a rout). Verified 2026-12-04 (Phase 34 formal, n=5);
-this build is on `main`.
+this build is on `main`. The shipped v0.4.2 build re-measured at 127.69 tok/s
+on 2026-12-08.
 
 ### Prefill (prompt processing), same model + machine, tokens/s
 
@@ -99,7 +101,7 @@ perplexity 10.6856 → 11.1646.
 |---|---|---|---|
 | macOS, Apple Silicon | Metal | `main` | Primary line. Tests: 42 passed / 0 failed / 1 ignored. |
 | Windows, NVIDIA | CUDA | `main` (CUDA line merged 2026-12-05) | Merged onto current `main` + gpt-oss port. Tests: 47/0/2 (the delta is the CUDA module’s own tests), CUDA subset 6/0/1. |
-| Linux / Steam Deck | Vulkan (WGSL) | device line | **Paused** by maintainer decision; its GPU backend is not yet committed to any branch. |
+| Linux / Steam Deck | Vulkan (WGSL) | `linux/deck-vulkan-a1` | Live on our Deck: the megakernel path is the serving build for gemma4:12b, measured 2026-12-08 at 5.20 tok/s on short generations and 4.72 tok/s on long ones. Not yet merged to `main`. |
 | Keel as a library | — | — | **Not yet a product.** Keel is Underkeel's internal kernel layer today; extracting it as a consumable crate is decided (workspace split first, runtime extraction second) and unbuilt. |
 
 Model families: `qwen3` (incl. MoE), `qwen2`/`qwen2.5`, `llama` 3.x, `phi3`/`phi4`,
@@ -107,15 +109,15 @@ Model families: `qwen3` (incl. MoE), `qwen2`/`qwen2.5`, `llama` 3.x, `phi3`/`phi
 see the per-platform table above). Quant formats: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0,
 F16, BF16, F32, MXFP4 (experts).
 
-Binary size, measured (v0.3.0 release assets): macOS 2,191,392 bytes;
-Windows CUDA 2,041,856 bytes; Linux 1,789,456 bytes.
-dynamically; PTX is generated as text at runtime).
+Binary size, measured (v0.4.2 release assets): macOS 3,415,248 bytes;
+Windows CUDA 2,873,344 bytes; Linux 3,100,112 bytes. The CUDA driver is loaded
+dynamically; PTX is generated as text at runtime.
 
 ---
 
 ## Install
 
-### One line (recommended) — the verified v0.3.0 binary, no build
+### One line (recommended) — the verified v0.4.2 binary, no build
 
 macOS (Apple Silicon) or Linux (x64):
 
@@ -130,7 +132,7 @@ irm https://raw.githubusercontent.com/CloudCorpRecords/underkeel/main/install.ps
 ```
 
 The script detects your OS/arch, downloads the matching binary from the
-[v0.3.0 release](https://github.com/CloudCorpRecords/underkeel/releases/tag/v0.3.0),
+[v0.4.2 release](https://github.com/CloudCorpRecords/underkeel/releases/tag/v0.4.2),
 verifies it against the release `SHA256SUMS`, and **fails closed** on any
 missing asset or checksum mismatch — nothing is installed unverified.
 macOS/Linux install to `~/.local/bin`; Windows installs to
@@ -142,18 +144,18 @@ underkeel pull phi4:mini
 underkeel run phi4:mini "The capital of France is"
 ```
 
-v0.3.0 ships binaries for macOS arm64, Windows x64 (CUDA), and Linux x64.
+v0.4.2 ships binaries for macOS arm64, Windows x64 (CUDA), and Linux x64.
 Other platforms/architectures: build from source (Developers section below).
 
 ### Other routes
 
-- **GitHub release v0.3.0** — the same binaries, downloadable by hand from
+- **GitHub release v0.4.2** — the same binaries, downloadable by hand from
   the releases page; verify against `SHA256SUMS` yourself. The notes carry
   the honest scoreboard for the shipped tree.
 - **npm (`@reneturcios/underkeel`, v0.2.0)** — published, macOS-arm64 only, and
   it ships the **v0.2.0 engine**: no gpt-oss, none of the December speed work.
-  Fine for a first look at the Studio UI; not the current engine. (The v0.3.0
-  npm publish is still pending.)
+  Fine for a first look at the Studio UI; not the current engine. (The current
+  engine, v0.4.2, is distributed via the GitHub release above.)
 
 For running the server under a supervisor once installed, the managed-service
 installers in `service/` are the proven route (see below).
@@ -172,14 +174,14 @@ cargo build --release            # produces ./target/release/underkeel (~2.1 MB)
 ./target/release/underkeel pull phi4:mini        # download a model (GGUF, from HF)
 ./target/release/underkeel list                  # see every local model, incl. LM Studio / Ollama stores
 ./target/release/underkeel run phi4:mini "The capital of France is"
-# → "The capital of France is Paris."  (measured 40.6 tok/s on an M1 Pro)
+# → "The capital of France is Paris."
 
 ./target/release/underkeel serve --port 11435 --model phi4:mini
 curl http://127.0.0.1:11435/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "phi4:mini",
   "messages": [{"role": "user", "content": "Explain in about 100 words why the sky is blue."}],
   "max_tokens": 128, "temperature": 0 }'
-# → OpenAI-shaped response; measured 45.5–46.0 tok/s generation on the M1 Pro above
+# → OpenAI-shaped response; phi4:mini generation measured at 25.3 tok/s on the M1 Pro above (2026-12-07, shipped v0.4.2 build)
 ```
 
 The server speaks three surfaces on one port: OpenAI (`/v1/models`,
@@ -225,7 +227,7 @@ the engine's speed — Xod's own router call adds latency before the answer call
 which is Xod's pipeline shape, not an engine tax). A first-class named
 **Underkeel** provider — first in Xod's picker, default on fresh installs, with
 full lifecycle supervision and picker-driven model switching — shipped in Xod
-v1.1.68 and v1.1.70 (v1.1.71 is the current release).
+v1.1.68 and v1.1.70 (v1.1.87 is the current release).
 
 ---
 
