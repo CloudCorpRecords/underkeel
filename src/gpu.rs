@@ -1880,19 +1880,22 @@ pub fn q4_tile8() -> bool {
 }
 
 pub fn q4_i8() -> bool {
-    // INT8 packed-dot Q4_0 kernel (v9). Opt-in only: activation
-    // quantization changes numerics (~0.4% per matvec, same as the CPU
-    // Q8 path), so it never becomes the default without a measured win.
+    // INT8 packed-dot Q4_0 kernel (v9). Default ON since Deck A3
+    // (the A2 full-config gate measured this configuration coherent
+    // at 4.53 tok/s on the Deck): activation quantization changes
+    // numerics (~0.4% per matvec, same trade as the CPU Q8 path).
+    // UNDERKEEL_GPU_Q4_I8=0 opts back into the f32 kernel.
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_Q4_I8").map(|v| v == "1").unwrap_or(false))
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_Q4_I8").map(|v| v != "0").unwrap_or(true))
 }
 
 pub fn q6k_i8() -> bool {
-    // INT8 packed-dot Q6_K kernel (v10) for the lm_head. Opt-in only:
-    // activation quantization changes numerics (~0.4% per matvec, same
-    // as the CPU Q8 path). UNDERKEEL_GPU_Q6K_I8=1.
+    // INT8 packed-dot Q6_K kernel (v10) for the lm_head. Default ON
+    // since Deck A3 (A2 full-config gate): activation quantization
+    // changes numerics (~0.4% per matvec, same as the CPU Q8 path).
+    // UNDERKEEL_GPU_Q6K_I8=0 opts back into the f32 kernel.
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_Q6K_I8").map(|v| v == "1").unwrap_or(false))
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_Q6K_I8").map(|v| v != "0").unwrap_or(true))
 }
 
 pub fn q4_i8_v2() -> bool {
@@ -1939,10 +1942,10 @@ pub fn argmax_enabled() -> bool {
     // so argmax(raw logits) == argmax(softcapped logits), and the
     // reduction compares the same f32 values the CPU scan would
     // (ties resolve to the LAST index, matching the max_by scan in
-    // GemmaModel::forward_greedy). Opt-in only:
-    // UNDERKEEL_GPU_ARGMAX=1.
+    // GemmaModel::forward_greedy). Default ON since Deck A3
+    // (A2 full-config gate). UNDERKEEL_GPU_ARGMAX=0 opts out.
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_ARGMAX").map(|v| v == "1").unwrap_or(false))
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_ARGMAX").map(|v| v != "0").unwrap_or(true))
 }
 
 pub fn resident_enabled() -> bool {
@@ -1953,9 +1956,10 @@ pub fn resident_enabled() -> bool {
     // layer, and the CPU does no scalar work (and no poll/readback)
     // between submits until the token ends. This removes the sync
     // pipeline starvation measured in Round 5 (GPU busy ~55%).
-    // Opt-in only: UNDERKEEL_GPU_RESIDENT=1.
+    // Default ON since Deck A3 (A2 full-config gate).
+    // UNDERKEEL_GPU_RESIDENT=0 opts out.
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_RESIDENT").map(|v| v == "1").unwrap_or(false))
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_RESIDENT").map(|v| v != "0").unwrap_or(true))
 }
 
 pub fn r7_timing() -> bool {
@@ -2015,11 +2019,12 @@ pub fn q4_i8_v4() -> bool {
 pub fn fuse_token() -> bool {
     // Whole-token submit fusion (Deck Step 9): the FFN chain
     // (gate/up -> gelu*up -> Q8 quantize -> down) runs as ONE submit.
-    // Opt-in: UNDERKEEL_GPU_FUSE_TOKEN=1. Numerics: the activation and
-    // the Q8 quantization mirror the CPU path exactly; with Q4_I8 off
-    // the chain still fuses, writing f32 activations instead.
+    // The Q8 quantization mirrors the CPU path exactly; with Q4_I8
+    // off the chain still fuses, writing f32 activations instead.
+    // Default ON since Deck A3 (A2 gates). UNDERKEEL_GPU_FUSE_TOKEN=0
+    // opts out.
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_FUSE_TOKEN").map(|v| v == "1").unwrap_or(false))
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_FUSE_TOKEN").map(|v| v != "0").unwrap_or(true))
 }
 
 pub fn fuse_enabled() -> bool {
@@ -2027,11 +2032,13 @@ pub fn fuse_enabled() -> bool {
 }
 /// Step 10: attention-chain fusion (QKV matvecs + GPU qk-norm/RoPE/
 /// V-norm + GPU-resident KV + GPU attention + o projection in ONE
-/// submit). Default OFF; the Round 1 FFN fusion is a prerequisite in
-/// the target config but not required by this flag itself.
+/// submit). Default ON since Deck A3 (opt out with
+/// UNDERKEEL_GPU_FUSE_ATTN=0); the Round 1 FFN fusion is a
+/// prerequisite in the target config but not required by this flag
+/// itself.
 pub fn attn_fuse_token() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_FUSE_ATTN").map(|v| v == "1").unwrap_or(false))
+    *ON.get_or_init(|| std::env::var("UNDERKEEL_GPU_FUSE_ATTN").map(|v| v != "0").unwrap_or(true))
 }
 
 pub fn attn_fuse_enabled() -> bool {
