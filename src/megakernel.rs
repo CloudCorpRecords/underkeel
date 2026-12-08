@@ -170,9 +170,25 @@ fn combined_inv(n: u32) -> f32 {
     return 1.0 / sqrt(ss / f32(n) + P.eps);
 }
 
-fn quantize_block(xq: u32, b: u32, vals: array<f32, 32>) {
+// Streaming quantize: values are read (or, for the act path,
+// recomputed) element by element instead of being staged in a
+// 32-wide register array passed by value. The math is unchanged
+// element for element (amax over the same values in the same
+// order; gelu_tanh_w is a pure function, so recomputation is
+// bit-identical), but the live register set of the quantize
+// phases drops from ~40 to ~12, which is what the grid-size
+// work needs from the register allocator.
+fn qval(src: u32, act: bool, i: u32) -> f32 {
+    if (act) {
+        return gelu_tanh_w(ld(SGATE + i)) * ld(SUP + i);
+    }
+    return ld(src + i);
+}
+
+fn quantize_block(xq: u32, b: u32, src: u32, act: bool) {
+    let base = b * 32u;
     var amax = 0.0;
-    for (var j = 0u; j < 32u; j++) { amax = max(amax, abs(vals[j])); }
+    for (var j = 0u; j < 32u; j++) { amax = max(amax, abs(qval(src, act, base + j))); }
     let d = amax / 127.0;
     let pw = qpw;
     atomicStore(&S[xq + pw + b], bitcast<u32>(d));
@@ -183,7 +199,7 @@ fn quantize_block(xq: u32, b: u32, vals: array<f32, 32>) {
         for (var k = 0u; k < 8u; k++) {
             var w = 0u;
             for (var j = 0u; j < 4u; j++) {
-                let q = i32(clamp(raway(vals[k * 4u + j] * id), -127.0, 127.0));
+                let q = i32(clamp(raway(qval(src, act, base + k * 4u + j) * id), -127.0, 127.0));
                 w |= u32(q & 0xff) << (8u * j);
                 if (k < 4u) { s0 += q; } else { s1 += q; }
             }
@@ -201,9 +217,7 @@ fn quantize_range(src: u32, xq: u32, n: u32) {
     qpw = nb * 8u;
     qnb = nb;
     for (var b = wg * 256u + t; b < nb; b += P.nwg * 256u) {
-        var vals: array<f32, 32>;
-        for (var j = 0u; j < 32u; j++) { vals[j] = ld(src + b * 32u + j); }
-        quantize_block(xq, b, vals);
+        quantize_block(xq, b, src, false);
     }
 }
 
@@ -212,13 +226,7 @@ fn act_range() {
     qpw = nb * 8u;
     qnb = nb;
     for (var b = wg * 256u + t; b < nb; b += P.nwg * 256u) {
-        var vals: array<f32, 32>;
-        for (var j = 0u; j < 32u; j++) {
-            let g = ld(SGATE + b * 32u + j);
-            let u = ld(SUP + b * 32u + j);
-            vals[j] = gelu_tanh_w(g) * u;
-        }
-        quantize_block(SXQA, b, vals);
+        quantize_block(SXQA, b, SGATE, true);
     }
 }
 
@@ -307,8 +315,8 @@ fn prep_sumsq(base: u32, head: u32, hd: u32, slot: u32) {
         var s0 = 0.0;
         var s1 = 0.0;
         for (var i = 0u; i < 128u; i++) { s0 += partials[i]; s1 += partials[128u + i]; }
-        atomicStore(&S[SPART + slot + wg * 2u], bitcast<u32>(s0));
-        atomicStore(&S[SPART + slot + wg * 2u + 1u], bitcast<u32>(s1));
+        atomicStore(&S[SATTNP + (slot / 16u) * 64u + wg * 2u], bitcast<u32>(s0));
+        atomicStore(&S[SATTNP + (slot / 16u) * 64u + wg * 2u + 1u], bitcast<u32>(s1));
     }
     workgroupBarrier();
 }
@@ -316,7 +324,7 @@ fn prep_apply(base: u32, wbase: u32, weighted: bool, head: u32, hd: u32, slot: u
     let hs = hd / 2u;
     let half = t >> 7u;
     let l128 = t & 127u;
-    let ss = bitcast<f32>(atomicLoad(&S[SPART + slot + wg * 2u])) + bitcast<f32>(atomicLoad(&S[SPART + slot + wg * 2u + 1u]));
+    let ss = bitcast<f32>(atomicLoad(&S[SATTNP + (slot / 16u) * 64u + wg * 2u])) + bitcast<f32>(atomicLoad(&S[SATTNP + (slot / 16u) * 64u + wg * 2u + 1u]));
     let inv = 1.0 / sqrt(ss / f32(hd) + P.eps);
     let off = base + head * hd + half * hs;
     if (weighted) {
@@ -470,18 +478,21 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         if (gbar(epoch)) { return; } epoch += 1u;
         // ---- QKV (sequential sub-phases at 16 WG) ----
         {
-            let per = qdim / P.nwg;
-            mv_body(ck, wq, SQV, SXQ1, hidden, wg * per, wg * per + per);
+            let lo = qdim * wg / P.nwg;
+            let hi = qdim * (wg + 1u) / P.nwg;
+            mv_body(ck, wq, SQV, SXQ1, hidden, lo, hi);
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         {
-            let kp = kvdim / P.nwg;
-            mv_body(ck, wk, SKC, SXQ1, hidden, wg * kp, wg * kp + kp);
+            let lo = kvdim * wg / P.nwg;
+            let hi = kvdim * (wg + 1u) / P.nwg;
+            mv_body(ck, wk, SKC, SXQ1, hidden, lo, hi);
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         if (kind == 1u) {
-            let kp = kvdim / P.nwg;
-            mv_body(ck, wv, SVC, SXQ1, hidden, wg * kp, wg * kp + kp);
+            let lo = kvdim * wg / P.nwg;
+            let hi = kvdim * (wg + 1u) / P.nwg;
+            mv_body(ck, wv, SVC, SXQ1, hidden, lo, hi);
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         if (kind == 0u) {
@@ -490,7 +501,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }
         // ---- PREP partials (head = wg) ----
         {
-            prep_sumsq(SQV, wg, hd, 0u);
+            if (wg < 16u) { prep_sumsq(SQV, wg, hd, 0u); }
             if (wg < kvh) {
                 prep_sumsq(SKC, wg, hd, 32u);
                 prep_sumsq(SVC, wg, hd, 48u);
@@ -498,7 +509,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         {
-            prep_apply(SQV, NB + 15360u, true, wg, hd, 0u);
+            if (wg < 16u) { prep_apply(SQV, NB + 15360u, true, wg, hd, 0u); }
             if (wg < kvh) {
                 prep_apply(SKC, NB + 15872u, true, wg, hd, 32u);
                 prep_apply(SVC, 0u, false, wg, hd, 48u);
@@ -506,7 +517,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         {
-            rope_full(SQV, wg, hd, freqoff);
+            if (wg < 16u) { rope_full(SQV, wg, hd, freqoff); }
             if (wg < kvh) {
                 rope_full(SKC, wg, hd, freqoff);
                 let kslot = SKRING + kring + (P.pos % P.cap) * kvdim + wg * hd;
@@ -517,7 +528,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         // ---- ATTN chunked online softmax (head = wg) ----
-        {
+        if (wg < 16u) {
             let npos = P.pos + 1u;
             let head = wg;
             let kb = (head / group) * hd;
@@ -656,15 +667,16 @@ fn main_head(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id
         let hck = atomicLoad(&S[SHEAD]);
         let hwoff = atomicLoad(&S[SHEAD + 1u]);
         let vocab = atomicLoad(&S[SHEAD + 2u]);
-        let per = vocab / P.nwg;
-        q6k_mv(hck, hwoff, wg * per, wg * per + per);
+        let lo = vocab * wg / P.nwg;
+        let hi = vocab * (wg + 1u) / P.nwg;
+        q6k_mv(hck, hwoff, lo, hi);
     }
     if (gbar(epoch)) { return; } epoch += 1u;
     // ---- ARGMAX (last-wins, matching forward_greedy max_by) ----
     {
         let vocab = atomicLoad(&S[SHEAD + 2u]);
-        let per = vocab / P.nwg;
-        let base = wg * per;
+        let base = vocab * wg / P.nwg;
+        let per = vocab * (wg + 1u) / P.nwg - base;
         var bv = -1e30;
         var bi = 0u;
         for (var i = t; i < per; i += 256u) {
@@ -1199,7 +1211,16 @@ impl MegaSession {
             params_buf,
             segments,
             head_chunk,
-            nwg: 16,
+            // Round 3 (2026-12-08): 24 workgroups. The
+            // streaming-quantize register diet dropped the
+            // loop shader's ACO allocation class enough that
+            // a 24-WG grid (96 waves) is fully co-resident;
+            // at the old class 16 WG was the ceiling and 32
+            // still is out of reach (needs the <=64 class).
+            // Proven on the gate vehicle: spinout=0 at the
+            // production spin limit, taps in the established
+            // noise class, ~15% faster than 16 WG.
+            nwg: 24,
             history: Vec::new(),
             spinout_retries: 0,
         })

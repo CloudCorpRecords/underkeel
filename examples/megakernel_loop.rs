@@ -118,9 +118,25 @@ fn combined_inv(n: u32) -> f32 {
     return 1.0 / sqrt(ss / f32(n) + P.eps);
 }
 
-fn quantize_block(xq: u32, b: u32, vals: array<f32, 32>) {
+// Streaming quantize: values are read (or, for the act path,
+// recomputed) element by element instead of being staged in a
+// 32-wide register array passed by value. The math is unchanged
+// element for element (amax over the same values in the same
+// order; gelu_tanh_w is a pure function, so recomputation is
+// bit-identical), but the live register set of the quantize
+// phases drops from ~40 to ~12, which is what the grid-size
+// work needs from the register allocator.
+fn qval(src: u32, act: bool, i: u32) -> f32 {
+    if (act) {
+        return gelu_tanh_w(ld(SGATE + i)) * ld(SUP + i);
+    }
+    return ld(src + i);
+}
+
+fn quantize_block(xq: u32, b: u32, src: u32, act: bool) {
+    let base = b * 32u;
     var amax = 0.0;
-    for (var j = 0u; j < 32u; j++) { amax = max(amax, abs(vals[j])); }
+    for (var j = 0u; j < 32u; j++) { amax = max(amax, abs(qval(src, act, base + j))); }
     let d = amax / 127.0;
     let pw = qpw;
     atomicStore(&S[xq + pw + b], bitcast<u32>(d));
@@ -131,7 +147,7 @@ fn quantize_block(xq: u32, b: u32, vals: array<f32, 32>) {
         for (var k = 0u; k < 8u; k++) {
             var w = 0u;
             for (var j = 0u; j < 4u; j++) {
-                let q = i32(clamp(raway(vals[k * 4u + j] * id), -127.0, 127.0));
+                let q = i32(clamp(raway(qval(src, act, base + k * 4u + j) * id), -127.0, 127.0));
                 w |= u32(q & 0xff) << (8u * j);
                 if (k < 4u) { s0 += q; } else { s1 += q; }
             }
@@ -149,9 +165,7 @@ fn quantize_range(src: u32, xq: u32, n: u32) {
     qpw = nb * 8u;
     qnb = nb;
     for (var b = wg * 256u + t; b < nb; b += P.nwg * 256u) {
-        var vals: array<f32, 32>;
-        for (var j = 0u; j < 32u; j++) { vals[j] = ld(src + b * 32u + j); }
-        quantize_block(xq, b, vals);
+        quantize_block(xq, b, src, false);
     }
 }
 
@@ -160,13 +174,7 @@ fn act_range() {
     qpw = nb * 8u;
     qnb = nb;
     for (var b = wg * 256u + t; b < nb; b += P.nwg * 256u) {
-        var vals: array<f32, 32>;
-        for (var j = 0u; j < 32u; j++) {
-            let g = ld(SGATE + b * 32u + j);
-            let u = ld(SUP + b * 32u + j);
-            vals[j] = gelu_tanh_w(g) * u;
-        }
-        quantize_block(SXQA, b, vals);
+        quantize_block(SXQA, b, SGATE, true);
     }
 }
 
@@ -255,8 +263,8 @@ fn prep_sumsq(base: u32, head: u32, hd: u32, slot: u32) {
         var s0 = 0.0;
         var s1 = 0.0;
         for (var i = 0u; i < 128u; i++) { s0 += partials[i]; s1 += partials[128u + i]; }
-        atomicStore(&S[SPART + slot + wg * 2u], bitcast<u32>(s0));
-        atomicStore(&S[SPART + slot + wg * 2u + 1u], bitcast<u32>(s1));
+        atomicStore(&S[SATTNP + (slot / 16u) * 64u + wg * 2u], bitcast<u32>(s0));
+        atomicStore(&S[SATTNP + (slot / 16u) * 64u + wg * 2u + 1u], bitcast<u32>(s1));
     }
     workgroupBarrier();
 }
@@ -264,7 +272,7 @@ fn prep_apply(base: u32, wbase: u32, weighted: bool, head: u32, hd: u32, slot: u
     let hs = hd / 2u;
     let half = t >> 7u;
     let l128 = t & 127u;
-    let ss = bitcast<f32>(atomicLoad(&S[SPART + slot + wg * 2u])) + bitcast<f32>(atomicLoad(&S[SPART + slot + wg * 2u + 1u]));
+    let ss = bitcast<f32>(atomicLoad(&S[SATTNP + (slot / 16u) * 64u + wg * 2u])) + bitcast<f32>(atomicLoad(&S[SATTNP + (slot / 16u) * 64u + wg * 2u + 1u]));
     let inv = 1.0 / sqrt(ss / f32(hd) + P.eps);
     let off = base + head * hd + half * hs;
     if (weighted) {
@@ -418,18 +426,21 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         if (gbar(epoch)) { return; } epoch += 1u;
         // ---- QKV (sequential sub-phases at 16 WG) ----
         {
-            let per = qdim / P.nwg;
-            mv_body(ck, wq, SQV, SXQ1, hidden, wg * per, wg * per + per);
+            let lo = qdim * wg / P.nwg;
+            let hi = qdim * (wg + 1u) / P.nwg;
+            mv_body(ck, wq, SQV, SXQ1, hidden, lo, hi);
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         {
-            let kp = kvdim / P.nwg;
-            mv_body(ck, wk, SKC, SXQ1, hidden, wg * kp, wg * kp + kp);
+            let lo = kvdim * wg / P.nwg;
+            let hi = kvdim * (wg + 1u) / P.nwg;
+            mv_body(ck, wk, SKC, SXQ1, hidden, lo, hi);
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         if (kind == 1u) {
-            let kp = kvdim / P.nwg;
-            mv_body(ck, wv, SVC, SXQ1, hidden, wg * kp, wg * kp + kp);
+            let lo = kvdim * wg / P.nwg;
+            let hi = kvdim * (wg + 1u) / P.nwg;
+            mv_body(ck, wv, SVC, SXQ1, hidden, lo, hi);
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         if (kind == 0u) {
@@ -438,7 +449,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }
         // ---- PREP partials (head = wg) ----
         {
-            prep_sumsq(SQV, wg, hd, 0u);
+            if (wg < 16u) { prep_sumsq(SQV, wg, hd, 0u); }
             if (wg < kvh) {
                 prep_sumsq(SKC, wg, hd, 32u);
                 prep_sumsq(SVC, wg, hd, 48u);
@@ -446,7 +457,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         {
-            prep_apply(SQV, NB + 15360u, true, wg, hd, 0u);
+            if (wg < 16u) { prep_apply(SQV, NB + 15360u, true, wg, hd, 0u); }
             if (wg < kvh) {
                 prep_apply(SKC, NB + 15872u, true, wg, hd, 32u);
                 prep_apply(SVC, 0u, false, wg, hd, 48u);
@@ -454,7 +465,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         {
-            rope_full(SQV, wg, hd, freqoff);
+            if (wg < 16u) { rope_full(SQV, wg, hd, freqoff); }
             if (wg < kvh) {
                 rope_full(SKC, wg, hd, freqoff);
                 let kslot = SKRING + kring + (P.pos % P.cap) * kvdim + wg * hd;
@@ -465,7 +476,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }
         if (gbar(epoch)) { return; } epoch += 1u;
         // ---- ATTN chunked online softmax (head = wg) ----
-        {
+        if (wg < 16u) {
             let npos = P.pos + 1u;
             let head = wg;
             let kb = (head / group) * hd;
@@ -604,15 +615,16 @@ fn main_head(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id
         let hck = atomicLoad(&S[SHEAD]);
         let hwoff = atomicLoad(&S[SHEAD + 1u]);
         let vocab = atomicLoad(&S[SHEAD + 2u]);
-        let per = vocab / P.nwg;
-        q6k_mv(hck, hwoff, wg * per, wg * per + per);
+        let lo = vocab * wg / P.nwg;
+        let hi = vocab * (wg + 1u) / P.nwg;
+        q6k_mv(hck, hwoff, lo, hi);
     }
     if (gbar(epoch)) { return; } epoch += 1u;
     // ---- ARGMAX (last-wins, matching forward_greedy max_by) ----
     {
         let vocab = atomicLoad(&S[SHEAD + 2u]);
-        let per = vocab / P.nwg;
-        let base = wg * per;
+        let base = vocab * wg / P.nwg;
+        let per = vocab * (wg + 1u) / P.nwg - base;
         var bv = -1e30;
         var bi = 0u;
         for (var i = t; i < per; i += 256u) {
@@ -1005,6 +1017,7 @@ struct Loop {
     pipe_head: wgpu::ComputePipeline,
     segments: Vec<(u32, u32, u32)>, // (chunk, l0, l1)
     nwg: u32,
+    spinlim: u32,
     seg_epochs: Vec<u32>,
     head_chunk: u32,
 }
@@ -1064,6 +1077,16 @@ fn build_loop(m: &GemmaModel, x_in: &[f32], dump: Option<&RefDump>) -> Loop {
     let mut cur_len = 0usize;
     let mut ltab_entries: Vec<[u32; 16]> = Vec::new();
     let mut kinds: Vec<bool> = Vec::new();
+    // MEGA_SUBSET probe vehicle (timing only, round 3): upload
+    // only the first S layers' weights; layers >= S reuse donor
+    // layer (l % S) chunk offsets in their LTAB entries while
+    // keeping their own geometry (hd/kvh/kvdim/kind/rings), so
+    // the kernel streams the full per-token byte volume and runs
+    // the full barrier pattern at a fraction of the memory. The
+    // math for layers >= S is meaningless (wrong weights); the
+    // timing and the CTRL/barrier evidence are real.
+    let subset: usize = std::env::var("MEGA_SUBSET").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut donors: Vec<[u32; 8]> = Vec::new();
     let mut kring_off = 0u32;
     let mut vring_off = 0u32;
     for l in 0..48usize {
@@ -1094,25 +1117,34 @@ fn build_loop(m: &GemmaModel, x_in: &[f32], dump: Option<&RefDump>) -> Loop {
             v.push(p("ffn_up.weight"));
             v
         };
-        let layer_bytes: usize = names.iter().map(|n| m.tensor_bytes(n).len()).sum();
-        assert!(layer_bytes < CHUNK_CAP, "single layer exceeds chunk cap");
-        if !cur_names.is_empty() && cur_len + layer_bytes > CHUNK_CAP {
-            chunk_names.push(std::mem::take(&mut cur_names));
-            cur_len = 0;
-        }
-        let ck = chunk_names.len() as u32;
-        let mut offs: Vec<u32> = Vec::new();
-        for n in &names {
-            offs.push((cur_len / 4) as u32);
-            cur_len += m.tensor_bytes(n).len();
-            cur_names.push(n.clone());
-        }
         // offs order: q, k, [v], o, down, gate, up
-        let (wq, wk) = (offs[0], offs[1]);
-        let (wv, wo, wd, wg_, wu) = if swa {
-            (offs[2], offs[3], offs[4], offs[5], offs[6])
+        let (ck, wq, wk, wv, wo, wd, wg_, wu) = if subset > 0 && l >= subset {
+            let d = donors[l % subset];
+            (d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7])
         } else {
-            (wk, offs[2], offs[3], offs[4], offs[5])
+            let layer_bytes: usize = names.iter().map(|n| m.tensor_bytes(n).len()).sum();
+            assert!(layer_bytes < CHUNK_CAP, "single layer exceeds chunk cap");
+            if !cur_names.is_empty() && cur_len + layer_bytes > CHUNK_CAP {
+                chunk_names.push(std::mem::take(&mut cur_names));
+                cur_len = 0;
+            }
+            let ck = chunk_names.len() as u32;
+            let mut offs: Vec<u32> = Vec::new();
+            for n in &names {
+                offs.push((cur_len / 4) as u32);
+                cur_len += m.tensor_bytes(n).len();
+                cur_names.push(n.clone());
+            }
+            let (wq, wk) = (offs[0], offs[1]);
+            let (wv, wo, wd, wg_, wu) = if swa {
+                (offs[2], offs[3], offs[4], offs[5], offs[6])
+            } else {
+                (wk, offs[2], offs[3], offs[4], offs[5])
+            };
+            if subset > 0 {
+                donors.push([ck, wq, wk, wv, wo, wd, wg_, wu]);
+            }
+            (ck, wq, wk, wv, wo, wd, wg_, wu)
         };
         kinds.push(swa);
         ltab_entries.push([
@@ -1252,14 +1284,14 @@ fn build_loop(m: &GemmaModel, x_in: &[f32], dump: Option<&RefDump>) -> Loop {
     }
     println!("segments: {:?}", segments);
     let head_chunk = img[SHEAD as usize];
-    Loop { g, pipe, pipe_head, bgs, state, params_buf, image: img, pos: 0, segments, seg_epochs, head_chunk, nwg: 16 }
+    Loop { g, pipe, pipe_head, bgs, state, params_buf, image: img, pos: 0, segments, seg_epochs, head_chunk, nwg: 16, spinlim: 2_000_000 }
 }
 impl Loop {
     fn set_pos(&mut self, pos: usize) {
         self.pos = pos;
     }
     fn set_run(&self, l0: u32, l1: u32, do_head: u32) {
-        self.set_run_dbg(l0, l1, do_head, 2_000_000);
+        self.set_run_dbg(l0, l1, do_head, self.spinlim);
     }
     fn set_run_dbg(&self, l0: u32, l1: u32, do_head: u32, spinlim: u32) {
         self.set_run_ph(l0, l1, do_head, spinlim, u32::MAX);
@@ -1355,6 +1387,9 @@ fn run_gate(pos: usize) {
     println!("epochs total = {epochs}");
     let mut lp = build_loop(&m, &d.x_test, Some(&d));
     drop(m);
+    if let Ok(v) = std::env::var("MEGA_NWG") { lp.nwg = v.parse().unwrap_or(16); }
+    if let Ok(v) = std::env::var("MEGA_SPINLIM") { lp.spinlim = v.parse().unwrap_or(2_000_000); }
+    println!("probe config: nwg={} spinlim={}", lp.nwg, lp.spinlim);
     lp.set_pos(pos);
     let t = lp.run_from_image(true).expect("loop dispatch HOST_TIMEOUT/device lost");
     println!("loop token wall (all segments): {:.3} ms", t.as_secs_f64() * 1e3);
@@ -1424,6 +1459,9 @@ fn run_gen(prompt: &str, max_new: usize) {
     let mut ids = tok.encode(&text, false, true);
     println!("prompt tokens: {} -> {:?}", ids.len(), &ids);
     let mut lp = build_loop(&m, &vec![0.0; 3840], None);
+    if let Ok(v) = std::env::var("MEGA_NWG") { lp.nwg = v.parse().unwrap_or(16); }
+    if let Ok(v) = std::env::var("MEGA_SPINLIM") { lp.spinlim = v.parse().unwrap_or(2_000_000); }
+    println!("probe config: nwg={} spinlim={}", lp.nwg, lp.spinlim);
     let scale = (3840f32).sqrt();
     let mut generated: Vec<u32> = Vec::new();
     let mut walls: Vec<f64> = Vec::new();
