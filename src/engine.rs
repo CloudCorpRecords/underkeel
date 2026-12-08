@@ -103,7 +103,13 @@ impl UnderkeelEngine {
                 Err(msg) => std::io::Error::new(std::io::ErrorKind::InvalidData, msg),
             });
         }
-        if arch != "gemma4" {
+        // Step 1 (per-layer dials): UNDERKEEL_SHARED_GEMMA4=1 routes
+        // gemma4 through the shared GgufLlm driver instead of the
+        // private Gemma engine, to prove the shared config now
+        // describes it. Default routing is unchanged.
+        let force_shared_gemma4 = arch == "gemma4"
+            && std::env::var("UNDERKEEL_SHARED_GEMMA4").map(|v| v == "1").unwrap_or(false);
+        if arch != "gemma4" || force_shared_gemma4 {
             let has_attn = hdr.tensor("blk.0.attn_q.weight").is_some()
                 || hdr.tensor("blk.0.attn_qkv.weight").is_some();
             let has_dense_ffn = hdr.tensor("blk.0.ffn_down.weight").is_some()
@@ -137,7 +143,7 @@ impl UnderkeelEngine {
 
         let tokenizer = Tokenizer::from_gguf(p)?;
         let max_ctx = max_ctx.max(256);
-        let (backend, weight_bytes, actual_kv_fmt) = if arch == "gemma4" {
+        let (backend, weight_bytes, actual_kv_fmt) = if arch == "gemma4" && !force_shared_gemma4 {
             // Ensure CORE Metal defaults are enabled for Gemma-4.
             let m = GemmaModel::load(p.to_str().unwrap_or(""));
             let cache = GemmaCache::with_max_ctx(m.cfg.layers, max_ctx);

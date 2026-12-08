@@ -17,7 +17,7 @@
 //! - Lossless draft-model speculative decoding (`generate_spec_draft`, target + draft)
 
 use crate::core::{align256, Act, Fmt, Graph, KvFmt, KvState, Op, Prologue, Runtime, TensorRef};
-use crate::gguf::{parse_typed, parse_vocab, TensorInfo, TypedHeader};
+use crate::gguf::{parse_typed, parse_vocab, TensorInfo, TypedHeader, Value};
 use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
@@ -205,6 +205,22 @@ pub struct LlmConfig {
     pub attn_scale: f32,
     pub final_logit_softcap: f32,
     pub sliding_window: usize,
+    /// Per-layer KV head counts (dial #1, attention sharing, turned per
+    /// layer). Empty = uniform: every layer uses `kvh`. When non-empty it
+    /// holds exactly `layers` entries and `kvh_at` is authoritative.
+    pub kvh_layers: Vec<usize>,
+    /// Per-layer attention head dimension. Empty = uniform (`hd`).
+    /// Gemma 4's sliding layers use a narrower head than its global ones.
+    pub hd_layers: Vec<usize>,
+    /// Per-layer sliding-window size in tokens, 0 = full attention
+    /// (dial #2 turned per layer). Empty = legacy arch-level behavior:
+    /// the uniform `sliding_window` plus the gemma2/gemma3/gpt-oss
+    /// layer patterns coded in the graph builder.
+    pub win_layers: Vec<usize>,
+    /// Weightless per-head RMSNorm applied to V before the KV append
+    /// (llama.cpp's Gemma 4 graph does this in every layer; every other
+    /// family stores raw V).
+    pub v_norm: bool,
     pub is_geglu: bool,
     pub tied_embd: bool,
     pub has_qk_norm: bool,
@@ -212,6 +228,66 @@ pub struct LlmConfig {
     pub bos_id: Option<u32>,
     pub eos_id: Option<u32>,
     pub weight_bytes: u64,
+}
+
+impl LlmConfig {
+    /// KV head count for layer `l` (the per-layer dial when present,
+    /// the uniform value otherwise).
+    pub fn kvh_at(&self, l: usize) -> usize {
+        self.kvh_layers.get(l).copied().unwrap_or(self.kvh)
+    }
+
+    /// Attention head dimension for layer `l`.
+    pub fn hd_at(&self, l: usize) -> usize {
+        self.hd_layers.get(l).copied().unwrap_or(self.hd)
+    }
+
+    /// Q row width (all heads) for layer `l`.
+    pub fn q_dim_at(&self, l: usize) -> usize {
+        self.heads * self.hd_at(l)
+    }
+
+    /// KV row width (one position, K or V) for layer `l`.
+    pub fn kv_dim_at(&self, l: usize) -> usize {
+        self.kvh_at(l) * self.hd_at(l)
+    }
+
+    /// True when any dial is turned per layer. Every family before
+    /// Gemma 4 leaves all three vectors empty, so this is false and
+    /// every per-layer lookup reduces to the historical uniform value.
+    pub fn has_per_layer(&self) -> bool {
+        !self.kvh_layers.is_empty() || !self.hd_layers.is_empty() || !self.win_layers.is_empty()
+    }
+
+    /// Widest Q row across layers (shared activation slots are sized
+    /// by the widest layer; each op carries its own exact dims).
+    pub fn q_dim_max(&self) -> usize {
+        (0..self.layers).map(|l| self.q_dim_at(l)).max().unwrap_or(self.heads * self.hd)
+    }
+
+    /// Widest KV row across layers.
+    pub fn kv_dim_max(&self) -> usize {
+        (0..self.layers).map(|l| self.kv_dim_at(l)).max().unwrap_or(self.kvh * self.hd)
+    }
+
+    /// True when the model has sliding-window layers described by
+    /// `win_layers` (drives the local RoPE table).
+    pub fn has_local_layers(&self) -> bool {
+        self.win_layers.iter().any(|&w| w > 0)
+    }
+
+    /// Head dimension of the sliding-window layers. Every family that
+    /// turns the window dial per layer uses one local head dim; when
+    /// `win_layers` is empty this is just the uniform `hd`.
+    pub fn hd_local(&self) -> usize {
+        if self.win_layers.is_empty() {
+            return self.hd;
+        }
+        (0..self.layers)
+            .find(|&l| self.win_layers[l] > 0)
+            .map(|l| self.hd_at(l))
+            .unwrap_or(self.hd)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -655,12 +731,31 @@ fn parse_config(hdr: &TypedHeader) -> LlmConfig {
     let hidden = u("embedding_length").expect("missing embedding_length");
     let ff = u("feed_forward_length").expect("missing feed_forward_length");
     let heads = u("attention.head_count").expect("missing attention.head_count");
-    let kvh = u("attention.head_count_kv").unwrap_or(heads);
+    // Dial #1 (attention sharing) can be stored PER LAYER: Gemma 4 ships
+    // `attention.head_count_kv` as an array (its global layers drop to
+    // fewer KV heads than its sliding layers). Read the array form into
+    // `kvh_layers`; the scalar form remains the uniform fallback, and
+    // the uniform `kvh` keeps the widest layer's value for slot sizing.
+    let kvh_layers: Vec<usize> = match hdr.get(&format!("{arch}.attention.head_count_kv")) {
+        Some(Value::ArrU32(a)) if a.len() == layers => a.iter().map(|&v| v as usize).collect(),
+        Some(Value::ArrI32(a)) if a.len() == layers => a.iter().map(|&v| v as usize).collect(),
+        Some(Value::ArrI64(a)) if a.len() == layers => a.iter().map(|&v| v as usize).collect(),
+        Some(Value::ArrU64(a)) if a.len() == layers => a.iter().map(|&v| v as usize).collect(),
+        _ => Vec::new(),
+    };
+    let kvh = if kvh_layers.is_empty() {
+        u("attention.head_count_kv").unwrap_or(heads)
+    } else {
+        kvh_layers.iter().copied().max().unwrap_or(heads)
+    };
     let hd = u("attention.key_length").unwrap_or(hidden / heads);
     let eps = f("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32;
-    let is_gemma = matches!(arch.as_str(), "gemma" | "gemma2" | "gemma3");
+    let is_gemma = matches!(arch.as_str(), "gemma" | "gemma2" | "gemma3" | "gemma4");
     let rope_base = f("rope.freq_base").unwrap_or(if arch == "gemma3" { 1_000_000.0 } else { 10000.0 });
-    let rope_base_local = f("rope.freq_base_local").unwrap_or(10000.0);
+    // Gemma 4 names its local (sliding-layer) RoPE base `freq_base_swa`.
+    let rope_base_local = f("rope.freq_base_local")
+        .or_else(|| f("rope.freq_base_swa"))
+        .unwrap_or(10000.0);
     let rope_scaling_type = hdr
         .get(&format!("{arch}.rope.scaling.type"))
         .and_then(|v| v.as_str())
@@ -672,7 +767,11 @@ fn parse_config(hdr: &TypedHeader) -> LlmConfig {
     };
     let rope_dim = u("rope.dimension_count").unwrap_or(hd);
     let embed_scale = if is_gemma { (hidden as f32).sqrt() } else { 1.0 };
-    let attn_scale = if arch == "gemma2" || arch == "gemma3" {
+    let attn_scale = if arch == "gemma4" {
+        // llama.cpp's Gemma 4 graph sets f_attention_scale = 1.0: the
+        // per-head QK-norm bounds the logits, so there is no 1/sqrt(hd).
+        1.0
+    } else if arch == "gemma2" || arch == "gemma3" {
         if let Some(q_pre) = f("attention.query_pre_attn_scalar") {
             1.0f32 / (q_pre as f32).sqrt()
         } else {
@@ -683,6 +782,26 @@ fn parse_config(hdr: &TypedHeader) -> LlmConfig {
     };
     let final_logit_softcap = f("final_logit_softcapping").unwrap_or(0.0) as f32;
     let sliding_window = u("attention.sliding_window").unwrap_or(0);
+    // Dial #2 (attention window) per layer: Gemma 4 ships
+    // `attention.sliding_window_pattern` as a bool array (true = the
+    // layer only attends to the last `sliding_window` positions).
+    let win_layers: Vec<usize> = match hdr.get(&format!("{arch}.attention.sliding_window_pattern")) {
+        Some(Value::ArrBool(a)) if a.len() == layers => a
+            .iter()
+            .map(|&swa| if swa { sliding_window } else { 0 })
+            .collect(),
+        _ => Vec::new(),
+    };
+    // Per-layer head dimension: Gemma 4's sliding layers use a narrower
+    // head (`attention.key_length_swa`) than its global layers (`hd`).
+    let hd_layers: Vec<usize> = match u("attention.key_length_swa") {
+        Some(hd_swa) if !win_layers.is_empty() => (0..layers)
+            .map(|l| if win_layers[l] > 0 { hd_swa } else { hd })
+            .collect(),
+        _ => Vec::new(),
+    };
+    // Gemma 4 applies a weightless per-head RMSNorm to V in every layer.
+    let v_norm = arch == "gemma4";
     let emb = hdr.tensor("token_embd.weight").expect("missing token_embd.weight");
     let vocab = emb.dims[1] as usize;
     let tied_embd = hdr.tensor("output.weight").is_none();
@@ -710,6 +829,10 @@ fn parse_config(hdr: &TypedHeader) -> LlmConfig {
         attn_scale,
         final_logit_softcap,
         sliding_window,
+        kvh_layers,
+        hd_layers,
+        win_layers,
+        v_norm,
         is_geglu: is_gemma,
         tied_embd,
         has_qk_norm,
@@ -883,10 +1006,11 @@ impl GgufLlm {
             add_t(&mut weight_bytes, "output.weight");
         }
         add_t(&mut weight_bytes, "output_norm.weight");
-        // Precomputed RoPE inv-frequency tables [hd/2] f32 (global + optional local for Gemma-3).
+        // Precomputed RoPE inv-frequency tables [hd/2] f32 (global + optional local for Gemma-3
+        // and for per-layer-window models, whose local layers rotate over their own head dim).
         weight_bytes = align256(weight_bytes) + ((cfg.hd / 2) * 4) as u64;
-        if cfg.arch == "gemma3" {
-            weight_bytes = align256(weight_bytes) + ((cfg.hd / 2) * 4) as u64;
+        if cfg.arch == "gemma3" || cfg.has_local_layers() {
+            weight_bytes = align256(weight_bytes) + ((cfg.hd_local() / 2) * 4) as u64;
         }
         for l in 0..cfg.layers {
             add_t(&mut weight_bytes, &format!("blk.{l}.attn_norm.weight"));
@@ -898,7 +1022,11 @@ impl GgufLlm {
             } else {
                 add_t(&mut weight_bytes, &format!("blk.{l}.attn_q.weight"));
                 add_t(&mut weight_bytes, &format!("blk.{l}.attn_k.weight"));
-                add_t(&mut weight_bytes, &format!("blk.{l}.attn_v.weight"));
+                // Gemma 4's global layers ship no attn_v tensor (V reuses
+                // the raw K projection); size it only when it exists.
+                if hdr.tensor(&format!("blk.{l}.attn_v.weight")).is_some() {
+                    add_t(&mut weight_bytes, &format!("blk.{l}.attn_v.weight"));
+                }
                 for sfx in ["attn_q.bias", "attn_k.bias", "attn_v.bias"] {
                     let nm = format!("blk.{l}.{sfx}");
                     if hdr.tensor(&nm).is_some() {
@@ -954,8 +1082,12 @@ impl GgufLlm {
         weight_bytes = align256(weight_bytes) + 4096;
         cfg.weight_bytes = weight_bytes;
 
-        let q_dim = cfg.heads * cfg.hd;
-        let kv_dim = cfg.kvh * cfg.hd;
+        // Activation slots are shared by all layers, so they are sized by
+        // the widest layer; each op in the graph carries its own exact
+        // per-layer dims. For uniform models these are the historical
+        // `heads * hd` / `kvh * hd`.
+        let q_dim = cfg.q_dim_max();
+        let kv_dim = cfg.kv_dim_max();
         let slot_sz = |elems: usize| -> u64 { align256((MAX_BATCH * elems * 4) as u64) };
         let logits_sz = align256((MAX_SPEC_BATCH * cfg.vocab * 4) as u64);
         let mut act_bytes = slot_sz(cfg.hidden) * 3
@@ -1090,11 +1222,15 @@ impl GgufLlm {
             .or_else(|| hdr.tensor("rope_factors_short.weight"))
             .map(|t| read_tensor_f32(bytes, hdr.data_start, t));
         let hf = cfg.hd / 2;
-        let rope_hf = (cfg.rope_dim / 2).min(hf);
-        let build_rope_table = |base_freq: f64, linear_scale: f64, factors: Option<&[f32]>| -> Vec<f32> {
-            let mut v = vec![0f32; hf];
+        // `dim` is the rotation width the exponents are computed over and
+        // `table_hf` the number of stored pairs; the global table passes
+        // (rope_dim, hd/2) exactly as before, the local table passes its
+        // own layer class's head dim.
+        let build_rope_table = |base_freq: f64, linear_scale: f64, factors: Option<&[f32]>, dim: usize, table_hf: usize| -> Vec<f32> {
+            let mut v = vec![0f32; table_hf];
+            let rope_hf = (dim / 2).min(table_hf);
             for i in 0..rope_hf {
-                let base = base_freq.powf(-2.0 * (i as f64) / (cfg.rope_dim as f64));
+                let base = base_freq.powf(-2.0 * (i as f64) / (dim as f64));
                 let fac = factors.and_then(|f| f.get(i).copied()).unwrap_or(1.0) as f64 * linear_scale;
                 v[i] = (base / fac) as f32;
             }
@@ -1140,19 +1276,28 @@ impl GgufLlm {
             let start = corr_dim(beta_fast).floor();
             let end = corr_dim(beta_slow).ceil();
             let mut v = vec![0f32; hf];
-            for i in 0..rope_hf {
+            for i in 0..(cfg.rope_dim / 2).min(hf) {
                 let freq = cfg.rope_base.powf(-2.0 * (i as f64) / d);
                 let ramp = 1.0 - ((i as f64 - start) / (end - start)).clamp(0.0, 1.0);
                 v[i] = (freq * (ramp + (1.0 - ramp) / factor)) as f32;
             }
             v
         } else {
-            build_rope_table(cfg.rope_base, cfg.rope_scale_global, rope_factors.as_deref())
+            build_rope_table(cfg.rope_base, cfg.rope_scale_global, rope_factors.as_deref(), cfg.rope_dim, hf)
         };
         let fr_ref = rt.stage(f32_as_bytes(&fr_vec), Fmt::F32, 1, hf as u64);
-        let fr_local_ref = if cfg.arch == "gemma3" {
-            let v_loc = build_rope_table(cfg.rope_base_local, 1.0, None);
-            Some(rt.stage(f32_as_bytes(&v_loc), Fmt::F32, 1, hf as u64))
+        let fr_local_ref = if cfg.arch == "gemma3" || cfg.has_local_layers() {
+            // Local layers rotate with their own base AND their own head
+            // dim (Gemma 4: 1e4 over hd 256, vs 1e6 over hd 512 globally).
+            // Gemma 3's local layers share the global head dim and its
+            // rope_dim, so for it this reproduces the historical table.
+            let (dim_loc, hf_loc) = if cfg.win_layers.is_empty() {
+                (cfg.rope_dim, hf)
+            } else {
+                (cfg.hd_local(), cfg.hd_local() / 2)
+            };
+            let v_loc = build_rope_table(cfg.rope_base_local, 1.0, None, dim_loc, hf_loc);
+            Some(rt.stage(f32_as_bytes(&v_loc), Fmt::F32, 1, hf_loc as u64))
         } else {
             None
         };
@@ -1234,81 +1379,123 @@ impl GgufLlm {
             cfg.attn_scale
         };
         for l in 0..cfg.layers {
+            // This layer's dial values: the uniform globals for every
+            // family that does not turn dials per layer, the exact
+            // per-layer values for the ones that do (Gemma 4).
+            let q_dim_l = cfg.q_dim_at(l);
+            let kv_dim_l = cfg.kv_dim_at(l);
+            let hd_l = cfg.hd_at(l);
+            let kvh_l = cfg.kvh_at(l);
             let nm_qkv = format!("blk.{l}.attn_qkv.weight");
             let (bq_l, bk_l, bv_l) = if hdr.tensor(&nm_qkv).is_some() {
                 // Fused QKV weight (Phi-3 / Phi-3.5 / Phi-4 / Phi-4-mini)
                 let wqkv = stage_mat(&mut rt, &nm_qkv);
-                ops.push(Op::Matvec { w: wqkv, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim + 2 * kv_dim, pro: Prologue::None, cap: 0.0 });
+                ops.push(Op::Matvec { w: wqkv, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim_l + 2 * kv_dim_l, pro: Prologue::None, cap: 0.0 });
                 let nm_qkv_b = format!("blk.{l}.attn_qkv.bias");
                 if hdr.tensor(&nm_qkv_b).is_some() {
                     let bqkv_b = stage_vec(&mut rt, &nm_qkv_b);
-                    ops.push(Op::AddBias { v: bqkv, b: bqkv_b, n: q_dim + 2 * kv_dim });
+                    ops.push(Op::AddBias { v: bqkv, b: bqkv_b, n: q_dim_l + 2 * kv_dim_l });
                 }
-                (bqkv, bqkv + (q_dim * 4) as u64, bqkv + ((q_dim + kv_dim) * 4) as u64)
+                (bqkv, bqkv + (q_dim_l * 4) as u64, bqkv + ((q_dim_l + kv_dim_l) * 4) as u64)
             } else {
                 let nm_q = format!("blk.{l}.attn_q.weight");
                 let nm_k = format!("blk.{l}.attn_k.weight");
                 let nm_v = format!("blk.{l}.attn_v.weight");
                 let dt_q = hdr.tensor(&nm_q).unwrap().dtype;
                 let dt_k = hdr.tensor(&nm_k).unwrap().dtype;
-                let dt_v = hdr.tensor(&nm_v).unwrap().dtype;
+                // Gemma 4's global layers have no attn_v tensor at all:
+                // their V is the raw K projection (handled below).
+                let has_v = hdr.tensor(&nm_v).is_some();
+                let dt_v = if has_v { hdr.tensor(&nm_v).unwrap().dtype } else { dt_q };
                 let has_q_b = hdr.tensor(&format!("blk.{l}.attn_q.bias")).is_some();
                 let has_k_b = hdr.tensor(&format!("blk.{l}.attn_k.bias")).is_some();
                 let has_v_b = hdr.tensor(&format!("blk.{l}.attn_v.bias")).is_some();
 
-                if stacked_on && dt_q == dt_k && dt_k == dt_v && (has_q_b == has_k_b && has_k_b == has_v_b) {
+                if stacked_on && has_v && dt_q == dt_k && dt_k == dt_v && (has_q_b == has_k_b && has_k_b == has_v_b) {
                     // Full 3-way Q|K|V stacking into 1 matvec!
                     let wqkv = stage_mat_stack(&mut rt, &[nm_q, nm_k, nm_v]);
-                    ops.push(Op::Matvec { w: wqkv, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim + 2 * kv_dim, pro: Prologue::None, cap: 0.0 });
+                    ops.push(Op::Matvec { w: wqkv, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim_l + 2 * kv_dim_l, pro: Prologue::None, cap: 0.0 });
                     if has_q_b {
                         let bqkv_b = stage_vec_stack(&mut rt, &[
                             format!("blk.{l}.attn_q.bias"),
                             format!("blk.{l}.attn_k.bias"),
                             format!("blk.{l}.attn_v.bias"),
                         ]);
-                        ops.push(Op::AddBias { v: bqkv, b: bqkv_b, n: q_dim + 2 * kv_dim });
+                        ops.push(Op::AddBias { v: bqkv, b: bqkv_b, n: q_dim_l + 2 * kv_dim_l });
                     }
-                    (bqkv, bqkv + (q_dim * 4) as u64, bqkv + ((q_dim + kv_dim) * 4) as u64)
+                    (bqkv, bqkv + (q_dim_l * 4) as u64, bqkv + ((q_dim_l + kv_dim_l) * 4) as u64)
                 } else if stacked_on && dt_q == dt_k && (has_q_b == has_k_b) {
                     // 2-way Q|K stacking + separate V (covers all Q4_K_M models where Q,K=Q4_K and V=Q6_K!)
                     let wqk = stage_mat_stack(&mut rt, &[nm_q, nm_k]);
-                    ops.push(Op::Matvec { w: wqk, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim + kv_dim, pro: Prologue::None, cap: 0.0 });
+                    ops.push(Op::Matvec { w: wqk, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim_l + kv_dim_l, pro: Prologue::None, cap: 0.0 });
                     if has_q_b {
                         let bqk_b = stage_vec_stack(&mut rt, &[
                             format!("blk.{l}.attn_q.bias"),
                             format!("blk.{l}.attn_k.bias"),
                         ]);
-                        ops.push(Op::AddBias { v: bqkv, b: bqk_b, n: q_dim + kv_dim });
+                        ops.push(Op::AddBias { v: bqkv, b: bqk_b, n: q_dim_l + kv_dim_l });
                     }
-                    let wv = stage_mat(&mut rt, &nm_v);
-                    ops.push(Op::Matvec { w: wv, x: bh, y: bv_sep, inn: cfg.hidden, out: kv_dim, pro: Prologue::None, cap: 0.0 });
-                    if has_v_b {
-                        let bv_b = stage_vec(&mut rt, &format!("blk.{l}.attn_v.bias"));
-                        ops.push(Op::AddBias { v: bv_sep, b: bv_b, n: kv_dim });
+                    if has_v {
+                        let wv = stage_mat(&mut rt, &nm_v);
+                        ops.push(Op::Matvec { w: wv, x: bh, y: bv_sep, inn: cfg.hidden, out: kv_dim_l, pro: Prologue::None, cap: 0.0 });
+                        if has_v_b {
+                            let bv_b = stage_vec(&mut rt, &format!("blk.{l}.attn_v.bias"));
+                            ops.push(Op::AddBias { v: bv_sep, b: bv_b, n: kv_dim_l });
+                        }
+                    } else {
+                        // No attn_v tensor (Gemma 4 global layer): V is
+                        // the RAW K projection, copied out of the stacked
+                        // Q|K region before StdPrep norms/ropes K.
+                        ops.push(Op::Copy {
+                            src: crate::core::Addr::Act(bqkv + (q_dim_l * 4) as u64),
+                            dst: crate::core::Addr::Act(bv_sep),
+                            n: kv_dim_l,
+                            dst_per_pos: 0,
+                        });
                     }
-                    (bqkv, bqkv + (q_dim * 4) as u64, bv_sep)
+                    (bqkv, bqkv + (q_dim_l * 4) as u64, bv_sep)
                 } else {
                     let wq = stage_mat(&mut rt, &nm_q);
                     let wk = stage_mat(&mut rt, &nm_k);
-                    let wv = stage_mat(&mut rt, &nm_v);
-                    ops.push(Op::Matvec { w: wq, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim, pro: Prologue::None, cap: 0.0 });
+                    ops.push(Op::Matvec { w: wq, x: bh, y: bqkv, inn: cfg.hidden, out: q_dim_l, pro: Prologue::None, cap: 0.0 });
                     if has_q_b {
                         let b = stage_vec(&mut rt, &format!("blk.{l}.attn_q.bias"));
-                        ops.push(Op::AddBias { v: bqkv, b, n: q_dim });
+                        ops.push(Op::AddBias { v: bqkv, b, n: q_dim_l });
                     }
-                    ops.push(Op::Matvec { w: wk, x: bh, y: bk_sep, inn: cfg.hidden, out: kv_dim, pro: Prologue::None, cap: 0.0 });
+                    ops.push(Op::Matvec { w: wk, x: bh, y: bk_sep, inn: cfg.hidden, out: kv_dim_l, pro: Prologue::None, cap: 0.0 });
                     if has_k_b {
                         let b = stage_vec(&mut rt, &format!("blk.{l}.attn_k.bias"));
-                        ops.push(Op::AddBias { v: bk_sep, b, n: kv_dim });
+                        ops.push(Op::AddBias { v: bk_sep, b, n: kv_dim_l });
                     }
-                    ops.push(Op::Matvec { w: wv, x: bh, y: bv_sep, inn: cfg.hidden, out: kv_dim, pro: Prologue::None, cap: 0.0 });
-                    if has_v_b {
-                        let b = stage_vec(&mut rt, &format!("blk.{l}.attn_v.bias"));
-                        ops.push(Op::AddBias { v: bv_sep, b, n: kv_dim });
+                    if has_v {
+                        let wv = stage_mat(&mut rt, &nm_v);
+                        ops.push(Op::Matvec { w: wv, x: bh, y: bv_sep, inn: cfg.hidden, out: kv_dim_l, pro: Prologue::None, cap: 0.0 });
+                        if has_v_b {
+                            let b = stage_vec(&mut rt, &format!("blk.{l}.attn_v.bias"));
+                            ops.push(Op::AddBias { v: bv_sep, b, n: kv_dim_l });
+                        }
+                    } else {
+                        // No attn_v tensor (Gemma 4 global layer): V is
+                        // the RAW K projection, copied before StdPrep
+                        // norms/ropes K.
+                        ops.push(Op::Copy {
+                            src: crate::core::Addr::Act(bk_sep),
+                            dst: crate::core::Addr::Act(bv_sep),
+                            n: kv_dim_l,
+                            dst_per_pos: 0,
+                        });
                     }
                     (bqkv, bk_sep, bv_sep)
                 }
             };
+
+            if cfg.v_norm {
+                // Gemma 4: weightless per-head RMSNorm on V in EVERY
+                // layer, applied to the raw V (for global layers, the
+                // copied raw K projection) before StdPrep appends it to
+                // the KV cache. Mirrors llama.cpp's gemma4 graph.
+                ops.push(Op::RmsNorm { x: bv_l, y: bv_l, w: None, rows: kvh_l, n: hd_l, eps: cfg.eps });
+            }
 
             let wo = stage_mat(&mut rt, &format!("blk.{l}.attn_output.weight"));
             let nq = hdr
@@ -1331,6 +1518,14 @@ impl GgufLlm {
             let w_post_ffn = hdr
                 .tensor(&format!("blk.{l}.post_ffw_norm.weight"))
                 .map(|_| stage_vec(&mut rt, &format!("blk.{l}.post_ffw_norm.weight")));
+            // Per-layer output scale (Gemma 4's `layer_output_scale`
+            // tensor): multiplies the residual stream once at the end of
+            // the layer, inside TailNorm. Absent = 1.0, which is exactly
+            // the historical TailNorm value for every other family.
+            let los_l = hdr
+                .tensor(&format!("blk.{l}.layer_output_scale.weight"))
+                .map(|t| read_tensor_f32(bytes, hdr.data_start, t)[0])
+                .unwrap_or(1.0);
             let w_ffn_norm = if is_gptoss {
                 stage_vec(&mut rt, &format!("blk.{l}.post_attention_norm.weight"))
             } else {
@@ -1343,14 +1538,24 @@ impl GgufLlm {
                     .map(|_| stage_vec(&mut rt, &format!("blk.{l}.attn_sinks.weight")))
             };
 
-            let is_local_layer = match cfg.arch.as_str() {
-                "gemma3" => (l + 1) % 6 != 0,
-                "gemma2" => l % 2 == 0,
-                // gpt-oss alternates: even layers windowed, odd full.
-                "gpt-oss" => l % 2 == 0,
-                _ => cfg.sliding_window > 0,
+            // Per-layer window (dial #2): when the model describes its
+            // own pattern (`win_layers`), it wins over the arch-coded
+            // patterns below, which remain for gemma2/gemma3/gpt-oss.
+            let is_local_layer = if !cfg.win_layers.is_empty() {
+                cfg.win_layers[l] > 0
+            } else {
+                match cfg.arch.as_str() {
+                    "gemma3" => (l + 1) % 6 != 0,
+                    "gemma2" => l % 2 == 0,
+                    // gpt-oss alternates: even layers windowed, odd full.
+                    "gpt-oss" => l % 2 == 0,
+                    _ => cfg.sliding_window > 0,
+                }
             };
-            let layer_win = if is_local_layer && cfg.sliding_window > 0 && cfg.sliding_window < max_ctx && !gptoss_ablate.contains("window") {
+            let layer_win = if !cfg.win_layers.is_empty() {
+                let w = cfg.win_layers[l];
+                if w > 0 && w < max_ctx && !gptoss_ablate.contains("window") { w } else { 0 }
+            } else if is_local_layer && cfg.sliding_window > 0 && cfg.sliding_window < max_ctx && !gptoss_ablate.contains("window") {
                 cfg.sliding_window
             } else {
                 0
@@ -1370,8 +1575,8 @@ impl GgufLlm {
                 nk,
                 fr: layer_fr,
                 heads: cfg.heads,
-                kvh: cfg.kvh,
-                hd: cfg.hd,
+                kvh: kvh_l,
+                hd: hd_l,
                 rope_dim: cfg.rope_dim,
                 rope_neox: cfg.rope_neox,
                 eps: cfg.eps,
@@ -1383,14 +1588,14 @@ impl GgufLlm {
                 layer: l,
                 out: ba,
                 heads: cfg.heads,
-                hd: cfg.hd,
-                kvh: cfg.kvh,
+                hd: hd_l,
+                kvh: kvh_l,
                 win: layer_win,
                 scale: attn_scale,
                 prep: None,
                 sinks: w_sinks,
             });
-            ops.push(Op::Matvec { w: wo, x: ba, y: bo, inn: q_dim, out: cfg.hidden, pro: Prologue::None, cap: 0.0 });
+            ops.push(Op::Matvec { w: wo, x: ba, y: bo, inn: q_dim_l, out: cfg.hidden, pro: Prologue::None, cap: 0.0 });
             if hdr.tensor(&format!("blk.{l}.attn_output.bias")).is_some() {
                 // gpt-oss attention output bias (no other arch carries one).
                 let b_o = stage_vec(&mut rt, &format!("blk.{l}.attn_output.bias"));
@@ -1500,7 +1705,7 @@ impl GgufLlm {
                 ops.push(Op::Matvec { w: wdown, x: bm, y: bo, inn: cfg.ff, out: cfg.hidden, pro: Prologue::None, cap: 0.0 });
                 if let Some(wpf) = w_post_ffn {
                     // Gemma-2 / Gemma-3 post-FFN RMSNorm + residual + next RMSNorm
-                    ops.push(Op::TailNorm { bf: bo, bx, bh, wpf, wnext: next_norm, n: cfg.hidden, eps: cfg.eps, los: 1.0 });
+                    ops.push(Op::TailNorm { bf: bo, bx, bh, wpf, wnext: next_norm, n: cfg.hidden, eps: cfg.eps, los: los_l });
                 } else {
                     ops.push(Op::ResNorm { bf: bo, bx, bh, wnext: next_norm, n: cfg.hidden, eps: cfg.eps });
                 }
@@ -1600,7 +1805,7 @@ impl GgufLlm {
             .map(|v| v != "0" && v != "off")
             .unwrap_or(false);
         let cap = max_ctx.max(256);
-        let kv = Self::alloc_kv_state(&rt, cfg.layers, kv_dim, cap, kv_fmt);
+        let kv = Self::alloc_kv_state(&rt, &cfg, cap, kv_fmt);
 
         rt.prewarm_n1_pipes(&graph);
         if rt.prefill_fp16_mma {
@@ -1625,13 +1830,17 @@ impl GgufLlm {
         }
     }
 
-    fn alloc_kv_state(rt: &Runtime, layers: usize, kv_dim: usize, cap: usize, kv_fmt: KvFmt) -> KvState {
-        let slot_b = kv_fmt.slot_bytes(kv_dim);
-        let region_bytes = align256((cap * slot_b) as u64);
+    fn alloc_kv_state(rt: &Runtime, cfg: &LlmConfig, cap: usize, kv_fmt: KvFmt) -> KvState {
+        let layers = cfg.layers;
         let mut k_off = Vec::with_capacity(layers);
         let mut v_off = Vec::with_capacity(layers);
         let mut cur = 0u64;
-        for _ in 0..layers {
+        for l in 0..layers {
+            // Each layer's KV region is sized by ITS OWN row width:
+            // per-layer models (Gemma 4) mix wide global layers with
+            // narrow sliding ones. Uniform models get exactly the
+            // historical equal-sized regions.
+            let region_bytes = align256((cap * kv_fmt.slot_bytes(cfg.kv_dim_at(l))) as u64);
             k_off.push(cur);
             cur += region_bytes;
             v_off.push(cur);
@@ -1660,9 +1869,8 @@ impl GgufLlm {
     /// Reallocate only the KV buffer with a new `KvFmt` (`F32`, `F16`, `Q8_0`) and reset state.
     pub fn set_kv_fmt(&mut self, kv_fmt: KvFmt) {
         if self.kv.kv_fmt != kv_fmt {
-            let kv_dim = self.cfg.kvh * self.cfg.hd;
             let cap = self.kv.cap;
-            self.kv = Self::alloc_kv_state(&self.rt, self.cfg.layers, kv_dim, cap, kv_fmt);
+            self.kv = Self::alloc_kv_state(&self.rt, &self.cfg, cap, kv_fmt);
         }
         self.reset();
     }
@@ -1679,6 +1887,13 @@ impl GgufLlm {
     /// Returns the number of discarded tokens (`0` if no shift was needed).
     pub fn ensure_capacity(&mut self, needed: usize) -> usize {
         if self.pos + needed <= self.kv.cap {
+            return 0;
+        }
+        if self.cfg.has_per_layer() {
+            // The RoPE-aware KV shift below assumes one uniform layer
+            // geometry; per-layer models take a clean reset at capacity
+            // instead (correct, just not context-preserving).
+            self.reset();
             return 0;
         }
         let n_keep = self.n_keep.min(self.pos / 4);
@@ -3407,7 +3622,13 @@ impl GgufLlm {
         let mut i = 0usize;
         while i < tokens.len() {
             let rem = tokens.len() - i;
-            if self.moe.is_none() && batch_prefill && rem >= 2 {
+            // Per-layer models prefill token by token for now: the
+            // batched encoders derive token strides from uniform layer
+            // geometry (their batched RMSNorm stride is exact only for
+            // rows=1 norms), while per-layer graphs carry per-layer
+            // dims and rows>1 norms. Correctness first; batching for
+            // per-layer geometry is a fast-path follow-up.
+            if self.moe.is_none() && batch_prefill && rem >= 2 && !self.cfg.has_per_layer() {
                 let mut k = rem.min(pbatch);
                 let max_free = self.kv.cap.saturating_sub(self.n_keep).max(2);
                 k = k.min(max_free);
@@ -4158,7 +4379,9 @@ impl GgufLlm {
         let mut json_fsm = json_vocab.map(|_| crate::sampler::JsonConstraint::new());
 
         if self.moe.is_none() && json_vocab.is_none() {
-            if let Some(nk) = ngram_k {
+            // N-gram speculation verifies through the batched encoder,
+            // which assumes uniform layer geometry (see prefill()).
+            if let Some(nk) = ngram_k.filter(|_| !self.cfg.has_per_layer()) {
                 if greedy && nk >= 2 {
                     let k = nk.clamp(2, MAX_SPEC_BATCH);
                     self.prewarm_batch(&[2, k]);
