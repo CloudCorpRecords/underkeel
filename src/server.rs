@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const STUDIO_HTML: &str = include_str!("ui.html");
@@ -516,6 +516,174 @@ fn pending_tag_prefix_len(s: &str, tag: &str) -> usize {
     0
 }
 
+// ---- Per-request telemetry record (TELEMETRY-SPEC section 2, slice 1) ----
+// The engine only emits the record: one JSON line appended to requests.jsonl
+// in the serve log directory, plus the same record in the response body or
+// final streaming frame. Appending must never fail or slow the request path,
+// so every error on the write side is swallowed silently.
+
+fn server_hostname() -> String {
+    static HOST: OnceLock<String> = OnceLock::new();
+    HOST.get_or_init(|| {
+        std::process::Command::new("hostname")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string())
+    })
+    .clone()
+}
+
+fn new_request_id() -> String {
+    let mut b = [0u8; 16];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_ok();
+    if !ok {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        b.copy_from_slice(&(n.to_le_bytes()));
+        b[8..].copy_from_slice(&(std::process::id() as u64).to_le_bytes()[..8]);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
+/// ISO 8601 UTC timestamp (with Z designator) for `t`.
+fn iso8601_utc(t: SystemTime) -> String {
+    let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    // Civil-from-days conversion (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year,
+        m,
+        d,
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+fn telemetry_log_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("UNDERKEEL_TELEMETRY_LOG") {
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return std::path::PathBuf::from(home).join("Library/Logs/Underkeel/requests.jsonl");
+        }
+    }
+    std::path::PathBuf::from("requests.jsonl")
+}
+
+/// Client identity for one request, resolved from headers or body fields.
+struct ReqCtx {
+    request_id: String,
+    client: String,
+    client_device: String,
+    ts: String,
+    t_start: Instant,
+}
+
+impl ReqCtx {
+    fn build_record(
+        &self,
+        endpoint: &str,
+        model: &str,
+        model_quant: &str,
+        prompt_tokens: Option<usize>,
+        cached_tokens: Option<usize>,
+        prefill_ms: Option<f64>,
+        decode_tps: Option<f64>,
+        output_tokens: usize,
+        ttft_ms: Option<f64>,
+        finish_reason: &str,
+        error: Option<&str>,
+    ) -> Value {
+        let fresh_tokens = match (prompt_tokens, cached_tokens) {
+            (Some(p), Some(c)) => Some(p.saturating_sub(c)),
+            _ => None,
+        };
+        json!({
+            "ts": self.ts,
+            "request_id": self.request_id,
+            "client": self.client,
+            "client_device": self.client_device,
+            "server_device": server_hostname(),
+            "route": "local_engine",
+            "provider": "underkeel",
+            "engine_version": format!("underkeel {}", env!("CARGO_PKG_VERSION")),
+            "model": model,
+            "model_quant": model_quant,
+            "endpoint": endpoint,
+            "prompt_tokens": prompt_tokens,
+            "cached_tokens": cached_tokens,
+            "fresh_tokens": fresh_tokens,
+            "ttft_ms": ttft_ms,
+            "prefill_ms": prefill_ms,
+            "decode_tps": decode_tps,
+            "output_tokens": output_tokens,
+            "total_ms": self.t_start.elapsed().as_secs_f64() * 1e3,
+            "queue_ms": Value::Null,
+            "finish_reason": finish_reason,
+            "error": error,
+        })
+    }
+}
+
+/// Append the record as one JSON line; skip silently on any error.
+fn emit_request_record(record: &Value) {
+    let path = telemetry_log_path();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{record}");
+    }
+}
+
+/// Map engine finish reasons onto the spec enum.
+fn spec_finish_reason(raw: &str) -> &'static str {
+    match raw {
+        "length" => "length",
+        "error" => "error",
+        "cancelled" => "cancelled",
+        "timeout" => "timeout",
+        _ => "stop",
+    }
+}
+
 fn log_request(
     shared: &SharedServer,
     method: &str,
@@ -559,6 +727,9 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
     let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     let mut content_length: usize = 0;
+    let mut hdr_request_id: Option<String> = None;
+    let mut hdr_client: Option<String> = None;
+    let mut hdr_client_device: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -569,11 +740,52 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
+            let v = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                content_length = v.parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("x-request-id") && !v.is_empty() {
+                hdr_request_id = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("x-client") && !v.is_empty() {
+                hdr_client = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("x-client-device") && !v.is_empty() {
+                hdr_client_device = Some(v.to_string());
             }
         }
     }
+    // Resolve the per-request telemetry context: a client-sent request id
+    // (header wins over the JSON body field) is echoed; otherwise the server
+    // generates one. Client identity stays "unknown" when not provided.
+    let req_ctx = |req: &Value| ReqCtx {
+        request_id: hdr_request_id
+            .clone()
+            .or_else(|| {
+                req.get("request_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(new_request_id),
+        client: hdr_client
+            .clone()
+            .or_else(|| {
+                req.get("client")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "unknown".to_string()),
+        client_device: hdr_client_device
+            .clone()
+            .or_else(|| {
+                req.get("client_device")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "unknown".to_string()),
+        ts: iso8601_utc(SystemTime::now()),
+        t_start: t_req,
+    };
 
     if method == "OPTIONS" {
         let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -1127,14 +1339,20 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
             let req: Value = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
                 Err(e) => {
+                    let ctx = req_ctx(&json!({}));
+                    let rec = ctx.build_record(path, "unknown", "unknown", None, None, None, None, 0, None, "error", Some(&format!("invalid json: {e}")));
+                    emit_request_record(&rec);
                     write_json(&mut stream, "400 Bad Request", &json!({"error": format!("invalid json: {e}")}));
                     return;
                 }
             };
+            let ctx = req_ctx(&req);
             let model_req = req.get("model").and_then(|v| v.as_str()).unwrap_or("");
             let do_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut messages = parse_messages(&req);
             if messages.is_empty() {
+                let rec = ctx.build_record(path, "unknown", "unknown", None, None, None, None, 0, None, "error", Some("messages array is required"));
+                emit_request_record(&rec);
                 write_json(&mut stream, "400 Bad Request", &json!({"error": "messages array is required"}));
                 return;
             }
@@ -1164,11 +1382,14 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                     if let Ok(mut t) = shared.telemetry.lock() {
                         t.busy = false;
                     }
+                    let rec = ctx.build_record(path, if model_req.is_empty() { "unknown" } else { model_req }, "unknown", None, None, None, None, 0, None, "error", Some(&msg));
+                    emit_request_record(&rec);
                     log_request(&shared, method, path, 404, t_req, model_req, 0, 0.0);
                     write_json(&mut stream, "404 Not Found", &json!({"error": {"message": msg}}));
                     return;
                 }
             };
+            let model_quant = eng.quant();
             let created = unix_ts();
             let cid = format!("chatcmpl-uk-{created}");
             let call_prefix = format!("call_uk_{created}");
@@ -1186,8 +1407,12 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                 let mut capturing_tool = false;
                 let mut prose_emitted = false;
                 let mut write_ok = true;
+                let mut ttft_at: Option<Instant> = None;
 
                 let rep = eng.chat_stream(&messages, &opts, |piece| {
+                    if ttft_at.is_none() {
+                        ttft_at = Some(Instant::now());
+                    }
                     if !has_tools {
                         let chunk = json!({
                             "id": cid,
@@ -1305,6 +1530,20 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                     t.last_prefill_ms = rep.prefill_s * 1e3;
                     t.busy = false;
                 }
+                let rec = ctx.build_record(
+                    path,
+                    &model_id,
+                    &model_quant,
+                    Some(rep.prompt_tokens),
+                    Some(rep.prefix_hits.min(rep.prompt_tokens)),
+                    Some(rep.prefill_s * 1e3),
+                    if rep.generated_tokens > 0 { Some(tps) } else { None },
+                    rep.generated_tokens,
+                    ttft_at.map(|t| t.duration_since(ctx.t_start).as_secs_f64() * 1e3),
+                    if write_ok { spec_finish_reason(&final_finish) } else { "cancelled" },
+                    None,
+                );
+                emit_request_record(&rec);
                 let done_chunk = json!({
                     "id": cid,
                     "object": "chat.completion.chunk",
@@ -1320,14 +1559,21 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                         "kv_shifts": rep.kv_shifts,
                         "prefill_ms": rep.prefill_s * 1e3,
                         "tokens_per_second": tps,
-                    }
+                    },
+                    "telemetry": rec
                 });
                 let _ = write_chunk(&mut stream, format!("data: {}\n\ndata: [DONE]\n\n", done_chunk).as_bytes());
                 end_chunks(&mut stream);
                 drop(slot);
                 log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
             } else {
-                let rep = eng.chat_stream(&messages, &opts, |_| true);
+                let mut ttft_at: Option<Instant> = None;
+                let rep = eng.chat_stream(&messages, &opts, |_| {
+                    if ttft_at.is_none() {
+                        ttft_at = Some(Instant::now());
+                    }
+                    true
+                });
                 let tps = rep.generated_tokens as f64 / rep.decode_s.max(1e-9);
                 if let Ok(mut t) = shared.telemetry.lock() {
                     t.sync_from_engine(eng, default_ng);
@@ -1363,6 +1609,20 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                 } else {
                     (json!({"role": "assistant", "content": rep.text}), rep.finish_reason.clone())
                 };
+                let rec = ctx.build_record(
+                    path,
+                    &model_id,
+                    &model_quant,
+                    Some(rep.prompt_tokens),
+                    Some(rep.prefix_hits.min(rep.prompt_tokens)),
+                    Some(rep.prefill_s * 1e3),
+                    if rep.generated_tokens > 0 { Some(tps) } else { None },
+                    rep.generated_tokens,
+                    ttft_at.map(|t| t.duration_since(ctx.t_start).as_secs_f64() * 1e3),
+                    spec_finish_reason(&final_finish),
+                    None,
+                );
+                emit_request_record(&rec);
                 log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
                 write_json(
                     &mut stream,
@@ -1387,7 +1647,8 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                             "prefill_ms": rep.prefill_s * 1e3,
                             "decode_ms": rep.decode_s * 1e3,
                             "tokens_per_second": tps,
-                        }
+                        },
+                        "telemetry": rec
                     }),
                 );
             }
@@ -1396,10 +1657,14 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
             let req: Value = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
                 Err(e) => {
+                    let ctx = req_ctx(&json!({}));
+                    let rec = ctx.build_record(path, "unknown", "unknown", None, None, None, None, 0, None, "error", Some(&format!("invalid json: {e}")));
+                    emit_request_record(&rec);
                     write_json(&mut stream, "400 Bad Request", &json!({"error": format!("invalid json: {e}")}));
                     return;
                 }
             };
+            let ctx = req_ctx(&req);
             let model_req = req.get("model").and_then(|v| v.as_str()).unwrap_or("");
             let prompt = req.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
             let do_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1415,11 +1680,14 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                     if let Ok(mut t) = shared.telemetry.lock() {
                         t.busy = false;
                     }
+                    let rec = ctx.build_record(path, if model_req.is_empty() { "unknown" } else { model_req }, "unknown", None, None, None, None, 0, None, "error", Some(&msg));
+                    emit_request_record(&rec);
                     log_request(&shared, method, path, 404, t_req, model_req, 0, 0.0);
                     write_json(&mut stream, "404 Not Found", &json!({"error": {"message": msg}}));
                     return;
                 }
             };
+            let model_quant = eng.quant();
             let cid = format!("cmpl-uk-{}", unix_ts());
             let created = unix_ts();
             let model_id = eng.model_name.clone();
@@ -1430,7 +1698,11 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                     }
                     return;
                 }
+                let mut ttft_at: Option<Instant> = None;
                 let rep = eng.generate_stream(prompt, &opts, |piece| {
+                    if ttft_at.is_none() {
+                        ttft_at = Some(Instant::now());
+                    }
                     let chunk = json!({
                         "id": cid,
                         "object": "text_completion",
@@ -1447,16 +1719,37 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                     t.last_prefill_ms = rep.prefill_s * 1e3;
                     t.busy = false;
                 }
+                let rec = ctx.build_record(
+                    path,
+                    &model_id,
+                    &model_quant,
+                    Some(rep.prompt_tokens),
+                    Some(rep.prefix_hits.min(rep.prompt_tokens)),
+                    Some(rep.prefill_s * 1e3),
+                    if rep.generated_tokens > 0 { Some(tps) } else { None },
+                    rep.generated_tokens,
+                    ttft_at.map(|t| t.duration_since(ctx.t_start).as_secs_f64() * 1e3),
+                    spec_finish_reason(&rep.finish_reason),
+                    None,
+                );
+                emit_request_record(&rec);
                 let done = json!({
                     "id": cid, "object": "text_completion", "created": created, "model": model_id,
-                    "choices": [{"index": 0, "text": "", "finish_reason": rep.finish_reason}]
+                    "choices": [{"index": 0, "text": "", "finish_reason": rep.finish_reason}],
+                    "telemetry": rec
                 });
                 let _ = write_chunk(&mut stream, format!("data: {}\n\ndata: [DONE]\n\n", done).as_bytes());
                 end_chunks(&mut stream);
                 drop(slot);
                 log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
             } else {
-                let rep = eng.generate_stream(prompt, &opts, |_| true);
+                let mut ttft_at: Option<Instant> = None;
+                let rep = eng.generate_stream(prompt, &opts, |_| {
+                    if ttft_at.is_none() {
+                        ttft_at = Some(Instant::now());
+                    }
+                    true
+                });
                 let tps = rep.generated_tokens as f64 / rep.decode_s.max(1e-9);
                 if let Ok(mut t) = shared.telemetry.lock() {
                     t.sync_from_engine(eng, default_ng);
@@ -1465,6 +1758,20 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                     t.busy = false;
                 }
                 drop(slot);
+                let rec = ctx.build_record(
+                    path,
+                    &model_id,
+                    &model_quant,
+                    Some(rep.prompt_tokens),
+                    Some(rep.prefix_hits.min(rep.prompt_tokens)),
+                    Some(rep.prefill_s * 1e3),
+                    if rep.generated_tokens > 0 { Some(tps) } else { None },
+                    rep.generated_tokens,
+                    ttft_at.map(|t| t.duration_since(ctx.t_start).as_secs_f64() * 1e3),
+                    spec_finish_reason(&rep.finish_reason),
+                    None,
+                );
+                emit_request_record(&rec);
                 log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
                 write_json(
                     &mut stream,
@@ -1480,7 +1787,8 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                             "completion_tokens": rep.generated_tokens,
                             "total_tokens": rep.prompt_tokens + rep.generated_tokens,
                             "tokens_per_second": tps
-                        }
+                        },
+                        "telemetry": rec
                     }),
                 );
             }
@@ -1489,10 +1797,14 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
             let req: Value = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
                 Err(e) => {
+                    let ctx = req_ctx(&json!({}));
+                    let rec = ctx.build_record(path, "unknown", "unknown", None, None, None, None, 0, None, "error", Some(&format!("invalid json: {e}")));
+                    emit_request_record(&rec);
                     write_json(&mut stream, "400 Bad Request", &json!({"error": format!("invalid json: {e}")}));
                     return;
                 }
             };
+            let ctx = req_ctx(&req);
             let is_chat = path == "/api/chat";
             let model_req = req.get("model").and_then(|v| v.as_str()).unwrap_or("");
             let do_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -1508,11 +1820,14 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                     if let Ok(mut t) = shared.telemetry.lock() {
                         t.busy = false;
                     }
+                    let rec = ctx.build_record(path, if model_req.is_empty() { "unknown" } else { model_req }, "unknown", None, None, None, None, 0, None, "error", Some(&msg));
+                    emit_request_record(&rec);
                     log_request(&shared, method, path, 404, t_req, model_req, 0, 0.0);
                     write_json(&mut stream, "404 Not Found", &json!({"error": msg}));
                     return;
                 }
             };
+            let model_quant = eng.quant();
             let model_id = eng.model_name.clone();
             if do_stream {
                 if write_sse_headers(&mut stream, "application/x-ndjson").is_err() {
@@ -1521,15 +1836,22 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                     }
                     return;
                 }
+                let mut ttft_at: Option<Instant> = None;
                 let rep = if is_chat {
                     let messages = parse_messages(&req);
                     eng.chat_stream(&messages, &opts, |piece| {
+                        if ttft_at.is_none() {
+                            ttft_at = Some(Instant::now());
+                        }
                         let line = format!("{}\n", json!({"model": model_id, "message": {"role": "assistant", "content": piece}, "done": false}));
                         write_chunk(&mut stream, line.as_bytes()).is_ok()
                     })
                 } else {
                     let prompt = req.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
                     eng.generate_stream(prompt, &opts, |piece| {
+                        if ttft_at.is_none() {
+                            ttft_at = Some(Instant::now());
+                        }
                         let line = format!("{}\n", json!({"model": model_id, "response": piece, "done": false}));
                         write_chunk(&mut stream, line.as_bytes()).is_ok()
                     })
@@ -1541,24 +1863,47 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                     t.last_prefill_ms = rep.prefill_s * 1e3;
                     t.busy = false;
                 }
+                let rec = ctx.build_record(
+                    path,
+                    &model_id,
+                    &model_quant,
+                    Some(rep.prompt_tokens),
+                    Some(rep.prefix_hits.min(rep.prompt_tokens)),
+                    Some(rep.prefill_s * 1e3),
+                    if rep.generated_tokens > 0 { Some(tps) } else { None },
+                    rep.generated_tokens,
+                    ttft_at.map(|t| t.duration_since(ctx.t_start).as_secs_f64() * 1e3),
+                    spec_finish_reason(&rep.finish_reason),
+                    None,
+                );
+                emit_request_record(&rec);
                 let tail = json!({
                     "model": model_id,
                     "done": true,
                     "prompt_eval_count": rep.prompt_tokens,
                     "eval_count": rep.generated_tokens,
                     "eval_duration": (rep.decode_s * 1e9) as u64,
-                    "prompt_eval_duration": (rep.prefill_s * 1e9) as u64
+                    "prompt_eval_duration": (rep.prefill_s * 1e9) as u64,
+                    "telemetry": rec
                 });
                 let _ = write_chunk(&mut stream, format!("{tail}\n").as_bytes());
                 end_chunks(&mut stream);
                 drop(slot);
                 log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
             } else {
-                let rep = if is_chat {
-                    eng.chat_stream(&parse_messages(&req), &opts, |_| true)
-                } else {
-                    eng.generate_stream(req.get("prompt").and_then(|v| v.as_str()).unwrap_or(""), &opts, |_| true)
+                let mut ttft_at: Option<Instant> = None;
+                let mut mark_ttft = |_: &str| {
+                    if ttft_at.is_none() {
+                        ttft_at = Some(Instant::now());
+                    }
+                    true
                 };
+                let rep = if is_chat {
+                    eng.chat_stream(&parse_messages(&req), &opts, &mut mark_ttft)
+                } else {
+                    eng.generate_stream(req.get("prompt").and_then(|v| v.as_str()).unwrap_or(""), &opts, &mut mark_ttft)
+                };
+                drop(mark_ttft);
                 let tps = rep.generated_tokens as f64 / rep.decode_s.max(1e-9);
                 if let Ok(mut t) = shared.telemetry.lock() {
                     t.sync_from_engine(eng, default_ng);
@@ -1567,6 +1912,20 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                     t.busy = false;
                 }
                 drop(slot);
+                let rec = ctx.build_record(
+                    path,
+                    &model_id,
+                    &model_quant,
+                    Some(rep.prompt_tokens),
+                    Some(rep.prefix_hits.min(rep.prompt_tokens)),
+                    Some(rep.prefill_s * 1e3),
+                    if rep.generated_tokens > 0 { Some(tps) } else { None },
+                    rep.generated_tokens,
+                    ttft_at.map(|t| t.duration_since(ctx.t_start).as_secs_f64() * 1e3),
+                    spec_finish_reason(&rep.finish_reason),
+                    None,
+                );
+                emit_request_record(&rec);
                 log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
                 if is_chat {
                     write_json(&mut stream, "200 OK", &json!({
@@ -1574,7 +1933,10 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                         "message": {"role": "assistant", "content": rep.text},
                         "done": true,
                         "eval_count": rep.generated_tokens,
-                        "eval_duration": (rep.decode_s * 1e9) as u64
+                        "eval_duration": (rep.decode_s * 1e9) as u64,
+                        "prompt_eval_count": rep.prompt_tokens,
+                        "prompt_eval_duration": (rep.prefill_s * 1e9) as u64,
+                        "telemetry": rec
                     }));
                 } else {
                     write_json(&mut stream, "200 OK", &json!({
@@ -1582,7 +1944,10 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
                         "response": rep.text,
                         "done": true,
                         "eval_count": rep.generated_tokens,
-                        "eval_duration": (rep.decode_s * 1e9) as u64
+                        "eval_duration": (rep.decode_s * 1e9) as u64,
+                        "prompt_eval_count": rep.prompt_tokens,
+                        "prompt_eval_duration": (rep.prefill_s * 1e9) as u64,
+                        "telemetry": rec
                     }));
                 }
             }
