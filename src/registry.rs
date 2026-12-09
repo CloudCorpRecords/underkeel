@@ -5,7 +5,7 @@
 use crate::gguf::parse_typed;
 use serde_json::{json, Value};
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -239,10 +239,19 @@ pub fn infer_quant_from_name(fname: &str) -> String {
 pub fn peek_gguf_info(path: &Path) -> (String, String, usize) {
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let quant = infer_quant_from_name(fname);
-    let mut f = match File::open(path) {
+    let file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return ("unknown".to_string(), quant, 4096),
     };
+    // Buffer the header parse: GGUF metadata includes tokenizer arrays
+    // with hundreds of thousands of tiny length-prefixed entries, and
+    // parse_typed reads each field with its own read() call. On an
+    // unbuffered File that is millions of syscalls per model (measured:
+    // one /api/models scan cost ~9.5 s of CPU across the local library),
+    // so repeated scans from client polling stacked up as a permanent
+    // multi-core burn at idle. A 1 MiB BufReader collapses them into a
+    // handful of large reads.
+    let mut f = BufReader::with_capacity(1 << 20, file);
     let hdr = match parse_typed(&mut f) {
         Ok(h) => h,
         Err(_) => return ("unknown".to_string(), quant, 4096),
