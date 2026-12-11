@@ -5,7 +5,7 @@
 use crate::gguf::parse_typed;
 use serde_json::{json, Value};
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -239,10 +239,12 @@ pub fn infer_quant_from_name(fname: &str) -> String {
 pub fn peek_gguf_info(path: &Path) -> (String, String, usize) {
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let quant = infer_quant_from_name(fname);
-    let mut f = match File::open(path) {
+    // 1 MiB BufReader: parse_typed reads tiny fields; unbuffered File made
+    // one /api/models scan burn seconds of CPU (Mac fix 68e03e5, Dec 9 2026).
+    let mut f = BufReader::with_capacity(1024 * 1024, match File::open(path) {
         Ok(f) => f,
         Err(_) => return ("unknown".to_string(), quant, 4096),
-    };
+    });
     let hdr = match parse_typed(&mut f) {
         Ok(h) => h,
         Err(_) => return ("unknown".to_string(), quant, 4096),
