@@ -5,7 +5,7 @@
 //! - `gemm_f16_128x128_mma` when `ceil(out/128)*ceil(batch/128) >= 2 * sm_count` (max reuse)
 //! - `gemm_f16_64x64_mma` otherwise (20 KB SMEM, high occupancy, saturates all SMs on smaller layers)
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "ios")))]
 
 pub const PTX_GEMM_F16_KERNELS: &str = r#"
 // =========================================================================

@@ -10141,7 +10141,7 @@ mod tests {
             .collect();
         let wfb: Vec<u8> = wf.iter().flat_map(|v| v.to_le_bytes()).collect();
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             use metal::*;
             if let Some(dev) = Device::system_default() {
@@ -10324,7 +10324,7 @@ mod tests {
     #[test]
     #[ignore]
     fn r8_kernel_stream_bench() {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             use metal::*;
             let dev = Device::system_default().expect("metal device");
@@ -10558,7 +10558,7 @@ mod tests {
             let dot0: f32 = row_f.iter().zip(&x).map(|(a, b)| a * b).sum();
             assert!((dot0 - y_cpu[0]).abs() < 1e-4, "mxfp4 dequant mismatch: {dot0} vs {}", y_cpu[0]);
 
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             {
                 use metal::*;
                 if let Some(dev) = Device::system_default() {
@@ -10648,7 +10648,7 @@ mod tests {
             ref_8.extend_from_slice(&y8);
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             use metal::*;
             if let Some(dev) = Device::system_default() {

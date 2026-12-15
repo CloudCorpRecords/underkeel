@@ -4,7 +4,7 @@
 //! Uses mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 for BOTH Q*K^T and P*V,
 //! with ZERO shared memory for P (exact C->A register layout handoff!).
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "ios")))]
 
 pub const PTX_ATTN_PREFILL_MMA: &str = r#"
 // =========================================================================

@@ -78,7 +78,7 @@ enum Backend {
 /// path talks to this enum only.
 enum Qwen4Backend {
     Cpu(crate::qwen4_fwd::Qwen4Model),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     Metal(crate::qwen4_metal::Qwen4MetalModel),
 }
 
@@ -86,7 +86,7 @@ impl Qwen4Backend {
     fn reset(&mut self) {
         match self {
             Qwen4Backend::Cpu(m) => m.reset(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             Qwen4Backend::Metal(m) => m.reset(),
         }
     }
@@ -94,7 +94,7 @@ impl Qwen4Backend {
     fn pos(&self) -> usize {
         match self {
             Qwen4Backend::Cpu(m) => m.pos(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             Qwen4Backend::Metal(m) => m.pos(),
         }
     }
@@ -102,7 +102,7 @@ impl Qwen4Backend {
     fn forward_token(&mut self, tok: u32) -> Result<&[f32], String> {
         match self {
             Qwen4Backend::Cpu(m) => m.forward_token(tok),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             Qwen4Backend::Metal(m) => m.forward_token(tok),
         }
     }
@@ -110,7 +110,7 @@ impl Qwen4Backend {
     fn forward_token_argmax(&mut self, tok: u32) -> Result<u32, String> {
         match self {
             Qwen4Backend::Cpu(m) => Ok(crate::sampler::argmax(m.forward_token(tok)?)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             Qwen4Backend::Metal(m) => m.forward_token_argmax(tok),
         }
     }
@@ -127,7 +127,7 @@ impl Qwen4Backend {
                 }
                 Ok(())
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             Qwen4Backend::Metal(m) => m.prefill(toks),
         }
     }
@@ -187,7 +187,7 @@ impl UnderkeelEngine {
             Backend::Gemma4 { .. } => "keel",
             Backend::Qwen4 { model, .. } => match model {
                 Qwen4Backend::Cpu(_) => "cpu",
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
                 Qwen4Backend::Metal(_) => "keel",
             },
         }
@@ -230,14 +230,14 @@ impl UnderkeelEngine {
             // named and never falls back silently. The default
             // (flag unset or "0") is the verified CPU driver
             // below, unchanged.
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             if std::env::var("UNDERKEEL_QWEN4_METAL").map_or(false, |v| v != "0") {
                 eprintln!(
                     "[underkeel] UNDERKEEL_QWEN4_METAL is set, but the Q4-D Metal fast path \
                      is macOS-only; using the CPU forward driver on this platform."
                 );
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             if std::env::var("UNDERKEEL_QWEN4_METAL").map_or(false, |v| v != "0") {
                 return match crate::qwen4_metal::Qwen4MetalModel::load(p, max_ctx.max(256)) {
                     Ok(mm) => {

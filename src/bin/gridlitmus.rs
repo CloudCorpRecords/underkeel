@@ -1,9 +1,9 @@
 // This harness drives the Metal framework directly and is macOS-only;
 // off macOS the bin builds as a stub so the workspace compiles.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn main() {}
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod imp {
 // ROUND16 Task 3 (harness-only, standalone): Metal grid-sync litmus.
 // Question: can N threadgroups of ONE dispatch be simultaneously
@@ -136,7 +136,7 @@ pub fn main() {
 }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn main() {
     imp::main();
 }

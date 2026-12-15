@@ -123,11 +123,11 @@ impl Telemetry {
             })
         });
         let (gpu_name, gpu_backend) = {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             {
                 ("Apple Silicon Metal".to_string(), "metal")
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             {
                 let name = crate::cuda_driver::query_device_info(0)
                     .map(|d| format!("{} (CUDA PTX)", d.name))

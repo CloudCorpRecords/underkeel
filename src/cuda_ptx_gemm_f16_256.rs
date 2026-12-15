@@ -6,7 +6,7 @@
 //! zero register spill) and 48 KB static XOR-swizzled SMEM (0 bank conflicts).
 //! Halves `W` VRAM reads vs `128x128` on large projection matrices (`16384x3072`, `3072x8192`).
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "ios")))]
 
 use std::fmt::Write;
 

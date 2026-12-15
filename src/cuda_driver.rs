@@ -4,7 +4,7 @@
 //! `nvrtc` / `cublas` dependencies, keeping Underkeel's ~1.5 MB standalone binary
 //! footprint on Windows and Linux.
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "ios")))]
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
 use std::ffi::{CStr, CString};

@@ -3,7 +3,7 @@
 //! Block: (256, 1, 1) = 8 warps (4x2 warp grid, 16x32 output tile per warp).
 //! Q8_0 block = 34 bytes (f16 scale + 32x i8). 4 threads per row x 64 rows = 256 threads.
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "ios")))]
 
 pub const PTX_MMA_Q8_0_64: &str = r#"
 // =========================================================================

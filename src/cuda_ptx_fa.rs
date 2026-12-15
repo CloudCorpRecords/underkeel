@@ -4,7 +4,7 @@
 //! into 8 KB of FP16 shared memory (sK[16x128] + sV[16x128]).
 //! Cuts global KV cache bandwidth & Q8_0 dequantization by 8x vs scalar attn_flash!
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "ios")))]
 
 pub const PTX_ATTN_PREFILL_TILED: &str = r#"
 // =========================================================================

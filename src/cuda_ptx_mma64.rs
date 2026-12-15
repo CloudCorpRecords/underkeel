@@ -4,7 +4,7 @@
 //! SMEM: 64x40 f16 (stride=80B -> zero bank conflicts), packed st.shared.b32 stores,
 //! 4x A-fragment register reuse across B0..B3.
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "ios")))]
 
 pub const PTX_MMA_Q4_K_64: &str = r#"
 // =========================================================================

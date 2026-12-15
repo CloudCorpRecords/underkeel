@@ -6,7 +6,7 @@
 //! FlashDecoding GQA attention (`F32`, `F16`, `Q8_0` KV), GPU embedding lookup,
 //! 2-stage GPU argmax, and GPU Delta-RoPE KV shifting.
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "ios")))]
 
 /// Full PTX module containing all Underkeel CUDA kernels.
 pub fn build_core_ptx() -> String {

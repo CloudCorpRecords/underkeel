@@ -1015,18 +1015,18 @@ struct GrouteLocals {
     eps: f32,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 /// ROUND16 (harness-only): BARE-probe sample store, filled by
 /// Runtime::submit_encoder under UNDERKEEL_BARE_PROBE.
 pub static PROBE_SAMPLES: std::sync::Mutex<Vec<(f64, f64, f64)>> =
     std::sync::Mutex::new(Vec::new());
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn probe_push(enc: f64, wall: f64, span: f64) {
     if let Ok(mut v) = PROBE_SAMPLES.lock() {
         v.push((enc, wall, span));
     }
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn probe_dump(label: &str) {
     let v = PROBE_SAMPLES.lock().map(|v| v.clone()).unwrap_or_default();
     if v.is_empty() {
@@ -1056,10 +1056,10 @@ pub fn probe_dump(label: &str) {
     eprintln!("[bare-probe] {label} overhead(wall-span) ms mean/p50/p95/max {:.3}/{:.3}/{:.3}/{:.3}", over.0, over.1, over.2, over.3);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn probe_push(_enc: f64, _wall: f64, _span: f64) {}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn probe_dump(_label: &str) {}
 
 pub struct GgufLlm {
@@ -2005,12 +2005,12 @@ impl GgufLlm {
     /// Owned copy of an activation slot's first `n` f32s. macOS views the
     /// unified-memory arena in place (Runtime::act_slice); other platforms
     /// copy out through Runtime::read_act, which carries the same contract.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn act_vec(&self, off: Act, n: usize) -> Vec<f32> {
         self.rt.act_slice(off, n).to_vec()
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn act_vec(&self, off: Act, n: usize) -> Vec<f32> {
         let mut v = vec![0.0f32; n];
         self.rt.read_act(off, &mut v);
@@ -2027,9 +2027,9 @@ impl GgufLlm {
             self.cached_tokens.push(tok);
             let off = self.graph.logits;
             let n = self.graph.vocab;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             return self.rt.act_slice(off, n);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             {
                 self.logits_buf = self.act_vec(off, n);
                 return &self.logits_buf;
@@ -2062,14 +2062,14 @@ impl GgufLlm {
     /// (submit_encoder / encode_segment / argmax_result) and has no CUDA
     /// counterpart in this build. Fail loud at the boundary rather than
     /// silently mis-forwarding; dense models never reach this path.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn forward_moe_fused(&mut self, _tok: u32) {
         panic!("MoE forward is Metal-only in this build (forward_moe_fused)");
     }
 
     /// One GPU submission per token: attention, router, and the selected
     /// experts. Expert ids never come back to the CPU.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn forward_moe_fused(&mut self, tok: u32) {
         // PHASE1 ABLATION (copy-only): UNDERKEEL_MOE_ABLATE=noexperts|noattn|nolmhead
         static ABL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -2341,7 +2341,7 @@ impl GgufLlm {
     /// selection); ids/weights are host-written into plan.bids /
     /// plan.bscales before the commit. Per-row math is bit-identical
     /// to the generic path (see core.rs mxfp4_grp_src).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn encode_experts_grouped(&mut self, li: usize, selected: &[(usize, f32)], last: bool) -> bool {
         let plan = self.moe.as_ref().expect("grouped MoE");
         let layer = &plan.layers[li];
@@ -2407,7 +2407,7 @@ impl GgufLlm {
     /// previous chained buffer). This body MUST stay in lockstep
     /// with encode_experts_grouped; the only difference is
     /// commit/wait policy.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn encode_experts_grouped_async(&mut self, li: usize, selected: &[(usize, f32)], last: bool) -> Option<metal::CommandBuffer> {
         let plan = self.moe.as_ref().expect("grouped MoE");
         let layer = &plan.layers[li];
@@ -2491,7 +2491,7 @@ impl GgufLlm {
     /// accumulation order differs from the CPU router's sequential
     /// dot, so exactness is judged by the routing-agreement readout
     /// and Gate 2, not assumed.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn encode_experts_groute_async(&mut self, li: usize, last: bool) -> Option<metal::CommandBuffer> {
         let l = self.groute_locals(li, last);
         let pos = self.pos;
@@ -2504,7 +2504,7 @@ impl GgufLlm {
 
     /// PHASE29: compute the copied-out values the groute experts
     /// body needs for layer `li` (see GrouteLocals).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn groute_locals(&self, li: usize, last: bool) -> GrouteLocals {
         let plan = self.moe.as_ref().expect("grouped MoE");
         let layer = &plan.layers[li];
@@ -2546,7 +2546,7 @@ impl GgufLlm {
     /// submit shape (Phase 28 chained single-buffer, Phase 29
     /// merged-layer and whole-token). One body, so the shapes
     /// cannot drift apart in math.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn encode_groute_body(runtime: &Runtime, enc: &metal::ComputeCommandEncoderRef, kv: &KvState, pos: usize, l: &GrouteLocals) {
         assert!(
             runtime.encode_moe_route_dot2(enc, l.router.off, l.bh, l.brouter, l.n_expert, l.hidden, l.k, l.norm, l.scale),
@@ -2584,7 +2584,7 @@ impl GgufLlm {
     /// groute experts body in the second. The caller pre-checks
     /// the segment is supported (forward_moe_groute's merged
     /// admission); the assert is the belt on those suspenders.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn encode_layer_groute_multi(&mut self, li: usize, last: bool, attn_ops: Vec<Op>) -> Option<metal::CommandBuffer> {
         let l = self.groute_locals(li, last);
         let pos = self.pos;
@@ -2608,7 +2608,7 @@ impl GgufLlm {
     /// head). This is NOT a persistent kernel: the same one-shot
     /// kernels, encoded once, in the same order — only the buffer
     /// boundaries move. The caller pre-checks every segment.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn encode_token_groute_multi(&mut self, layers: Vec<(Vec<Op>, GrouteLocals)>) -> Option<metal::CommandBuffer> {
         let pos = self.pos;
         let rt = &mut self.rt;
@@ -2644,7 +2644,7 @@ impl GgufLlm {
     /// experts buffer and reads bids/bscales back into ROUTE_DUMP
     /// format for the routing-agreement readout; it is not the hot
     /// path. UNDERKEEL_GPTOSS_TIMING=1 prints P28TIMING lines.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn forward_moe_groute(&mut self, tok: u32) {
         let n_layers = self.moe.as_ref().expect("MoE forward").layers.len();
         let pos = self.pos;
@@ -2872,7 +2872,7 @@ impl GgufLlm {
     /// attn(li+1) wait, hence after experts(li) completed.
     /// UNDERKEEL_GPTOSS_TIMING=1 prints P27TIMING lines (GPU spans
     /// per segment + CPU route/encode/wait split) every 64 tokens.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn forward_moe_async(&mut self, tok: u32) {
         let n_layers = self.moe.as_ref().expect("MoE forward").layers.len();
         let pos = self.pos;
@@ -3081,7 +3081,7 @@ impl GgufLlm {
         let grouped = self.moe_grouped_ok();
         // PHASE27: async submission structure (env-gated; grouped
         // admission required) — see forward_moe_async.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
         if grouped && self.moe_async_enabled() {
             // PHASE28: GPU-side routing (env-gated on top of the
@@ -3191,7 +3191,7 @@ impl GgufLlm {
             }
             let p26t2 = std::time::Instant::now();
             if !p26_has("experts") {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
                 {
                     let grouped_done = grouped
                         && self.encode_experts_grouped(li, &selected, li + 1 == n_layers);
@@ -3203,7 +3203,7 @@ impl GgufLlm {
                         );
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
                 {
                     let last = li + 1 == n_layers;
                     if !self.try_grouped_segment(li, &selected, last) {
@@ -3370,7 +3370,7 @@ impl GgufLlm {
     /// activation is SwigluOAI, and k <= 8.
     /// UNDERKEEL_CUDA_GPTOSS_GROUPED=0 forces the generic path
     /// (the correctness gate's control arm); unset or =1 admits.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn moe_grouped_admitted(&self, li: usize, k: usize) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| {
@@ -3391,7 +3391,7 @@ impl GgufLlm {
 
     /// OPT1: attempt the grouped expert segment; true on
     /// success, false to fall back to expert_ops.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn try_grouped_segment(
         &mut self,
         li: usize,
@@ -3427,7 +3427,7 @@ impl GgufLlm {
 
     /// macOS keeps its own MoE paths; the grouped CUDA segment
     /// never admits there.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn try_grouped_segment(
         &mut self,
         _li: usize,
@@ -3442,7 +3442,7 @@ impl GgufLlm {
     /// router weight is staged in the arena for the GPU kernel.
     /// UNDERKEEL_CUDA_GPTOSS_GPUROUTE=0 restores the OPT2 path
     /// (CPU route_layer) exactly.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn gpu_route_admitted(&self, li: usize) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| {
@@ -3459,7 +3459,7 @@ impl GgufLlm {
             && layer.router_w.is_some_and(|w| w.fmt == Fmt::F32)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn gpu_route_admitted(&self, _li: usize) -> bool {
         false
     }
@@ -3468,7 +3468,7 @@ impl GgufLlm {
     /// sum kernels into brouter), right after the layer's
     /// attention segment is encoded -- that segment's closing
     /// ResNorm writes bh, the router input. True when launched.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn gpu_route_launch(&mut self, li: usize) -> bool {
         if !self.gpu_route_admitted(li) {
             return false;
@@ -3498,7 +3498,7 @@ impl GgufLlm {
         )
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn gpu_route_launch(&mut self, _li: usize) -> bool {
         false
     }
@@ -3507,7 +3507,7 @@ impl GgufLlm {
     /// n_expert logits and run the literal CPU route_topk over
     /// them, so the selection (ids and weights) is the CPU
     /// route's, bitwise. None falls back to route_layer.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn gpu_route_finish(&mut self, li: usize) -> Option<Vec<(usize, f32)>> {
         let (n_expert, k, norm, scale, brouter) = {
             let plan = self.moe.as_ref().unwrap();
@@ -3529,12 +3529,12 @@ impl GgufLlm {
         Some(selected)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn gpu_route_finish(&mut self, _li: usize) -> Option<Vec<(usize, f32)>> {
         None
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn moe_token(&self) -> u32 {
         // OPT5: GPU argmax over the logits (argmax_tie_f32, whose
         // combine is the CPU scan's total order, so ties resolve
@@ -3565,7 +3565,7 @@ impl GgufLlm {
         best_i
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn moe_token(&self) -> u32 {
         // ROUND13 (copy-only): direct selection check. With
         // UNDERKEEL_ROUTE_SEL_CHECK=<path>, append the LAST layer's
@@ -3619,7 +3619,7 @@ impl GgufLlm {
     }
 
     pub fn reset_timing_stats(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
         if let Ok(mut v) = PROBE_SAMPLES.lock() {
             v.clear();
@@ -3762,14 +3762,14 @@ impl GgufLlm {
     /// returns false with zero state change, and no stock path calls it.
     /// On success advances `self.pos` by toks.len() (KV appended per
     /// position by the StdPrep loop, exactly as sequential decode does).
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     pub fn forward_moe_verify(&mut self, _toks: &[u32]) -> bool {
         // The MoE spec-verify path is Metal-only in this build; false is
         // this function's documented unavailable state (zero state change).
         false
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn forward_moe_verify(&mut self, toks: &[u32]) -> bool {
         if std::env::var("UNDERKEEL_SPEC_VERIFY").map(|v| v != "1").unwrap_or(true) {
             return false;
@@ -4162,7 +4162,7 @@ impl GgufLlm {
     /// GEMM-friendly dims. PROMOTED 2026-12-05: default ON;
     /// UNDERKEEL_CUDA_MOE_PREFILL=0 is the verified opt-out back
     /// to the per-token prefill. See RAZER-GPTOSS-C2.md.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn moe_prefill_cuda_ok(&self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| {
@@ -4200,7 +4200,7 @@ impl GgufLlm {
         })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn moe_prefill_cuda_ok(&self) -> bool {
         false
     }
@@ -4215,7 +4215,7 @@ impl GgufLlm {
     /// combine into bacc) plus the tail ResNorm. The prediction
     /// (final chunk only) is the lm head over the last row,
     /// argmaxed by the stock moe_token.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn prefill_moe_chunk(&mut self, tokens: &[u32], want_pred: bool) -> Option<u32> {
         let t = tokens.len();
         let start_pos = self.pos;
@@ -4384,7 +4384,7 @@ impl GgufLlm {
                 None
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn prefill_moe_chunk(&mut self, tokens: &[u32], want_pred: bool) -> Option<u32> {
         let t_n = tokens.len();
         let hidden = self.cfg.hidden;

@@ -443,7 +443,7 @@ impl GemmaModel {
     fn matvec_impl(&self, name: &str, x: &[f32]) -> Vec<f32> {
         let (raw, dtype, inn, out) = self.raw(name);
         assert_eq!(x.len(), inn, "{name} input width");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if metal_enabled() {
             if dtype == 2 {
                 if let Some(y) = metal_q4::matvec(self.ptr as *const u8, self.len,
@@ -497,7 +497,7 @@ impl GemmaModel {
     }
 
     fn matvec_multi_impl(&self, names: &[&str], x: &[f32]) -> Vec<Vec<f32>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             if metal_enabled() {
                 let mut reqs = Vec::with_capacity(names.len());
@@ -553,7 +553,7 @@ impl GemmaModel {
 // same op order as matvec_q4_0_row, then thread 0 sums the per-block
 // partials in block order. Q6_K uses a simd_sum reduction. Correctness is
 // enforced by the token-exactness gate, not assumed.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) mod metal_q4 {
     use metal::*;
     use std::collections::HashMap;
@@ -3566,11 +3566,11 @@ pub struct BenchQ4 {
     pub max_diff3: Option<f32>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn bench_q4(inn: usize, out: usize, iters: usize) -> Option<BenchQ4> {
     metal_q4::bench_q4(inn, out, iters)
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn bench_q4(_inn: usize, _out: usize, _iters: usize) -> Option<BenchQ4> { None }
 
 /// Result of the standalone Q6_K kernel microbenchmark (SPEED phase 5).
@@ -3595,11 +3595,11 @@ pub struct BenchQ6K {
     pub max_diff5: Option<f32>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn bench_q6k(inn: usize, out: usize, iters: usize) -> Option<BenchQ6K> {
     metal_q4::bench_q6k(inn, out, iters)
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn bench_q6k(_inn: usize, _out: usize, _iters: usize) -> Option<BenchQ6K> { None }
 
 /// Result of the Q6_K plateau discriminator bench (diagnostic
@@ -3616,17 +3616,17 @@ pub struct BenchQ6Disc {
     pub alu_gbs: Option<f64>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn bench_q6k_disc(inn: usize, out: usize, iters: usize) -> Option<BenchQ6Disc> {
     metal_q4::bench_q6k_disc(inn, out, iters)
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn bench_q6k_disc(_inn: usize, _out: usize, _iters: usize) -> Option<BenchQ6Disc> { None }
 
 /// Metal dispatch stats (commit+wait wall time per kernel family).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn metal_stats() -> Option<String> { metal_q4::stats_string() }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn metal_stats() -> Option<String> { None }
 
 fn metal_enabled() -> bool {
@@ -4391,7 +4391,7 @@ pub struct GemmaCache {
     /// GPU-resident KV state (SPEED phase 3): Some while the Metal
     /// resident path owns this cache's forward steps. The CPU k/v Vecs
     /// stay empty until a capacity migration copies the GPU cache back.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub gpu: Option<metal_q4::GpuCache>,
     /// General-core KV state (CORE extraction phase): Some while the
     /// runtime-core path owns this cache's forward steps. Same
@@ -4410,7 +4410,7 @@ impl GemmaCache {
             v: vec![Vec::new(); layers],
             len: 0,
             max_ctx: max_ctx.max(256),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             gpu: None,
             core: None,
         }
@@ -4598,7 +4598,7 @@ impl GemmaModel {
     /// Pipelined greedy decode of `count` steps starting from `first_tok`
     /// (zero CPU-GPU sync bubbles between tokens when GEMMA_ASYNC_DECODE is active).
     pub fn forward_greedy_steps(&self, first_tok: u32, count: usize, cache: &mut GemmaCache) -> Vec<u32> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if metal_enabled() && core_enabled() {
             let async_on = match std::env::var("GEMMA_ASYNC_DECODE") {
                 Ok(v) => v != "0" && v != "off",
@@ -4625,7 +4625,7 @@ impl GemmaModel {
     /// on the general core when GEMMA_GPU_ARGMAX is active, avoiding the 1 MB
     /// logits readback and CPU scan).
     pub fn forward_greedy(&self, token: u32, cache: &mut GemmaCache) -> u32 {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if metal_enabled() && core_enabled() {
             let gpu_argmax = match std::env::var("GEMMA_GPU_ARGMAX") {
                 Ok(v) => v != "0" && v != "off",
@@ -4655,7 +4655,7 @@ impl GemmaModel {
         // token, activations + KV cache on GPU). Engages only under
         // GEMMA_METAL=1 with every debug toggle at its verified default;
         // any other configuration keeps the mixed CPU/Metal path below.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if metal_enabled() {
             // CORE extraction phase: the general runtime core is opt-in
             // (GEMMA_CORE=1) and tried first; the hand-rolled resident

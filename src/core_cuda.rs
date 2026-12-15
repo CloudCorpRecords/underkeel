@@ -1,8 +1,8 @@
-//! Keel CUDA GPU Runtime (`#[cfg(not(target_os = "macos"))]`) — mirrors `core.rs`'s
+//! Keel CUDA GPU Runtime (`#[cfg(not(any(target_os = "macos", target_os = "ios")))]`) — mirrors `core.rs`'s
 //! Metal `Runtime` & `KvState` API 1:1 on top of the zero-dependency CUDA Driver API
 //! (`nvcuda.dll` / `libcuda.so.1`) and JIT-compiled PTX 7.0 kernels.
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "ios")))]
 
 use crate::core::{align256, Act, Addr, Fmt, Graph, KvFmt, Op, TensorRef};
 use crate::cuda_driver::{

@@ -8,7 +8,7 @@
 //! 3. 4-token register-tiled prefill kernels (`matvec_q4_k_b4`, `matvec_q8_0_b4`,
 //!    `matvec_q4_0_b4`, `matvec_q6_k_b4`) — 4x less VRAM weight traffic during prompt prefill.
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "ios")))]
 
 pub const PTX_OPT_KERNELS: &str = r#"
 // =========================================================================

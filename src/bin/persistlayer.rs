@@ -1,9 +1,9 @@
 // This harness drives the Metal framework directly and is macOS-only;
 // off macOS the bin builds as a stub so the workspace compiles.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn main() {}
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod imp {
 // ROUND17 Phase 13 — persistent-layer milestone 1 (harness-only, engine untouched).
 // One MoE layer's expert block (router -> topk -> dual gate+up -> down ->
@@ -678,7 +678,7 @@ pub fn main() {
 }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn main() {
     imp::main();
 }

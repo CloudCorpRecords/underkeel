@@ -31,10 +31,10 @@
 //! barrier + kernel latency). See the experiment log's Step 0 design
 //! entry for the fold list (F1-F6) and the per-step measurements.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use metal::*;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub use crate::core_cuda::{read_buffer_f16_as_f32, read_buffer_f32, runtime, KvState, Runtime};
 
 // ---------------------------------------------------------------------
@@ -1007,7 +1007,7 @@ impl KvFmt {
 
 /// Per-cache GPU KV state owned by the core path. The buffer holds all
 /// layers' K and V regions; `k_off`/`v_off` are byte offsets per layer.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub struct KvState {
     pub buf: Option<Buffer>,
     pub k_off: Vec<u64>,
@@ -1018,7 +1018,7 @@ pub struct KvState {
     pub kv_fmt: KvFmt,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl KvState {
     /// A state that permanently declines the core path (the cache's KV
     /// already lives on the CPU, or a capacity migration happened).
@@ -1037,7 +1037,7 @@ impl KvState {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn read_buffer_f32(buf: &Buffer, byte_off: u64, dst: &mut [f32]) {
     unsafe {
         let src = (buf.contents() as *const u8).add(byte_off as usize) as *const f32;
@@ -1045,7 +1045,7 @@ pub fn read_buffer_f32(buf: &Buffer, byte_off: u64, dst: &mut [f32]) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn write_buffer_f32(buf: &Buffer, byte_off: u64, src: &[f32]) {
     unsafe {
         let dst = (buf.contents() as *mut u8).add(byte_off as usize) as *mut f32;
@@ -1055,7 +1055,7 @@ pub fn write_buffer_f32(buf: &Buffer, byte_off: u64, src: &[f32]) {
 
 /// Widen an f16 region of a core buffer into f32 (KV migration
 /// readback for f16 states; round 3).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn read_buffer_f16_as_f32(buf: &Buffer, byte_off: u64, dst: &mut [f32]) {
     fn f16_to_f32(h: u16) -> f32 {
         let sign = ((h >> 15) & 1) as u32;
@@ -1100,7 +1100,7 @@ pub fn read_buffer_f16_as_f32(buf: &Buffer, byte_off: u64, dst: &mut [f32]) {
 // reduction ORDER differs from rms_norm_g (64 threads / 2 simdgroups
 // vs 256 / 8), so inv can differ in the last ulp; the token gate
 // arbitrates, as it did for every earlier reduction-order change.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_Q4V2R: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -1183,7 +1183,7 @@ kernel void matvec_q4_0_v2r(
 // matvec_q6_k_v2 verbatim except the activation loads apply
 // inv * w[col] from the same redundant per-threadgroup reduction,
 // and the softcap epilogue is unchanged.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_Q6KV2R: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -1277,7 +1277,7 @@ kernel void matvec_q6_k_v2r(
 // f32 and avoids the MSL fast-math tanh NaN. No reduction, purely
 // elementwise, so the fold is arithmetically exact, not just
 // gate-close. The separate act stage disappears.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_Q4V2A: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -1369,7 +1369,7 @@ kernel void matvec_q4_0_v2a(
 // (same scores array, same reduction pattern), so the only
 // numerical deltas vs the staged chain are the norm reduction
 // orders — gate-arbitrated as before.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_ATTN_PREP: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -1509,7 +1509,7 @@ kernel void attn_prep_g(
 // (llama.cpp/LM Studio also run f16 KV); it is gated against LM
 // Studio greedy + top-20 logit overlap, never token-exactness vs
 // the f32 reference. See the round-3 entry in the experiment log.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_KVF16: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -1849,7 +1849,7 @@ kernel void attn_g_v2_f16(
 // ushort<<16 bit trick (BF16 is NOT f16). Per group:
 // dot = scale * sum(q_j * x_j) + bias * sum(x_j), the bias sum
 // accumulated over the thread's half-group while loading x.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_MLXQ4: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -1921,7 +1921,7 @@ kernel void matvec_mlx_q4(
 // safetensors header is the authority). Per group:
 // dot = scale * sum(q_j * x_j) + bias * sum(x_j); each lane pair
 // covers one full group (two 64-element halves).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_MLXQ2: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -2006,7 +2006,7 @@ kernel void matvec_mlx_q2(
 // chains per row, four rows interleaved). Same grid geometry as
 // v1: threadgroup = 2 simdgroups x 4 rows. Selected by
 // BONSAI_Q2_V2 (see Runtime); v1 remains the fallback.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_MLXQ2V2: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -2108,7 +2108,7 @@ kernel void matvec_mlx_q2_v2(
 // element (3 ops). The raw activation sum for the bias term
 // is accumulated before prescaling. Same RAW layout, same
 // grid geometry as v1/v2. Selected by BONSAI_Q2_V3.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_MLXQ2V3: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -2215,7 +2215,7 @@ kernel void matvec_mlx_q2_v3(
 // x holds k vectors of `inn` floats; y receives k vectors of
 // `out_rows` floats. Accumulators are a flat [4 rows x 8] array;
 // k <= 8 by construction (the driver builds k = 4 or 5).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_MLXQ2B: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -2318,7 +2318,7 @@ kernel void matvec_mlx_q2_b(
 // (head, position) threadgroup grid — position j attends over
 // KV rows 0..=pos0+j, reading its q row from the per-position
 // q array. No window (Bonsai full-attention layers are unwindowed).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_ATTN_B: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -2383,7 +2383,7 @@ kernel void attn_g_b(
 // recurrence, the gated norm. All math mirrors qwen35.rs's
 // delta_block exactly (f32; reduction orders differ, the token
 // gate arbitrates).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_DELTA: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -2508,7 +2508,7 @@ kernel void delta_gnorm_g(
 // arena bound per-operand at byte offsets, weights are the weight
 // arena, recurrent state is the state buffer, params via set_bytes.
 // ---------------------------------------------------------------------
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_Q4X: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -7824,7 +7824,7 @@ kernel void q4x_shared_gate_b(device const float* cur [[buffer(0)]],
 "#;
 
 // GQA head prep for gated full attention (Qwen3.5): see Op::HeadPrep.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_HEADPREP: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -7899,7 +7899,7 @@ kernel void head_prep_g(
 "#;
 
 // Small elementwise ops for the 122B graph (SwiGLU, gates, FMA, zero).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MSL_SMALL2: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -7960,7 +7960,7 @@ kernel void zero_g(
 }
 "#;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 struct Pipes {
     q4v1: ComputePipelineState,
     q4v2: Option<ComputePipelineState>,
@@ -12632,7 +12632,7 @@ kernel void argmax_p2_b(
 }
 "#;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub struct Runtime {
     device: Device,
     queue: CommandQueue,
@@ -13167,7 +13167,7 @@ kernel void keel_mxfp4_down(
 }
 
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn pipe(device: &Device, lib_src: &str, func: &str) -> Result<ComputePipelineState, String> {
     let lib = device
         .new_library_with_source(lib_src, &CompileOptions::new())
@@ -13178,7 +13178,7 @@ fn pipe(device: &Device, lib_src: &str, func: &str) -> Result<ComputePipelineSta
         .map_err(|e| format!("pipeline {func}: {e:?}"))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn pipe_opt(device: &Device, lib_src: &str, func: &str) -> Option<ComputePipelineState> {
     match pipe(device, lib_src, func) {
         Ok(p) => Some(p),
@@ -13203,7 +13203,7 @@ fn pipe_opt(device: &Device, lib_src: &str, func: &str) -> Option<ComputePipelin
 /// k selected experts re-derives w/x per slot and accumulates
 /// scales[slot] * dot into registers, so the per-slot output buffer and
 /// the separate FMA pass disappear. Needles asserted.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn combine_indexed_expert_msl(src: String, stride: u64, rows: u64, x_stride: u64, groups: u64, q6k: bool) -> String {
     let src = indexed_expert_msl(src, stride, rows, x_stride, groups);
     let needle = "    device const uint* eid [[buffer(3)]],";
@@ -13722,7 +13722,7 @@ fn needle_start(src: &str, needle: &str) -> usize {
 /// 3 = expert staging buffer (whole). In-place ops are modeled as
 /// writes only: a write conflicts with earlier reads AND writes and
 /// with later reads AND writes, which covers the read side exactly.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 struct Acc {
     space: u8,
     lo: u64,
@@ -13730,7 +13730,7 @@ struct Acc {
     write: bool,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn acc_act(v: &mut Vec<Acc>, off: u64, bytes: u64, write: bool) {
     v.push(Acc { space: 0, lo: off, hi: off + bytes, write });
 }
@@ -13739,7 +13739,7 @@ fn acc_act(v: &mut Vec<Acc>, off: u64, bytes: u64, write: bool) {
 /// op must act as a full barrier: its accesses are not modeled
 /// exactly (DeltaStep / HeadPrep state machinery, prologue matvecs),
 /// so nothing may overlap it in a concurrent dispatch stream.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn op_access(op: &Op, pos: usize, v: &mut Vec<Acc>) -> bool {
     match op {
         Op::Matvec { x, y, inn, out, pro, .. } => {
@@ -14099,7 +14099,7 @@ fn op_access(op: &Op, pos: usize, v: &mut Vec<Acc>) -> bool {
 /// for everything after. Ops sharing a level have no conflicts and
 /// may execute concurrently; the encoder separates levels with
 /// explicit buffer barriers.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn op_levels(ops: &[Op], pos: usize) -> Vec<u32> {
     // (space, lo, hi, last write level, last read level)
     let mut regions: Vec<(u8, u64, u64, i64, i64)> = Vec::new();
@@ -14165,7 +14165,7 @@ fn op_levels(ops: &[Op], pos: usize) -> Vec<u32> {
     levels
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl Runtime {
     pub fn new() -> Option<Runtime> {
         use crate::gemma::metal_q4::{MSL, MSL_GPU, MSL_Q4V2, MSL_Q4V3, MSL_Q6K, MSL_Q6KV2, MSL_Q6KV3, MSL_Q6KV5};
@@ -25652,7 +25652,7 @@ kernel void moe_route1(
 
 /// The shared core runtime (one per process, like the hand-rolled
 /// path's Ctx). `None` inside = Metal unavailable; the core declines.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn runtime() -> &'static std::sync::Mutex<Option<Runtime>> {
     static RT: std::sync::OnceLock<std::sync::Mutex<Option<Runtime>>> = std::sync::OnceLock::new();
     RT.get_or_init(|| std::sync::Mutex::new(Runtime::new()))

@@ -5,7 +5,7 @@
 //! memory tiles (4 KB SMEM/CTA for high SM occupancy), dequantizing `Q4_K`, `Q8_0`,
 //! and `Q4_0` weights on the fly with 2x register reuse along N.
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "ios")))]
 
 pub fn build_mma_ptx() -> String {
     let mut s = String::with_capacity(28 * 1024);

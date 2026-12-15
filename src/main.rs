@@ -216,11 +216,11 @@ fn main() {
                 let url = format!("http://{host}:{port}/");
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(350));
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
                     let _ = std::process::Command::new("open").arg(&url).status();
                     #[cfg(target_os = "windows")]
                     let _ = std::process::Command::new("cmd").args(["/C", "start", "", &url]).status();
-                    #[cfg(all(unix, not(target_os = "macos")))]
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
                     let _ = std::process::Command::new("xdg-open").arg(&url).status();
                 });
             }
@@ -232,14 +232,14 @@ fn main() {
         "chainprobe" => {
             // PHASE29 (harness-only): micro-price of command-buffer
             // handoff components; see Runtime::chain_probe.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             {
                 let k: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(470);
                 let reps: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
                 let mut rt = underkeel::core::Runtime::new().expect("Metal CORE runtime init failed");
                 rt.chain_probe(k, reps);
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             {
                 eprintln!("chainprobe is a Metal harness probe; not available in this build");
                 std::process::exit(1);

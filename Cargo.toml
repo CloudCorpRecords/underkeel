@@ -7,6 +7,11 @@ license = "MIT"
 keywords = ["llm", "metal", "apple-silicon", "gguf", "inference"]
 categories = ["command-line-utilities", "science"]
 
+[lib]
+name = "underkeel"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
 [[bin]]
 name = "underkeel"
 path = "src/main.rs"
@@ -16,7 +21,7 @@ rayon = "1.10"
 serde_json = "1.0"
 libc = "0.2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 metal = "0.29"
 
 [profile.release]
