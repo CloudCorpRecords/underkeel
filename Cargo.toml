@@ -1,6 +1,6 @@
 [package]
 name = "underkeel"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 description = "High-throughput local LLM runtime & Keel Metal kernel compiler for Apple Silicon"
 license = "MIT"
