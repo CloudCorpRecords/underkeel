@@ -18,6 +18,12 @@ python tests/soak_server.py target/cpu/release/underkeel.exe --backend cpu
 
 The soak test requires a local llama3.2:3b. It starts one private child, changes the expected number on every request and checks the response and health without retries. Use --long for repeated prompt processing. The backend argument verifies the actual execution path after loading. It does not select the device. GPU kernel tests are excluded from the disable-cuda build.
 
+## Buffered chat cancellation
+
+Run `python tests/server_reliability.py path/to/underkeel.exe llama3.2:1b --disconnect` with a local model on CPU. The test exercises the queue, early decode termination, a following request and HTTP half-close compatibility.
+
+For non-streaming `POST /v1/chat/completions`, clients that keep their request socket open until the response may set `"cancel_on_disconnect": true`. The server treats EOF as cancellation before generation and at text callbacks during decode. It records status 499 in the local request log. A model load or prompt prefill already underway may finish first. Leave this option off for clients or intermediaries that half-close the connection while awaiting a reply.
+
 ## Standard build
 
 Run from a Windows checkout with the NVIDIA driver installed. Use a local stock GGUF visible to `underkeel list`. No downloads or credentials are required by the smoke test.

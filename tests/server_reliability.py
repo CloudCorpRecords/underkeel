@@ -35,6 +35,49 @@ def reject(headers, expected, *, at_limit=False):
             assert line.startswith(b"HTTP/1.1 " + expected), line
 
 
+def verify_disconnect():
+    """Drop one buffered chat during decode and one while it waits for the model."""
+    path = "/v1/chat/completions"
+    prompt = {"model": model, "stream": False, "temperature": 0, "max_tokens": 2,
+              "messages": [{"role": "user", "content": "Count from 1 to 1000, writing every integer."}]}
+    expected = request(path, prompt, timeout=120)["choices"]
+    # An ordinary HTTP caller may half-close its request side and keep reading.
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    try:
+        conn.request("POST", path, json.dumps(prompt))
+        conn.sock.shutdown(socket.SHUT_WR)
+        assert json.loads(conn.getresponse().read())["choices"] == expected
+    finally:
+        conn.close()
+    print("PASS default HTTP half-close still receives a complete answer", flush=True)
+    active = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    queued = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        active.request("POST", path, json.dumps(dict(prompt, max_tokens=128, cancel_on_disconnect=True)))
+        deadline = time.monotonic() + 15
+        while not request("/api/status")["busy"]:
+            assert time.monotonic() < deadline, "no active decode"
+            time.sleep(.05)
+        queued.request("POST", path, json.dumps(dict(prompt, cancel_on_disconnect=True)))
+        queued.close()
+        time.sleep(.3)
+    finally:
+        active.close()
+        queued.close()
+    deadline = time.monotonic() + 45
+    while True:
+        logs = request("/api/logs")["logs"]
+        stops = sorted(row["tokens"] for row in logs if row["status"] == 499 and row["path"] == path)
+        if len(stops) == 2:
+            break
+        assert time.monotonic() < deadline, ("missing cancellations", stops)
+        time.sleep(.1)
+    assert stops[0] == 0 and 0 < stops[1] < 128, stops
+    assert request(path, dict(prompt, cancel_on_disconnect=True), timeout=120)["choices"] == expected
+    assert not request("/api/status")["busy"]
+    print("PASS queued and active disconnects, next identical request completed, engine idle", stops, flush=True)
+
+
 def verify():
     deadline = time.monotonic() + 60
     while True:
@@ -67,6 +110,9 @@ def verify():
     assert usage["prefix_cache_hits"] == usage["prompt_tokens"] - 1 > 0, usage
     assert status["prefix_hits"] == usage["prefix_cache_hits"], (status["prefix_hits"], usage["prefix_cache_hits"])
     print("PASS status matches repeated-prompt cache usage", flush=True)
+
+    if "--disconnect" in sys.argv:
+        verify_disconnect()
 
     def complete(i):
         result = request("/v1/chat/completions", {

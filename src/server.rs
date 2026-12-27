@@ -648,6 +648,28 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>,
     dispatch(stream, shared, method, raw_target, body_bytes, t_req);
 }
 
+/// Check only sockets that opted into EOF cancellation. HTTP clients that
+/// half-close their write side after sending a request must leave this off.
+/// This worker exclusively owns the socket. Never consume pipelined bytes.
+fn client_gone(stream: &TcpStream) -> bool {
+    use std::io::ErrorKind;
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let result = stream.peek(&mut [0u8; 1]);
+    if stream.set_nonblocking(false).is_err() {
+        return true;
+    }
+    match result {
+        Ok(0) => true,
+        Err(err) => matches!(
+            err.kind(),
+            ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::NotConnected
+        ),
+        _ => false,
+    }
+}
+
 fn dispatch(mut stream: TcpStream, shared: Arc<SharedServer>, method: &str,
             raw_target: &str, body_bytes: Vec<u8>, t_req: Instant) {
     let path = raw_target.split('?').next().unwrap_or(raw_target);
@@ -1217,7 +1239,16 @@ fn dispatch(mut stream: TcpStream, shared: Arc<SharedServer>, method: &str,
             if has_tools {
                 messages = inject_tools_prompt(&messages, &tools_defs);
             }
+            let cancel_on_eof = !do_stream
+                && req.get("cancel_on_disconnect").and_then(Value::as_bool) == Some(true);
             let mut slot = shared.slot.lock().unwrap();
+            // A queued caller may already be gone. Avoid switching the resident
+            // model or starting prefill on its behalf.
+            if cancel_on_eof && client_gone(&stream) {
+                drop(slot);
+                log_request(&shared, method, path, 499, t_req, model_req, 0, 0.0);
+                return;
+            }
             let default_ng = slot.ngram_k;
             let opts = parse_opts(&req, default_ng);
             if let Ok(mut t) = shared.telemetry.lock() {
@@ -1392,7 +1423,26 @@ fn dispatch(mut stream: TcpStream, shared: Arc<SharedServer>, method: &str,
                 drop(slot);
                 log_request(&shared, method, path, 200, t_req, &model_id, rep.generated_tokens, tps);
             } else {
-                let rep = eng.chat_stream(&messages, &opts, |_| true);
+                // Keep the default protocol unchanged. Opted-in callers can
+                // abandon a buffered completion without occupying the engine
+                // for the rest of the decode budget.
+                let mut cancelled = cancel_on_eof && client_gone(&stream);
+                if cancelled {
+                    if let Ok(mut t) = shared.telemetry.lock() {
+                        t.busy = false;
+                    }
+                    drop(slot);
+                    log_request(&shared, method, path, 499, t_req, &model_id, 0, 0.0);
+                    return;
+                }
+                let mut last_probe = Instant::now();
+                let rep = eng.chat_stream(&messages, &opts, |_| {
+                    if cancel_on_eof && last_probe.elapsed().as_millis() >= 100 {
+                        last_probe = Instant::now();
+                        cancelled = client_gone(&stream);
+                    }
+                    !cancelled
+                });
                 let tps = rep.generated_tokens as f64 / rep.decode_s.max(1e-9);
                 if let Ok(mut t) = shared.telemetry.lock() {
                     t.sync_from_engine(eng, default_ng);
@@ -1401,6 +1451,10 @@ fn dispatch(mut stream: TcpStream, shared: Arc<SharedServer>, method: &str,
                     t.busy = false;
                 }
                 drop(slot);
+                if cancelled {
+                    log_request(&shared, method, path, 499, t_req, &model_id, rep.generated_tokens, tps);
+                    return;
+                }
                 let (msg_obj, final_finish) = if has_tools {
                     let (clean, calls) = parse_tool_calls(&rep.text, &tool_names, &call_prefix);
                     if !calls.is_empty() {
