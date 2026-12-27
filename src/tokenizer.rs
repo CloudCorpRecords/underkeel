@@ -64,7 +64,7 @@ fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
 
 impl Tokenizer {
     pub fn from_gguf<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
-        let mut f = File::open(path)?;
+        let mut f = std::io::BufReader::new(File::open(path)?);
         let td = parse_tokenizer_data(&mut f)?;
         Ok(Self::from_data(td))
     }

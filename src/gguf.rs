@@ -230,7 +230,7 @@ impl SplitSet {
     /// Returns `Ok(None)` when the file is not split.
     pub fn open<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Option<SplitSet>> {
         let path = path.as_ref();
-        let mut f = std::fs::File::open(path)?;
+        let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
         let hdr = parse_typed(&mut f)?;
         drop(f);
         let count = split_count(&hdr);
@@ -245,7 +245,7 @@ impl SplitSet {
                     format!("split GGUF (count {count}) but path '{}' has no -NNNNN-of-NNNNN name", path.display()),
                 )
             })?;
-            let mut sf = std::fs::File::open(&p)?;
+            let mut sf = std::io::BufReader::new(std::fs::File::open(&p)?);
             let sh = parse_typed(&mut sf)?;
             drop(sf);
             let no = sh.get("split.no").and_then(|v| v.as_u64()).unwrap_or(i as u64) as usize;
@@ -503,6 +503,33 @@ mod tests {
         f.write_all(&hdr).unwrap();
         f.write_all(&data).unwrap();
         data_start
+    }
+
+    #[test]
+    fn buffered_metadata_preserves_mapped_tensor_offsets() {
+        let path = std::env::temp_dir().join(format!("uk-buffered-{}.gguf", std::process::id()));
+        let tag = "vocabulary".repeat(4097);
+        let payload = 7.25f32.to_le_bytes();
+        let start = write_gguf(
+            &path,
+            &|out| {
+                w_kv_str(out, "general.name", &tag);
+                w_kv_u32(out, "general.alignment", 32);
+            },
+            2,
+            &[("after.metadata", &[1], 0, &payload)],
+        );
+        {
+            let mapped = crate::gguf_llm::GgufModel::open(&path).unwrap();
+            let header = &mapped.hdr;
+            assert_eq!(header.data_start, start);
+            assert_eq!(header.get("general.name").and_then(|v| v.as_str()), Some(tag.as_str()));
+            assert_eq!(mapped.tensor_bytes(&header.tensors[0]).unwrap(), &payload);
+        }
+        // Truncation during metadata must still surface a parse error.
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(8193).unwrap();
+        assert!(crate::gguf_llm::GgufModel::open(&path).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

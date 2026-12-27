@@ -210,7 +210,7 @@ impl GgufModel {
                 Ok(Self { hdr, mmaps, data_starts, tensor_shard })
             }
             None => {
-                let mut f = File::open(path.as_ref())?;
+                let mut f = std::io::BufReader::new(File::open(path.as_ref())?);
                 let hdr = parse_typed(&mut f)?;
                 drop(f);
                 let data_start = hdr.data_start;
@@ -1094,7 +1094,7 @@ impl GgufLlm {
     }
 
     pub fn load_with_kv<P: AsRef<Path>>(path: P, max_ctx: usize, kv_fmt: KvFmt) -> std::io::Result<Self> {
-        let mut f = File::open(path.as_ref()).expect("open gguf");
+        let mut f = std::io::BufReader::new(File::open(path.as_ref()).expect("open gguf"));
         let vocab_strs = parse_vocab(&mut f).unwrap_or_default();
         drop(f);
 

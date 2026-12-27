@@ -243,7 +243,7 @@ pub fn peek_gguf_info(path: &Path) -> (String, String, usize) {
         Ok(f) => f,
         Err(_) => return ("unknown".to_string(), quant, 4096),
     };
-    let hdr = match parse_typed(&mut f) {
+    let hdr = match parse_typed(&mut std::io::BufReader::new(&mut f)) {
         Ok(h) => h,
         Err(_) => return ("unknown".to_string(), quant, 4096),
     };

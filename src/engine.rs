@@ -213,7 +213,7 @@ impl UnderkeelEngine {
         kv_fmt: KvFmt,
     ) -> std::io::Result<Self> {
         let p = path.as_ref();
-        let mut f = File::open(p)?;
+        let mut f = std::io::BufReader::new(File::open(p)?);
         let hdr = parse_typed(&mut f)?;
         let arch = hdr
             .get("general.architecture")
