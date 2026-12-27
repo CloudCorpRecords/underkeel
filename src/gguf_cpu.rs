@@ -35,6 +35,32 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 
+// The token dimension is contiguous so the compiler can issue packed
+// operations without changing the order of any one token's dot product.
+const BLOCK: usize = 16;
+
+fn pack_tokens(xs: &[Vec<f32>], cols: usize) -> Vec<[f32; BLOCK]> {
+    let mut packed = vec![[0.0; BLOCK]; cols];
+    for (lane, x) in xs.iter().enumerate() {
+        assert_eq!(x.len(), cols);
+        for (dst, &value) in packed.iter_mut().zip(x) {
+            dst[lane] = value;
+        }
+    }
+    packed
+}
+
+#[inline]
+fn project_row(weights: &[f32], inputs: &[[f32; BLOCK]]) -> [f32; BLOCK] {
+    let mut sums = [-0.0f32; BLOCK];
+    for (&weight, values) in weights.iter().zip(inputs) {
+        for i in 0..BLOCK {
+            sums[i] += weight * values[i];
+        }
+    }
+    sums
+}
+
 /// One layer's weights: norms copied out as f32 at load, matrices
 /// kept as GGUF tensor handles into the mmap.
 struct CpuLayer {
@@ -479,14 +505,23 @@ impl CpuLlm {
         let n = xs.len();
         let bytes = self.model.tensor_bytes(t).expect("tensor range checked at load");
         let rb = row_bytes(t.dtype, cols).expect("dtype admitted at load");
+        let packed = (n >= BLOCK / 2 && n <= BLOCK
+            && std::env::var_os("UNDERKEEL_CPU_SCALAR_PROJECT").is_none())
+            .then(|| pack_tokens(xs, cols));
         let mut out = vec![0f32; rows * n];
         out.par_chunks_mut(n).enumerate().for_each_init(
             || vec![0f32; cols],
             |w, (r, dst)| {
                 dequant_row(t.dtype, &bytes[r * rb..(r + 1) * rb], w);
-                for (o, x) in dst.iter_mut().zip(xs) {
-                    *o = w.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-                    if let Some(b) = bias {
+                if let Some(inputs) = &packed {
+                    dst.copy_from_slice(&project_row(w, inputs)[..n]);
+                } else {
+                    for (o, x) in dst.iter_mut().zip(xs) {
+                        *o = w.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                    }
+                }
+                if let Some(b) = bias {
+                    for o in dst {
                         *o += b[r];
                     }
                 }
@@ -504,7 +539,7 @@ impl CpuLlm {
             }
             return;
         }
-        for block in tokens.chunks(16) {
+        for block in tokens.chunks(BLOCK) {
             self.prefill_block(block);
         }
     }
@@ -677,6 +712,22 @@ mod prefill_tests {
     use super::*;
 
     #[test]
+    fn packed_rows_preserve_scalar_order() {
+        for width in [1, 7, 32, 257, 2048] {
+            let weights: Vec<_> = (0..width).map(|i| (i as f32 * 0.123).cos()).collect();
+            for n in 8..=BLOCK {
+                let xs: Vec<Vec<_>> = (0..n).map(|lane| (0..width)
+                    .map(|i| ((i * lane) as f32 * 1.7).sin()).collect()).collect();
+                let actual = project_row(&weights, &pack_tokens(&xs, width));
+                for (i, x) in xs.iter().enumerate() {
+                    let expected: f32 = weights.iter().zip(x).map(|(a, b)| a * b).sum();
+                    assert_eq!(actual[i].to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "set UNDERKEEL_TEST_GGUF to a stock dense GGUF"]
     fn block_matches_serial_and_rewind() {
         let path = std::env::var("UNDERKEEL_TEST_GGUF").unwrap();
@@ -687,7 +738,7 @@ mod prefill_tests {
         let values = m.v_cache.clone();
         let logits = m.forward_logits(27).to_vec();
         m.reset();
-        for start in [0, 3, 18, 19] {
+        for start in [0, 3, 4, 11, 18, 19] {
             m.rewind(start);
             for block in ids[start..].chunks(16) { m.prefill_block(block); }
             assert_eq!(m.pos, ids.len());
