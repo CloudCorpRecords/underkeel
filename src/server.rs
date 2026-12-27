@@ -279,6 +279,7 @@ fn ensure_model<'a>(
             format!("Model '{want}' not found locally. Pull it from Models & Hub or pass a .gguf path.")
         })?;
         if let Ok(mut t) = telemetry.lock() {
+            t.clear_engine();
             t.loading_model = Some(want.clone());
         }
         // Drop previous engine first to release Metal unified memory before allocating the next one.
@@ -540,12 +541,33 @@ fn log_request(
     }
 }
 
-fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
+// Keep CUDA work on the thread that created the resident model. Request
+// parsing, status probes and downloads must remain independent of generation.
+struct Pending {
+    stream: TcpStream,
+    target: String,
+    body: Vec<u8>,
+    received: Instant,
+}
+
+fn engine_route(path: &str) -> bool {
+    matches!(path, "/api/models/load" | "/api/models/unload" | "/api/kv/reset"
+        | "/api/compact" | "/api/bench" | "/api/chat" | "/api/generate"
+        | "/v1/chat/completions" | "/v1/completions")
+}
+
+fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>,
+                 queue: Option<std::sync::mpsc::SyncSender<Pending>>) {
+    let timeout = Some(std::time::Duration::from_secs(30));
+    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
+        return;
+    }
     let t_req = Instant::now();
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     });
+    let mut reader = (&mut reader).take(64 * 1024);
     let mut req_line = String::new();
     if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
         return;
@@ -558,11 +580,12 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
     let raw_target = parts[1];
     let path = raw_target.split('?').next().unwrap_or(raw_target);
 
-    let mut content_length: usize = 0;
+    let mut length = None;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || !line.ends_with('\n') {
+            write_json(&mut stream, "400 Bad Request", &json!({"error":"incomplete or oversized headers"}));
+            return;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -570,7 +593,17 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                let Ok(n) = v.trim().parse::<usize>() else {
+                    write_json(&mut stream, "400 Bad Request", &json!({"error":"invalid content length"}));
+                    return;
+                };
+                if length.replace(n).is_some() {
+                    write_json(&mut stream, "400 Bad Request", &json!({"error":"duplicate content length"}));
+                    return;
+                }
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                write_json(&mut stream, "400 Bad Request", &json!({"error":"send a fixed-length body"}));
+                return;
             }
         }
     }
@@ -581,12 +614,34 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
         return;
     }
 
+    let reader = reader.into_inner();
+    let content_length = length.unwrap_or(0);
+    if content_length > 16 * 1024 * 1024 {
+        write_json(&mut stream, "413 Payload Too Large", &json!({"error":"request exceeds 16 MiB"}));
+        return;
+    }
     let mut body_bytes = vec![0u8; content_length];
     if content_length > 0 && reader.read_exact(&mut body_bytes).is_err() {
         write_json(&mut stream, "400 Bad Request", &json!({"error": "incomplete body"}));
         return;
     }
 
+    if let Some(tx) = queue.filter(|_| method == "POST" && engine_route(path)) {
+        let job = Pending { stream, target: raw_target.to_owned(), body: body_bytes, received: t_req };
+        if let Err(err) = tx.try_send(job) {
+            use std::sync::mpsc::TrySendError::*;
+            let mut job = match err { Full(job) | Disconnected(job) => job };
+            write_json(&mut job.stream, "503 Service Unavailable",
+                       &json!({"error":{"message":"Inference queue unavailable. Retry later."}}));
+        }
+        return;
+    }
+    dispatch(stream, shared, method, raw_target, body_bytes, t_req);
+}
+
+fn dispatch(mut stream: TcpStream, shared: Arc<SharedServer>, method: &str,
+            raw_target: &str, body_bytes: Vec<u8>, t_req: Instant) {
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
             write_html(&mut stream, STUDIO_HTML);
@@ -839,6 +894,7 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedServer>) {
 
             if !already_same {
                 if let Ok(mut t) = shared.telemetry.lock() {
+                    t.clear_engine();
                     t.loading_model = Some(model_req.clone());
                     t.busy = true;
                 }
@@ -1657,11 +1713,23 @@ pub fn run_server(
     println!("  OpenAI API:  http://{addr}/v1/chat/completions");
     println!("  Ollama API:  http://{addr}/api/chat");
     println!("  Models Hub:  GET http://{addr}/api/models  |  POST http://{addr}/api/import");
-    for stream in listener.incoming() {
-        if let Ok(s) = stream {
+    let accept = move |shared: Arc<SharedServer>, queue: Option<std::sync::mpsc::SyncSender<Pending>>| {
+        for s in listener.incoming().flatten() {
             let st = Arc::clone(&shared);
-            std::thread::spawn(move || handle_client(s, st));
+            let tx = queue.clone();
+            let _ = std::thread::Builder::new().spawn(move || handle_client(s, st, tx));
+        }
+    };
+    #[cfg(windows)]
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let st = Arc::clone(&shared);
+        std::thread::Builder::new().name("underkeel-http".into()).spawn(move || accept(st, Some(tx)))?;
+        for job in rx {
+            dispatch(job.stream, Arc::clone(&shared), "POST", &job.target, job.body, job.received);
         }
     }
+    #[cfg(not(windows))]
+    accept(shared, None);
     Ok(())
 }

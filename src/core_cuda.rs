@@ -247,6 +247,21 @@ fn kv_fmt_to_u32(kv_fmt: KvFmt) -> u32 {
     }
 }
 
+// Graph commit records the seed plus one token per step after two control words.
+fn decode_fits(pos: usize, count: usize, cap: usize, bytes: usize) -> bool {
+    count > 0 && count <= cap.saturating_sub(pos)
+        && count <= (bytes / 4).saturating_sub(3)
+}
+
+#[test]
+fn async_decode_reserves_control_words_and_seed() {
+    assert!(decode_fits(0, 2045, 4096, 8192));
+    assert!(!decode_fits(0, 2046, 4096, 8192));
+    assert!(!decode_fits(0, 0, 4096, 8192));
+    assert!(!decode_fits(4000, 97, 4096, 8192));
+    assert!(!decode_fits(usize::MAX, 2, 4096, 8192));
+}
+
 impl Runtime {
     pub fn new() -> Option<Runtime> {
         let api = cuda_api()?;
@@ -479,12 +494,18 @@ impl Runtime {
 
     #[inline]
     fn sync_stream(&self) {
+        let _ = self.stream_ready();
+    }
+
+    fn stream_ready(&self) -> bool {
         unsafe {
             let rc = (self.api.cuStreamSynchronize)(self.stream);
             if rc != CUDA_SUCCESS {
                 eprintln!("[underkeel-cuda] cuStreamSynchronize error {rc}");
+                return false;
             }
         }
+        true
     }
 
     fn clear_cuda_graphs(&mut self) {
@@ -3480,16 +3501,16 @@ impl Runtime {
         }
         self.launch_captured_decode(g, kv, pos, true, false).ok()?;
         self.stat_enc += t0.elapsed().as_secs_f64();
-        self.sync_stream();
+        if !self.stream_ready() { return None; }
         self.stat_wall += t0.elapsed().as_secs_f64();
         self.stat_n += 1;
         let mut pred = 0u32;
         unsafe {
-            let _ = (self.api.cuMemcpyDtoH_v2)(
+            if (self.api.cuMemcpyDtoH_v2)(
                 &mut pred as *mut u32 as *mut c_void,
                 self.tok_buf.ptr + 4,
                 4,
-            );
+            ) != CUDA_SUCCESS { return None; }
         }
         Some(pred)
     }
@@ -3514,7 +3535,7 @@ impl Runtime {
         }
         self.launch_captured_decode(g, kv, pos, false, false).ok()?;
         self.stat_enc += t0.elapsed().as_secs_f64();
-        self.sync_stream();
+        if !self.stream_ready() { return None; }
         self.stat_wall += t0.elapsed().as_secs_f64();
         self.stat_n += 1;
         if self.logits_host.len() < g.vocab {
@@ -3544,7 +3565,7 @@ impl Runtime {
         first_tok: u32,
         count: usize,
     ) -> Option<Vec<u32>> {
-        if count == 0 || pos0 + count > kv.cap {
+        if !decode_fits(pos0, count, kv.cap, self.tok_buf.len as usize) {
             return None;
         }
         self.bind_ctx();
@@ -3554,18 +3575,18 @@ impl Runtime {
         let init_toks: [u32; 3] = [first_tok, 0, first_tok];
         let init_pos: [u32; 2] = [pos0 as u32, 0];
         unsafe {
-            let _ = (self.api.cuMemcpyHtoDAsync_v2)(
+            if (self.api.cuMemcpyHtoDAsync_v2)(
                 self.tok_buf.ptr,
                 init_toks.as_ptr() as *const c_void,
                 12,
                 self.stream,
-            );
-            let _ = (self.api.cuMemcpyHtoDAsync_v2)(
+            ) != CUDA_SUCCESS { return None; }
+            if (self.api.cuMemcpyHtoDAsync_v2)(
                 self.pos_buf.ptr,
                 init_pos.as_ptr() as *const c_void,
                 8,
                 self.stream,
-            );
+            ) != CUDA_SUCCESS { return None; }
         }
         for step in 0..count {
             if let Err(e) = self.launch_captured_decode(g, kv, pos0 + step, true, true) {
@@ -3573,21 +3594,21 @@ impl Runtime {
                 return None;
             }
             if cfg!(windows) && (step + 1) % 64 == 0 && step + 1 < count {
-                self.sync_stream();
+                if !self.stream_ready() { return None; }
             }
         }
         self.stat_enc += t0.elapsed().as_secs_f64();
-        self.sync_stream();
+        if !self.stream_ready() { return None; }
         self.stat_wall += t0.elapsed().as_secs_f64();
         self.stat_n += count as u64;
 
         let mut all = vec![0u32; count + 1];
         unsafe {
-            let _ = (self.api.cuMemcpyDtoH_v2)(
+            if (self.api.cuMemcpyDtoH_v2)(
                 all.as_mut_ptr() as *mut c_void,
                 self.tok_buf.ptr + 8,
                 (count + 1) * 4,
-            );
+            ) != CUDA_SUCCESS { return None; }
         }
         self.last_async_tokens = all.clone();
         all.truncate(count);
@@ -3676,18 +3697,18 @@ impl Runtime {
         self.bind_ctx();
         let t0 = Instant::now();
         unsafe {
-            let _ = (self.api.cuMemcpyHtoDAsync_v2)(
+            if (self.api.cuMemcpyHtoDAsync_v2)(
                 self.tok_buf.ptr,
                 tokens.as_ptr() as *const c_void,
                 k * 4,
                 self.stream,
-            );
+            ) != CUDA_SUCCESS { return None; }
         }
         self.launch_embed(self.tok_buf.ptr, g.x, k).ok()?;
         if k >= 64 && std::env::var_os("UNDERKEEL_PROFILE_PREFILL").is_some() {
             let mut op_evs: Vec<(String, u64, CUevent, CUevent)> = Vec::with_capacity(g.ops.len());
             self.encode_ops_batch_ex(g, kv, start_pos, k, !all_logits, 0, None, Some(&mut op_evs)).ok()?;
-            self.sync_stream();
+            if !self.stream_ready() { return None; }
             let mut map: std::collections::BTreeMap<String, (usize, f64, u64)> = std::collections::BTreeMap::new();
             let mut sum_ms = 0.0f64;
             for (name, bytes, ea, eb) in &op_evs {
@@ -3712,17 +3733,17 @@ impl Runtime {
         let out_ptr = self.tok_buf.ptr + (k * 4) as u64;
         self.launch_argmax(g.logits, out_ptr, g.vocab, out_n).ok()?;
         self.stat_enc += t0.elapsed().as_secs_f64();
-        self.sync_stream();
+        if !self.stream_ready() { return None; }
         self.stat_wall += t0.elapsed().as_secs_f64();
         self.stat_n += k as u64;
 
         let mut preds = vec![0u32; out_n];
         unsafe {
-            let _ = (self.api.cuMemcpyDtoH_v2)(
+            if (self.api.cuMemcpyDtoH_v2)(
                 preds.as_mut_ptr() as *mut c_void,
                 out_ptr,
                 out_n * 4,
-            );
+            ) != CUDA_SUCCESS { return None; }
         }
         Some(preds)
     }
