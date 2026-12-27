@@ -133,13 +133,18 @@ impl Qwen4Backend {
     }
 }
 
+pub(crate) fn force_cpu() -> bool {
+    cfg!(all(feature = "disable-cuda", not(any(target_os = "macos", target_os = "ios"))))
+        || std::env::var("UNDERKEEL_CPU").map(|v| v != "0" && v != "off").unwrap_or(false)
+}
+
 /// Whether the core GPU runtime (Metal on macOS, CUDA elsewhere)
 /// can be constructed on this machine. Probed through the shared
 /// runtime singleton, the same availability signal the Gemma core
 /// path relies on. UNDERKEEL_CPU=1 forces the CPU route anywhere
 /// (also how the CPU driver is exercised on GPU machines).
 fn gpu_runtime_available() -> bool {
-    if std::env::var("UNDERKEEL_CPU").map(|v| v != "0" && v != "off").unwrap_or(false) {
+    if force_cpu() {
         return false;
     }
     crate::core::runtime()

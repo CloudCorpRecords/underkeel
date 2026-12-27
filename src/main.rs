@@ -191,6 +191,15 @@ fn main() {
             println!("DECODED {:?}", tok.decode(&ids, false));
         }
         "serve" | "ui" => {
+            // Leave desktop headroom on the dedicated Windows CPU fallback.
+            #[cfg(all(windows, feature = "disable-cuda"))]
+            if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+                let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+                let workers = (available / 2).clamp(1, 6);
+                if let Err(err) = rayon::ThreadPoolBuilder::new().num_threads(workers).build_global() {
+                    eprintln!("[underkeel] could not set CPU worker limit: {err}");
+                }
+            }
             let open_ui = args[1] == "ui";
             let mut host = "127.0.0.1".to_string();
             let mut port: u16 = 11434;

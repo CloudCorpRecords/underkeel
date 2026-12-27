@@ -129,10 +129,14 @@ impl Telemetry {
             }
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             {
-                let name = crate::cuda_driver::query_device_info(0)
-                    .map(|d| format!("{} (CUDA PTX)", d.name))
-                    .unwrap_or_else(|_| "CPU Fallback".to_string());
-                (name, "cuda")
+                if crate::engine::force_cpu() {
+                    ("CPU".to_string(), "cpu")
+                } else {
+                    match crate::cuda_driver::query_device_info(0) {
+                        Ok(d) => (format!("{} (CUDA PTX)", d.name), "cuda"),
+                        Err(_) => ("CPU Fallback".to_string(), "cpu"),
+                    }
+                }
             }
         };
         json!({

@@ -3915,7 +3915,7 @@ pub fn runtime() -> &'static Mutex<Option<Runtime>> {
     RT.get_or_init(|| Mutex::new(Runtime::new()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "disable-cuda")))]
 mod tests {
     use super::*;
     use crate::core::{KvFmt, Op, Prologue};

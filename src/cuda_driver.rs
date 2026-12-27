@@ -149,7 +149,18 @@ unsafe impl Sync for CudaApi {}
 
 static CUDA_API: OnceLock<Option<CudaApi>> = OnceLock::new();
 
+#[cfg(all(test, feature = "disable-cuda"))]
+#[test]
+fn disabled_driver_is_never_initialized() {
+    assert!(cuda_api().is_none());
+    assert!(query_device_info(0).is_err());
+    assert!(CUDA_API.get().is_none());
+}
+
 pub fn cuda_api() -> Option<&'static CudaApi> {
+    if cfg!(feature = "disable-cuda") {
+        return None;
+    }
     CUDA_API
         .get_or_init(|| unsafe {
             let h = dynlib::open_cuda()?;

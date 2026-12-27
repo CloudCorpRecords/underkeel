@@ -1,5 +1,19 @@
 # Underkeel server reliability checks
 
+## Windows CPU fallback
+
+For a machine with unstable CUDA, build a separate executable. This feature disables NVIDIA driver loading even for status probes. The dense CPU backend has narrower model support and can take much longer for large prompts. Use the CPU executable for both tests below. No global driver or environment changes are required.
+
+```powershell
+cargo build --release --locked --features disable-cuda --bin underkeel --target-dir target/cpu
+cargo test --release --locked --features disable-cuda --target-dir target/cpu -- --test-threads=1
+python tests/soak_server.py target/cpu/release/underkeel.exe --backend cpu
+```
+
+The soak test requires a local llama3.2:3b. It starts one private child, changes the expected number on every request and checks the response and health without retries. Use --long for repeated prompt processing. The backend argument verifies the actual execution path after loading. It does not select the device. GPU kernel tests are excluded from the disable-cuda build.
+
+## Standard build
+
 Run from a Windows checkout with the NVIDIA driver installed. Use a local stock GGUF visible to `underkeel list`. No downloads or credentials are required by the smoke test.
 
 ```powershell

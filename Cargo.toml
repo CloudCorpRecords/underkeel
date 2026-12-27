@@ -16,6 +16,10 @@ crate-type = ["rlib", "staticlib"]
 name = "underkeel"
 path = "src/main.rs"
 
+[features]
+# Build a fallback executable that never loads the NVIDIA driver.
+disable-cuda = []
+
 [dependencies]
 rayon = "1.10"
 serde_json = "1.0"
