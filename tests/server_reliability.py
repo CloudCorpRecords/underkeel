@@ -57,6 +57,17 @@ def verify():
     if not model:
         return
 
+    prompt = {"model": model, "stream": False, "temperature": 0, "max_tokens": 4,
+              "messages": [{"role": "user", "content": "Answer with the single word YES."}]}
+    first = request("/v1/chat/completions", prompt, timeout=120)
+    repeat = request("/v1/chat/completions", prompt, timeout=120)
+    assert first["choices"] == repeat["choices"]
+    usage = repeat["usage"]
+    status = request("/api/status")
+    assert usage["prefix_cache_hits"] == usage["prompt_tokens"] - 1 > 0, usage
+    assert status["prefix_hits"] == usage["prefix_cache_hits"], (status["prefix_hits"], usage["prefix_cache_hits"])
+    print("PASS status matches repeated-prompt cache usage", flush=True)
+
     def complete(i):
         result = request("/v1/chat/completions", {
             "model": model, "stream": False, "temperature": 0, "max_tokens": 48,

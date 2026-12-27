@@ -428,8 +428,7 @@ impl UnderkeelEngine {
     pub fn last_prefix_hits(&self) -> usize {
         match &self.backend {
             Backend::Standard(llm) => llm.last_prefix_hits,
-            Backend::Cpu { .. } => 0,
-            Backend::Gemma4 { .. } | Backend::Qwen4 { .. } => self.last_prefix_hits,
+            Backend::Cpu { .. } | Backend::Gemma4 { .. } | Backend::Qwen4 { .. } => self.last_prefix_hits,
         }
     }
 
@@ -451,6 +450,7 @@ impl UnderkeelEngine {
     }
 
     pub fn reset(&mut self) {
+        self.last_prefix_hits = 0;
         match &mut self.backend {
             Backend::Standard(llm) => llm.reset(),
             Backend::Cpu { model, cached_tokens } => {
@@ -626,6 +626,7 @@ impl UnderkeelEngine {
                     .zip(prefix.iter())
                     .take_while(|(a, b)| a == b)
                     .count();
+                self.last_prefix_hits = lcp;
                 cached_tokens.truncate(lcp);
                 model.rewind(lcp);
 
