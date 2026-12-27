@@ -139,9 +139,14 @@ impl Telemetry {
                 }
             }
         };
+        #[cfg(windows)]
+        let cuda_fault = crate::cuda_guard::active();
+        #[cfg(not(windows))]
+        let cuda_fault = false;
         json!({
             "ok": true,
             "engine": "underkeel",
+            "cuda_fault_guard": cuda_fault,
             "version": env!("CARGO_PKG_VERSION"),
             "gpu_name": gpu_name,
             "gpu_backend": gpu_backend,

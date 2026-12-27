@@ -158,6 +158,10 @@ fn disabled_driver_is_never_initialized() {
 }
 
 pub fn cuda_api() -> Option<&'static CudaApi> {
+    #[cfg(windows)]
+    if crate::cuda_guard::active() {
+        return None;
+    }
     if cfg!(feature = "disable-cuda") {
         return None;
     }
@@ -390,6 +394,8 @@ pub unsafe fn launch_kernel(
         std::ptr::null_mut(),
     );
     if rc != CUDA_SUCCESS {
+        #[cfg(windows)]
+        crate::cuda_guard::record(rc);
         return Err(format!("cuLaunchKernel failed: rc={rc}"));
     }
     Ok(())

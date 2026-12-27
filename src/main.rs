@@ -192,8 +192,13 @@ fn main() {
         }
         "serve" | "ui" => {
             // Leave desktop headroom on the dedicated Windows CPU fallback.
-            #[cfg(all(windows, feature = "disable-cuda"))]
-            if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+            #[cfg(windows)]
+            if underkeel::cuda_guard::active() {
+                eprintln!("[underkeel] CUDA disabled after a prior GPU failure. Check .underkeel/cuda-fault.txt");
+            }
+            #[cfg(windows)]
+            if (cfg!(feature = "disable-cuda") || underkeel::cuda_guard::active())
+                && std::env::var_os("RAYON_NUM_THREADS").is_none() {
                 let available = std::thread::available_parallelism().map_or(1, |n| n.get());
                 let workers = (available / 2).clamp(1, 6);
                 if let Err(err) = rayon::ThreadPoolBuilder::new().num_threads(workers).build_global() {

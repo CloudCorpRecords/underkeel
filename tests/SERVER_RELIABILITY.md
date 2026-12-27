@@ -2,6 +2,12 @@
 
 ## Windows CPU fallback
 
+On Windows, a reported CUDA error 700 or 719 at stream synchronization, kernel launch or graph launch creates a per-user file at `~/.underkeel/cuda-fault.txt`. The first error is preserved. At the next start a guarded build checks the file before opening the driver and routes supported dense models to CPU. The status endpoint reports `cuda_fault_guard`. This field reflects the guard at startup, not whether the current request failed. The failed process can still exit and the caller can lose that request. An abrupt system reset or an unwritable home directory can prevent the file from being saved.
+
+If a system has already crashed, keep the CPU build selected. To manually prevent a future guard-aware Windows build from trying CUDA, create the file before launch. A short incident note is sufficient. Older builds ignore it. Only after resolving the GPU issue, stop the server, archive the file outside the marker path and restart a CUDA-enabled build. The CPU-only binary always stays on CPU.
+
+Run `python tests/windows_fault_guard.py target/guard/release/underkeel.exe` against a standard Windows build to check marker state over four fresh processes. This uses an isolated temporary home and an independent CPU override. It does not inject a real device failure.
+
 For a machine with unstable CUDA, build a separate executable. This feature disables NVIDIA driver loading even for status probes. The dense CPU backend has narrower model support and can take much longer for large prompts. Use the CPU executable for both tests below. No global driver or environment changes are required.
 
 ```powershell

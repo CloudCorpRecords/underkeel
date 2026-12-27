@@ -134,6 +134,10 @@ impl Qwen4Backend {
 }
 
 pub(crate) fn force_cpu() -> bool {
+    #[cfg(windows)]
+    if crate::cuda_guard::active() {
+        return true;
+    }
     cfg!(all(feature = "disable-cuda", not(any(target_os = "macos", target_os = "ios"))))
         || std::env::var("UNDERKEEL_CPU").map(|v| v != "0" && v != "off").unwrap_or(false)
 }

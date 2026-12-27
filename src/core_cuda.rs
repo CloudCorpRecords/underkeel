@@ -501,6 +501,8 @@ impl Runtime {
         unsafe {
             let rc = (self.api.cuStreamSynchronize)(self.stream);
             if rc != CUDA_SUCCESS {
+                #[cfg(windows)]
+                crate::cuda_guard::record(rc);
                 eprintln!("[underkeel-cuda] cuStreamSynchronize error {rc}");
                 return false;
             }
@@ -3461,6 +3463,8 @@ impl Runtime {
             unsafe {
                 let rc = (self.api.cuGraphLaunch)(exec, self.stream);
                 if rc != CUDA_SUCCESS {
+                    #[cfg(windows)]
+                    crate::cuda_guard::record(rc);
                     return Err(format!("cuGraphLaunch failed: rc={rc}"));
                 }
             }
