@@ -25,7 +25,8 @@
 //! Qwen-MoE, ...) are refused at load with a named error; they keep
 //! requiring the GPU runtime. YaRN rope scaling is likewise refused
 //! (it ships on MoE files in practice). Correctness over speed: the
-//! KV cache is plain f32 Vecs and prefill is one token at a time.
+//! KV cache is plain f32 Vecs. Prompt projections share weight reads, while
+//! attention still appends and reads one position at a time.
 
 use crate::gguf::TensorInfo;
 use crate::gguf_llm::{parse_config, GgufModel, LlmConfig};
@@ -400,6 +401,171 @@ impl CpuLlm {
         self.pos = n;
     }
 
+    fn attention(cfg: &LlmConfig, lw: &CpuLayer, fr: &[f32], pos: usize,
+                 mut q: Vec<f32>, mut k: Vec<f32>, v: Vec<f32>,
+                 keys: &mut Vec<f32>, values: &mut Vec<f32>) -> Vec<f32> {
+        let q_dim = cfg.heads * cfg.hd;
+        let kv_dim = cfg.kvh * cfg.hd;
+        // ---- QK-norm (per head, before RoPE) ----
+        if let Some(qn) = &lw.q_norm {
+            for head in 0..cfg.heads {
+                let s = rms_norm(&q[head * cfg.hd..(head + 1) * cfg.hd], qn, cfg.eps);
+                q[head * cfg.hd..(head + 1) * cfg.hd].copy_from_slice(&s);
+            }
+        }
+        if let Some(kn) = &lw.k_norm {
+            for head in 0..cfg.kvh {
+                let s = rms_norm(&k[head * cfg.hd..(head + 1) * cfg.hd], kn, cfg.eps);
+                k[head * cfg.hd..(head + 1) * cfg.hd].copy_from_slice(&s);
+            }
+        }
+
+        // ---- RoPE ----
+
+        for head in 0..cfg.heads {
+            rope_in_place(&mut q[head * cfg.hd..(head + 1) * cfg.hd], fr, pos, cfg.rope_dim, cfg.rope_neox);
+        }
+        for head in 0..cfg.kvh {
+            rope_in_place(&mut k[head * cfg.hd..(head + 1) * cfg.hd], fr, pos, cfg.rope_dim, cfg.rope_neox);
+        }
+
+        // ---- KV cache append ----
+        keys.extend_from_slice(&k);
+        values.extend_from_slice(&v);
+
+        // ---- Attention ----
+        let win = if lw.local { cfg.sliding_window } else { 0 };
+        let group = cfg.heads / cfg.kvh;
+        let mut attn = vec![0f32; q_dim];
+        for head in 0..cfg.heads {
+            let kvh_i = head / group;
+            let qh = &q[head * cfg.hd..(head + 1) * cfg.hd];
+            let mut scores = vec![f32::NEG_INFINITY; pos + 1];
+            for (p, s) in scores.iter_mut().enumerate() {
+                if win > 0 && pos - p >= win {
+                    continue;
+                }
+                let kp = &keys[p * kv_dim + kvh_i * cfg.hd..p * kv_dim + (kvh_i + 1) * cfg.hd];
+                *s = qh.iter().zip(kp.iter()).map(|(a, b)| a * b).sum::<f32>() * cfg.attn_scale;
+            }
+            let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0f32;
+            let hd = cfg.hd;
+            let mut acc = vec![0f32; hd];
+            for (p, s) in scores.iter().enumerate() {
+                if *s == f32::NEG_INFINITY {
+                    continue;
+                }
+                let wgt = (*s - mx).exp();
+                sum += wgt;
+                let vp = &values[p * kv_dim + kvh_i * cfg.hd..p * kv_dim + (kvh_i + 1) * cfg.hd];
+                for d in 0..hd {
+                    acc[d] += wgt * vp[d];
+                }
+            }
+            for d in 0..hd {
+                attn[head * hd + d] = acc[d] / sum;
+            }
+        }
+
+        attn
+    }
+
+    /// Each weight row is unpacked once for the block. Keep the exact same
+    /// floating-point reduction order as matvec for each individual token.
+    fn project(&self, t: &TensorInfo, xs: &[Vec<f32>], bias: Option<&[f32]>) -> Vec<Vec<f32>> {
+        let cols = t.dims[0] as usize;
+        let rows = t.dims[1] as usize;
+        let n = xs.len();
+        let bytes = self.model.tensor_bytes(t).expect("tensor range checked at load");
+        let rb = row_bytes(t.dtype, cols).expect("dtype admitted at load");
+        let mut out = vec![0f32; rows * n];
+        out.par_chunks_mut(n).enumerate().for_each_init(
+            || vec![0f32; cols],
+            |w, (r, dst)| {
+                dequant_row(t.dtype, &bytes[r * rb..(r + 1) * rb], w);
+                for (o, x) in dst.iter_mut().zip(xs) {
+                    *o = w.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                    if let Some(b) = bias {
+                        *o += b[r];
+                    }
+                }
+            },
+        );
+        (0..n).map(|i| out[i..].iter().step_by(n).copied().collect()).collect()
+    }
+
+    /// Only the final prompt token needs a vocabulary prediction. The caller
+    /// passes the uncached prefix here and decodes the final token normally.
+    pub fn prefill(&mut self, tokens: &[u32]) {
+        if std::env::var_os("UNDERKEEL_CPU_SERIAL_PREFILL").is_some() {
+            for &token in tokens {
+                self.forward_logits(token);
+            }
+            return;
+        }
+        for block in tokens.chunks(16) {
+            self.prefill_block(block);
+        }
+    }
+
+    fn prefill_block(&mut self, tokens: &[u32]) {
+        let cfg = &self.cfg;
+        let q_dim = cfg.heads * cfg.hd;
+        let kv_dim = cfg.kvh * cfg.hd;
+        let mut xs: Vec<_> = tokens.iter().map(|&tok| {
+            let mut x = vec![0f32; cfg.hidden];
+            self.embed_row(tok, &mut x);
+            if cfg.embed_scale != 1.0 {
+                for v in &mut x { *v *= cfg.embed_scale; }
+            }
+            x
+        }).collect();
+
+        for (l, lw) in self.layers.iter().enumerate() {
+            let h: Vec<_> = xs.iter().map(|x| rms_norm(x, &lw.attn_norm, cfg.eps)).collect();
+            let projections: Vec<_> = if let Some(qkv) = &lw.qkv {
+                self.project(qkv, &h, lw.qkv_bias.as_deref()).into_iter().map(|mut q| {
+                    let v = q.split_off(q_dim + kv_dim);
+                    let k = q.split_off(q_dim);
+                    (q, k, v)
+                }).collect()
+            } else {
+                let q = self.project(lw.q.as_ref().unwrap(), &h, lw.q_bias.as_deref());
+                let k = self.project(lw.k.as_ref().unwrap(), &h, lw.k_bias.as_deref());
+                let v = self.project(lw.v.as_ref().unwrap(), &h, lw.v_bias.as_deref());
+                q.into_iter().zip(k).zip(v).map(|((q, k), v)| (q, k, v)).collect()
+            };
+            let fr = if lw.local { &self.fr_local } else { &self.fr };
+            let mut attn = Vec::with_capacity(xs.len());
+            for (i, (q, k, v)) in projections.into_iter().enumerate() {
+                attn.push(Self::attention(cfg, lw, fr, self.pos + i, q, k, v,
+                                          &mut self.k_cache[l], &mut self.v_cache[l]));
+            }
+            // The last layer's output is unused during prefix ingestion.
+            if l + 1 == cfg.layers { break; }
+            let os = self.project(&lw.o, &attn, lw.o_bias.as_deref());
+            for (x, mut o) in xs.iter_mut().zip(os) {
+                if let Some(norm) = &lw.post_attn_norm { o = rms_norm(&o, norm, cfg.eps); }
+                for (a, b) in x.iter_mut().zip(o) { *a += b; }
+            }
+            let h2: Vec<_> = xs.iter().map(|x| rms_norm(x, &lw.ffn_norm, cfg.eps)).collect();
+            let mut gates = self.project(&lw.gate, &h2, None);
+            let up = self.project(&lw.up, &h2, None);
+            for (g, u) in gates.iter_mut().zip(up) {
+                for (gv, uv) in g.iter_mut().zip(u) {
+                    *gv = if cfg.is_geglu { gelu_tanh(*gv) } else { silu(*gv) } * uv;
+                }
+            }
+            let down = self.project(&lw.down, &gates, None);
+            for (x, mut d) in xs.iter_mut().zip(down) {
+                if let Some(norm) = &lw.post_ffw_norm { d = rms_norm(&d, norm, cfg.eps); }
+                for (a, b) in x.iter_mut().zip(d) { *a += b; }
+            }
+        }
+        self.pos += tokens.len();
+    }
+
     /// Feed one token at the current position; returns the logits
     /// for the next token. Mirrors `GgufLlm::forward_logits`.
     pub fn forward_logits(&mut self, tok: u32) -> &[f32] {
@@ -422,7 +588,7 @@ impl CpuLlm {
             let h = rms_norm(&x, &lw.attn_norm, cfg.eps);
 
             // ---- QKV projections (+ biases) ----
-            let (mut q, mut k, mut v) = if let Some(qkv) = &lw.qkv {
+            let (q, k, v) = if let Some(qkv) = &lw.qkv {
                 let mut all = vec![0f32; q_dim + 2 * kv_dim];
                 self.matvec(qkv, &h, &mut all);
                 if let Some(b) = &lw.qkv_bias {
@@ -452,67 +618,9 @@ impl CpuLlm {
                 (q, k, v)
             };
 
-            // ---- QK-norm (per head, before RoPE) ----
-            if let Some(qn) = &lw.q_norm {
-                for head in 0..cfg.heads {
-                    let s = rms_norm(&q[head * cfg.hd..(head + 1) * cfg.hd], qn, cfg.eps);
-                    q[head * cfg.hd..(head + 1) * cfg.hd].copy_from_slice(&s);
-                }
-            }
-            if let Some(kn) = &lw.k_norm {
-                for head in 0..cfg.kvh {
-                    let s = rms_norm(&k[head * cfg.hd..(head + 1) * cfg.hd], kn, cfg.eps);
-                    k[head * cfg.hd..(head + 1) * cfg.hd].copy_from_slice(&s);
-                }
-            }
-
-            // ---- RoPE ----
             let fr = if lw.local { &self.fr_local } else { &self.fr };
-            for head in 0..cfg.heads {
-                rope_in_place(&mut q[head * cfg.hd..(head + 1) * cfg.hd], fr, pos, cfg.rope_dim, cfg.rope_neox);
-            }
-            for head in 0..cfg.kvh {
-                rope_in_place(&mut k[head * cfg.hd..(head + 1) * cfg.hd], fr, pos, cfg.rope_dim, cfg.rope_neox);
-            }
-
-            // ---- KV cache append ----
-            self.k_cache[l].extend_from_slice(&k);
-            self.v_cache[l].extend_from_slice(&v);
-
-            // ---- Attention ----
-            let win = if lw.local { cfg.sliding_window } else { 0 };
-            let group = cfg.heads / cfg.kvh;
-            let mut attn = vec![0f32; q_dim];
-            for head in 0..cfg.heads {
-                let kvh_i = head / group;
-                let qh = &q[head * cfg.hd..(head + 1) * cfg.hd];
-                let mut scores = vec![f32::NEG_INFINITY; pos + 1];
-                for (p, s) in scores.iter_mut().enumerate() {
-                    if win > 0 && pos - p >= win {
-                        continue;
-                    }
-                    let kp = &self.k_cache[l][p * kv_dim + kvh_i * cfg.hd..p * kv_dim + (kvh_i + 1) * cfg.hd];
-                    *s = qh.iter().zip(kp.iter()).map(|(a, b)| a * b).sum::<f32>() * cfg.attn_scale;
-                }
-                let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0f32;
-                let hd = cfg.hd;
-                let mut acc = vec![0f32; hd];
-                for (p, s) in scores.iter().enumerate() {
-                    if *s == f32::NEG_INFINITY {
-                        continue;
-                    }
-                    let wgt = (*s - mx).exp();
-                    sum += wgt;
-                    let vp = &self.v_cache[l][p * kv_dim + kvh_i * cfg.hd..p * kv_dim + (kvh_i + 1) * cfg.hd];
-                    for d in 0..hd {
-                        acc[d] += wgt * vp[d];
-                    }
-                }
-                for d in 0..hd {
-                    attn[head * hd + d] = acc[d] / sum;
-                }
-            }
+            let attn = Self::attention(cfg, lw, fr, pos, q, k, v,
+                                       &mut self.k_cache[l], &mut self.v_cache[l]);
 
             // ---- Output projection + post-attn sandwich norm ----
             let mut o = vec![0f32; hidden];
@@ -561,5 +669,38 @@ impl CpuLlm {
         self.logits_buf = logits;
         self.pos += 1;
         &self.logits_buf
+    }
+}
+
+#[cfg(test)]
+mod prefill_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "set UNDERKEEL_TEST_GGUF to a stock dense GGUF"]
+    fn block_matches_serial_and_rewind() {
+        let path = std::env::var("UNDERKEEL_TEST_GGUF").unwrap();
+        let mut m = CpuLlm::load(path, 128).unwrap();
+        let ids: Vec<u32> = (1..=19).map(|i| 313 * i).collect();
+        for &id in &ids { m.forward_logits(id); }
+        let keys = m.k_cache.clone();
+        let values = m.v_cache.clone();
+        let logits = m.forward_logits(27).to_vec();
+        m.reset();
+        for start in [0, 3, 18, 19] {
+            m.rewind(start);
+            for block in ids[start..].chunks(16) { m.prefill_block(block); }
+            assert_eq!(m.pos, ids.len());
+            for (actual, expected) in [(&m.k_cache, &keys), (&m.v_cache, &values)] {
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(expected) {
+                    assert_eq!(a.len(), b.len());
+                    assert!(a.iter().zip(b).all(|(x,y)| x.to_bits() == y.to_bits()));
+                }
+            }
+            let next = m.forward_logits(27);
+            assert_eq!(next.len(), logits.len());
+            assert!(next.iter().zip(&logits).all(|(x,y)| x.to_bits() == y.to_bits()));
+        }
     }
 }

@@ -630,10 +630,8 @@ impl UnderkeelEngine {
                 model.rewind(lcp);
 
                 let t0 = std::time::Instant::now();
-                for &t in &prefix[lcp..] {
-                    model.forward_logits(t);
-                    cached_tokens.push(t);
-                }
+                model.prefill(&prefix[lcp..]);
+                cached_tokens.extend_from_slice(&prefix[lcp..]);
                 let prefill_s = t0.elapsed().as_secs_f64();
 
                 let t1 = std::time::Instant::now();
